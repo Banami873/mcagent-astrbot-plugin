@@ -1,0 +1,704 @@
+"""AstrBot plugin entry for MC Agent.
+
+Responsibilities:
+  * run the WebSocket link server that the Fabric mod connects to;
+  * hard-intercept messages from ``adapters.ops`` before they can reach the LLM
+    (high-priority custom filter + ``stop_event``), routing them only to
+    deterministic handlers: approval-code replies, QQ<->MC bridge, admin commands;
+  * expose LLM tools (``mc_status`` / ``mc_players_list`` / ``mc_player_get`` /
+    ``mc_command_exec``) that are only usable on ``adapters.llm``;
+  * run the policy pipeline: identity -> whitelist rules -> small AI -> approval.
+
+Messages from adapters that are in neither list are ignored (fail-closed).
+"""
+
+import asyncio
+import os
+import re
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+from astrbot.api.all import AstrBotConfig, Context, Star, logger, register
+from astrbot.api.event import AstrMessageEvent, filter
+from astrbot.api.message_components import Plain
+from astrbot.core.message.message_event_result import MessageChain
+from astrbot.core.platform.message_session import MessageSession
+from astrbot.core.platform.message_type import MessageType
+from astrbot.core.star.filter.custom_filter import CustomFilter
+from astrbot.core.star.star_tools import StarTools
+
+from .mcagent.approval import ApprovalManager
+from .mcagent.audit import AuditLog
+from .mcagent.bridge import Bridge, sanitize_text
+from .mcagent.channels import QQPrivateApprovalChannel
+from .mcagent.config import Config, ConfigError, load_config
+from .mcagent.identity import Actor, IdentityService
+from .mcagent.ingress import TrafficRouter
+from .mcagent.link.server import (
+    LinkNotConnected,
+    LinkRemoteError,
+    LinkServer,
+    LinkTimeout,
+)
+from .mcagent.pipeline import PolicyEngine
+from .mcagent.rules import CommandPolicy
+from .mcagent.small_ai import CallableSmallAI, UnavailableSmallAI
+
+PLUGIN_NAME = "astrbot_plugin_mcagent"
+MC_NAME_RE = re.compile(r"^[A-Za-z0-9_]{1,16}$")
+TOOL_OUTPUT_LIMIT = 2000
+_OP_GROUP_SEND_TIMEOUT = 10.0
+
+# The custom filter runs in the waking stage, before the plugin instance is
+# guaranteed to be reachable from the filter, so the active ops adapter ids live
+# in a module-level set updated on every plugin __init__.
+_OPS_ADAPTER_IDS: set[str] = set()
+
+
+class OpsTrafficFilter(CustomFilter):
+    """Match every message whose platform instance id is in ``adapters.ops``."""
+
+    def filter(self, event: AstrMessageEvent, cfg: AstrBotConfig) -> bool:
+        try:
+            adapter_id = event.get_platform_id()
+        except Exception:  # noqa: BLE001
+            return False
+        return bool(adapter_id) and adapter_id in _OPS_ADAPTER_IDS
+
+
+def _clean(text: Any, limit: int = TOOL_OUTPUT_LIMIT) -> str:
+    if not isinstance(text, str):
+        text = "" if text is None else str(text)
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    text = "".join(ch for ch in text if ch == "\n" or ch == "\t" or ord(ch) >= 32)
+    text = text.replace("\x7f", "")
+    if len(text) > limit:
+        text = text[: limit - 1] + "…"
+    return text
+
+
+def _format_command_result(result: Any) -> str:
+    if isinstance(result, dict):
+        executed = bool(result.get("executed"))
+        output = _clean(str(result.get("output", "") or "")).strip()
+        if executed:
+            return "已执行：" + (output or "（无输出）")
+        reason = output or _clean(str(result.get("reason", "") or "")) or "未知原因"
+        return "执行失败：" + reason
+    if isinstance(result, str) and result.strip():
+        return _clean(result).strip()
+    return "执行失败：模组返回了无法识别的结果"
+
+
+@register(
+    PLUGIN_NAME,
+    "MorningStarBNN",
+    "AstrBot × Minecraft 受控管理（LLM/ops 分流、白名单、审批、桥接）",
+    "0.1.0",
+)
+class MCAgentPlugin(Star):
+    def __init__(self, context: Context, config: AstrBotConfig):
+        super().__init__(context)
+        self.context = context
+        self.raw_config: dict = dict(config or {})
+        self.cfg: Config | None = None
+        self.broken: str = ""
+        self.link: LinkServer | None = None
+        self.router: TrafficRouter | None = None
+        self.identity: IdentityService | None = None
+        self.approval: ApprovalManager | None = None
+        self.approval_channel: QQPrivateApprovalChannel | None = None
+        self.policy_engine: PolicyEngine | None = None
+        self.audit: AuditLog | None = None
+        self.bridge: Bridge | None = None
+        self._tasks: set[asyncio.Task] = set()
+        self._origin_sessions: dict[str, str] = {}
+        self._started = False
+
+        try:
+            self._build()
+        except ConfigError as exc:
+            self.broken = str(exc)
+            self.cfg = None
+            logger.error(f"[mcagent] 配置无效，插件未启动（fail-closed）：{exc}")
+        except Exception as exc:  # noqa: BLE001
+            self.broken = str(exc)
+            self.cfg = None
+            logger.exception(f"[mcagent] 初始化失败，插件未启动：{exc}")
+
+    # ------------------------------------------------------------------ setup
+    def _resolve_data_dir(self) -> Path:
+        configured = str(self.raw_config.get("data_dir") or "").strip()
+        if configured:
+            path = Path(configured).expanduser()
+        else:
+            try:
+                path = Path(StarTools.get_data_dir(PLUGIN_NAME))
+            except Exception:  # noqa: BLE001
+                path = Path("data") / "plugin_data" / PLUGIN_NAME
+        try:
+            path.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        return path
+
+    def _build(self) -> None:
+        data_dir = self._resolve_data_dir()
+        raw = dict(self.raw_config)
+        raw["data_dir"] = str(data_dir)
+        cfg = load_config(raw, env=os.environ)
+        self.cfg = cfg
+
+        policy_path = Path(cfg.command_table_path) if cfg.command_table_path else (
+            Path(__file__).resolve().parent / "protocol" / "command-policy.json"
+        )
+        policy = CommandPolicy.load(policy_path)
+
+        audit_dir = Path(cfg.audit.dir) if cfg.audit.dir else data_dir / "audit"
+        self.audit = AuditLog(audit_dir, enabled=cfg.audit.enabled, retention_days=cfg.audit.retention_days)
+        self.identity = IdentityService(cfg, data_dir)
+        self.approval = ApprovalManager(cfg.approval)
+        self.approval_channel = QQPrivateApprovalChannel(self._send_ops_private)
+        self.router = TrafficRouter(cfg.adapters)
+
+        if cfg.small_ai.provider_id:
+            small_ai = CallableSmallAI(self._call_small_ai, timeout_seconds=float(cfg.small_ai.timeout_seconds))
+            if self.context.get_provider_by_id(cfg.small_ai.provider_id) is None:
+                logger.warning(
+                    f"[mcagent] 小 AI 提供商 {cfg.small_ai.provider_id} 不存在；"
+                    f"T1 灰区将按 ai_unavailable_action={cfg.approval.ai_unavailable_action} 处理"
+                )
+        else:
+            small_ai = UnavailableSmallAI()
+            logger.warning("[mcagent] 未配置 small_ai.provider_id；T1 灰区命令按 ai_unavailable_action 处理")
+
+        self.link = LinkServer(cfg, on_event=self._on_mc_event)
+        self.bridge = Bridge(
+            cfg,
+            self.identity,
+            self.link,
+            self.audit,
+            send_to_ops_group=self._send_ops_group,
+        )
+        self.policy_engine = PolicyEngine(
+            cfg, policy, self.approval, self.identity, small_ai, self.audit
+        )
+
+        _OPS_ADAPTER_IDS.clear()
+        _OPS_ADAPTER_IDS.update(cfg.adapters.ops)
+
+        if cfg.adapters.ops and not cfg.bridge.ops_group_id:
+            logger.warning("[mcagent] bridge.ops_group_id 为空：ops 适配器上的任意群消息都会被当作桥接群")
+        if cfg.security.unsafe_allow_plaintext_remote and not cfg.tls.enabled and not cfg.is_loopback():
+            logger.warning("[mcagent] 已开启 unsafe_allow_plaintext_remote：跨机明文传输不受保护")
+        logger.info(
+            f"[mcagent] 已加载配置：listen={cfg.link.host}:{cfg.link.port}{cfg.link.path} "
+            f"tls={cfg.tls.enabled} llm={cfg.adapters.llm} ops={cfg.adapters.ops}"
+        )
+
+    def _spawn(self, coro) -> asyncio.Task:
+        task = asyncio.create_task(coro)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        return task
+
+    async def initialize(self) -> None:
+        if self.cfg is None or self.link is None:
+            logger.error(f"[mcagent] 跳过启动：{self.broken or '配置无效'}")
+            return
+        if self.audit is not None:
+            try:
+                self.audit.cleanup()
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            await self.link.start()
+            self._started = True
+            logger.info(f"[mcagent] WS 服务已启动：{self.cfg.link.host}:{self.link.port}{self.cfg.link.path}")
+        except Exception as exc:  # noqa: BLE001
+            self.broken = f"WS 服务启动失败：{exc}"
+            logger.error(f"[mcagent] {self.broken}")
+            return
+        self._spawn(self._maintenance_loop())
+
+    async def terminate(self) -> None:
+        for task in list(self._tasks):
+            task.cancel()
+        self._tasks.clear()
+        if self.link is not None:
+            try:
+                await self.link.stop()
+            except Exception:  # noqa: BLE001
+                logger.exception("[mcagent] 关闭 WS 服务时出错")
+        self._started = False
+
+    async def _maintenance_loop(self) -> None:
+        while True:
+            await asyncio.sleep(5)
+            try:
+                if self.approval is not None:
+                    self.approval.expire_stale()
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001
+                logger.exception("[mcagent] 维护任务出错")
+
+    # ------------------------------------------------------------------ senders
+    async def _send_ops_private(self, adapter_id: str, user_id: str, text: str) -> bool:
+        platform = self.context.get_platform_inst(adapter_id)
+        if platform is None:
+            logger.warning(f"[mcagent] 找不到 ops 平台实例 {adapter_id}，无法私聊发送审批码")
+            return False
+        session = MessageSession(
+            platform_name=adapter_id,
+            message_type=MessageType.FRIEND_MESSAGE,
+            session_id=str(user_id),
+        )
+        try:
+            await asyncio.wait_for(
+                platform.send_by_session(session, MessageChain().message(text)),
+                timeout=_OP_GROUP_SEND_TIMEOUT,
+            )
+            return True
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[mcagent] ops 私聊发送失败 adapter={adapter_id} error={sanitize_text(str(exc), 120)}")
+            return False
+
+    async def _send_ops_group(self, text: str) -> None:
+        cfg = self.cfg
+        if cfg is None:
+            return
+        group_id = cfg.bridge.ops_group_id
+        if not group_id:
+            if self.audit is not None:
+                self.audit.write({"kind": "bridge.no_ops_group"})
+            return
+        for adapter_id in cfg.adapters.ops:
+            platform = self.context.get_platform_inst(adapter_id)
+            if platform is None:
+                continue
+            session = MessageSession(
+                platform_name=adapter_id,
+                message_type=MessageType.GROUP_MESSAGE,
+                session_id=str(group_id),
+            )
+            await asyncio.wait_for(
+                platform.send_by_session(session, MessageChain().message(text)),
+                timeout=_OP_GROUP_SEND_TIMEOUT,
+            )
+            return
+        raise RuntimeError("没有可用的 ops 平台实例")
+
+    async def _notify_origin(self, umo: str, text: str) -> None:
+        try:
+            await self.context.send_message(umo, MessageChain().message(text))
+        except Exception as exc:  # noqa: BLE001
+            if self.audit is not None:
+                self.audit.write({"kind": "notify.origin.failed", "error": sanitize_text(str(exc), 200)})
+
+    # ------------------------------------------------------------------ small AI
+    async def _call_small_ai(self, system_prompt: str, user_prompt: str) -> str:
+        cfg = self.cfg
+        if cfg is None:
+            raise RuntimeError("plugin not ready")
+        provider = self.context.get_provider_by_id(cfg.small_ai.provider_id)
+        if provider is None:
+            raise RuntimeError("small AI provider not found")
+        kwargs: dict[str, Any] = {"prompt": user_prompt, "system_prompt": system_prompt}
+        if cfg.small_ai.model:
+            kwargs["model"] = cfg.small_ai.model
+        response = await provider.text_chat(**kwargs)
+        return getattr(response, "completion_text", "") or ""
+
+    # ------------------------------------------------------------------ MC link events
+    async def _on_mc_event(self, event: str, data: dict) -> None:
+        if self.cfg is None:
+            return
+        if event == "chat" and self.bridge is not None:
+            await self.bridge.on_mc_chat(data)
+            return
+        if self.audit is not None:
+            self.audit.write({"kind": "mc.event", "event": event, "data": data})
+
+    # ------------------------------------------------------------------ identity helpers
+    def _resolve_actor(self, event: AstrMessageEvent) -> Actor:
+        assert self.identity is not None
+        return self.identity.resolve(
+            event.get_platform_id(),
+            str(event.get_sender_id() or ""),
+            event.get_sender_name() or "",
+        )
+
+    def _authorize_tool(self, event: AstrMessageEvent, *, admin_only: bool = False) -> tuple[Actor | None, str]:
+        if self.cfg is None or self.router is None or self.identity is None:
+            return None, "MC Agent 未启动：配置无效"
+        if not self.cfg.features.tools:
+            return None, "MC Agent 工具已关闭"
+        adapter_id = event.get_platform_id()
+        if self.router.classify(adapter_id) != "llm":
+            return None, "拒绝：该会话不属于 LLM 适配器，不能调用 MC 工具"
+        actor = self._resolve_actor(event)
+        if actor.role == "unmapped":
+            return None, "拒绝：未识别的用户身份"
+        if admin_only and actor.role != "admin":
+            return None, "拒绝：只有管理员可以执行该操作"
+        return actor, ""
+
+    # ------------------------------------------------------------------ command execution
+    async def _run_command(self, canonical: str, actor: Actor, proof: dict | None = None) -> str:
+        assert self.cfg is not None and self.link is not None and self.audit is not None
+        if not self.link.is_connected():
+            return "失败：Minecraft 服务器未连接"
+        params: dict[str, Any] = {
+            "command": canonical,
+            "idempotency_key": uuid.uuid4().hex,
+            "actor": actor.to_dict(),
+        }
+        if proof:
+            params["approval_proof"] = proof
+        try:
+            result = await self.link.request(
+                "command.exec", params, timeout=float(self.cfg.link.request_timeout_seconds)
+            )
+        except LinkNotConnected:
+            return "失败：Minecraft 服务器未连接"
+        except LinkTimeout:
+            return "结果未知：请求超时，写操作不会自动重试，请先在游戏内确认结果"
+        except LinkRemoteError as exc:
+            return f"失败：{_clean(exc.message, 200)}"
+        except Exception as exc:  # noqa: BLE001
+            return f"失败：{sanitize_text(str(exc), 120)}"
+        self.audit.write(
+            {
+                "kind": "command.result",
+                "actor": actor.to_dict(),
+                "command": canonical,
+                "result": _clean(str(result), 500),
+            }
+        )
+        return _format_command_result(result)
+
+    async def _execute_approved(self, pending) -> str:
+        assert self.audit is not None
+        self.audit.write(
+            {
+                "kind": "approval.consumed",
+                "request_id": pending.request_id,
+                "admin": pending.admin_name,
+                "command": pending.command,
+            }
+        )
+        actor = Actor(
+            adapter_id=pending.admin_identity[0],
+            user_id=pending.admin_identity[1],
+            role="admin",
+            name=pending.admin_name,
+            mc_name="",
+        )
+        proof = {
+            "channel": pending.channel,
+            "request_id": pending.request_id,
+            "admin": pending.admin_name,
+            "command_hash": pending.command_hash,
+            "approved_at": int(time.time()),
+        }
+        text = await self._run_command(pending.command, actor, proof=proof)
+        umo = self._origin_sessions.pop(pending.request_id, "")
+        if umo:
+            await self._notify_origin(umo, f"[MC Agent] 审批请求 {pending.request_id} 已确认：{text}")
+        return f"请求 {pending.request_id}：{text}"
+
+    # ------------------------------------------------------------------ admin commands
+    @staticmethod
+    def _is_admin_command(text: str) -> bool:
+        parts = (text or "").strip().split()
+        if not parts:
+            return False
+        return parts[0].lstrip("/").lower() == "mcagent"
+
+    async def _handle_admin_command(self, actor: Actor, text: str, adapter_id: str) -> str:
+        assert self.cfg is not None and self.identity is not None and self.link is not None
+        if actor.role != "admin":
+            return "只有管理员可以使用 /mcagent 指令"
+        parts = (text or "").strip().split()
+        args = parts[1:]
+        sub = args[0].lower() if args else "help"
+        if sub == "status":
+            info = self.link.status()
+            lines = [
+                f"连接：{'在线' if info.get('connected') else '未连接'}",
+                f"监听：{info.get('listening', '')}",
+            ]
+            if info.get("connected"):
+                lines.extend(
+                    [
+                        f"节点：{info.get('node_id', '')}（{info.get('server_name', '')}）",
+                        f"MC：{info.get('mc_version', '')} / 模组：{info.get('mod_version', '')}",
+                        f"能力：{', '.join(info.get('capabilities') or []) or '无'}",
+                    ]
+                )
+            lines.append(f"适配器：llm={self.cfg.adapters.llm} ops={self.cfg.adapters.ops}")
+            lines.append(f"映射 {len(self.identity.mapping_list())} 条，待映射 {len(self.identity.pending_list())} 条")
+            return "\n".join(lines)
+        if sub == "players":
+            if not self.link.is_connected():
+                return "服务器未连接"
+            try:
+                result = await self.link.request("players.list", {}, timeout=float(self.cfg.link.request_timeout_seconds))
+            except LinkTimeout:
+                return "查询玩家列表超时"
+            except LinkRemoteError as exc:
+                return f"查询失败：{_clean(exc.message, 200)}"
+            except Exception as exc:  # noqa: BLE001
+                return f"查询失败：{sanitize_text(str(exc), 120)}"
+            players = result.get("players", []) if isinstance(result, dict) else result
+            if not players:
+                return "当前没有玩家在线"
+            lines = []
+            for p in players:
+                if isinstance(p, dict):
+                    name = str(p.get("name", ""))
+                    flags = []
+                    if p.get("is_bot"):
+                        flags.append("假人")
+                    if p.get("ping") is not None:
+                        flags.append(f"ping={p.get('ping')}")
+                    lines.append(f"- {name}" + (f"（{'，'.join(flags)}）" if flags else ""))
+            return "在线玩家：\n" + "\n".join(lines)
+        if sub == "pending":
+            pending = self.identity.pending_list()
+            if not pending:
+                return "没有待映射的 QQ 用户"
+            lines = [
+                f"- {item.get('adapter_id')}:{item.get('user_id')} 昵称={item.get('nickname', '')} "
+                f"次数={item.get('count', 0)} 最近：{_clean(str(item.get('last_text', '')), 40)}"
+                for item in pending[:30]
+            ]
+            return "待映射用户（用 /mcagent map <adapter_id> <user_id> <MC名> 绑定）：\n" + "\n".join(lines)
+        if sub == "map":
+            if len(args) < 4:
+                return "用法：/mcagent map <adapter_id> <user_id> <MC名>"
+            target_adapter, target_user, mc_name = args[1], args[2], args[3]
+            if not MC_NAME_RE.match(mc_name):
+                return "MC 名只能是 1–16 位字母、数字或下划线"
+            try:
+                self.identity.map_user(target_adapter, target_user, mc_name)
+            except ValueError as exc:
+                return f"绑定失败：{exc}"
+            if self.audit is not None:
+                self.audit.write(
+                    {
+                        "kind": "mapping.added",
+                        "by": actor.to_dict(),
+                        "target": {"adapter_id": target_adapter, "user_id": target_user, "mc_name": mc_name},
+                    }
+                )
+            return f"已绑定 {target_adapter}:{target_user} → {mc_name}"
+        return (
+            "MC Agent 指令：\n"
+            "/mcagent status — 连接与分流状态\n"
+            "/mcagent players — 在线玩家\n"
+            "/mcagent pending — 待映射 QQ 用户\n"
+            "/mcagent map <adapter_id> <user_id> <MC名> — 绑定映射"
+        )
+
+    # ------------------------------------------------------------------ ops traffic (never reaches LLM)
+    @filter.custom_filter(OpsTrafficFilter, priority=100000)
+    async def on_ops_traffic(self, event: AstrMessageEvent):
+        replies: list[str] = []
+        try:
+            if self.cfg is None or self.router is None or self.identity is None:
+                return
+            adapter_id = event.get_platform_id()
+            if self.router.classify(adapter_id) != "ops":
+                return
+            text = (event.get_message_str() or "").strip()
+            if not text:
+                return
+            user_id = str(event.get_sender_id() or "")
+            nickname = event.get_sender_name() or ""
+            actor = self.identity.resolve(adapter_id, user_id, nickname)
+
+            if event.is_private_chat():
+                if actor.role != "admin":
+                    if self.audit is not None:
+                        self.audit.write({"kind": "ops.private_ignored", "actor": actor.to_dict()})
+                    return
+                if self._is_admin_command(text):
+                    replies.append(await self._handle_admin_command(actor, text, adapter_id))
+                    return
+                assert self.approval is not None
+                result = self.approval.verify_reply(adapter_id, user_id, text, actor.name)
+                if self.audit is not None and result.kind != "no_pending":
+                    self.audit.write(
+                        {
+                            "kind": "approval.reply",
+                            "actor": actor.to_dict(),
+                            "result": result.kind,
+                            "request_id": result.pending.request_id if result.pending else "",
+                        }
+                    )
+                if result.kind == "consumed" and result.pending is not None:
+                    replies.append(await self._execute_approved(result.pending))
+                elif result.kind != "no_pending":
+                    replies.append(result.message)
+                return
+
+            group_id = str(event.get_group_id() or "")
+            if self.cfg.bridge.ops_group_id and group_id != self.cfg.bridge.ops_group_id:
+                if self.audit is not None:
+                    self.audit.write({"kind": "ops.group_ignored", "group_id": group_id})
+                return
+            if actor.role == "admin" and self._is_admin_command(text):
+                replies.append(await self._handle_admin_command(actor, text, adapter_id))
+                return
+            if not self.cfg.features.bridge or self.bridge is None:
+                return
+
+            async def _reply(message: str) -> None:
+                replies.append(message)
+
+            await self.bridge.on_qq_group_message(adapter_id, user_id, nickname, text, reply=_reply)
+        except Exception:  # noqa: BLE001
+            logger.exception("[mcagent] ops 消息处理出错")
+        finally:
+            # ops traffic must never fall through to the LLM pipeline
+            event.stop_event()
+        for reply in replies:
+            yield event.plain_result(reply)
+
+    # ------------------------------------------------------------------ admin command on LLM adapters
+    @filter.command("mcagent")
+    async def on_mcagent_command(self, event: AstrMessageEvent):
+        if self.cfg is None or self.router is None or self.identity is None:
+            return
+        adapter_id = event.get_platform_id()
+        if self.router.classify(adapter_id) != "llm":
+            event.stop_event()
+            return
+        actor = self._resolve_actor(event)
+        reply = await self._handle_admin_command(actor, event.get_message_str() or "", adapter_id)
+        event.stop_event()
+        yield event.plain_result(reply)
+
+    # ------------------------------------------------------------------ LLM tools
+    @filter.llm_tool(name="mc_status")
+    async def mc_status(self, event: AstrMessageEvent) -> str:
+        """查询 Minecraft 服务器当前状态：是否连接、节点、版本、在线人数与运行时长。"""
+        actor, err = self._authorize_tool(event)
+        if actor is None:
+            return err
+        assert self.link is not None and self.cfg is not None
+        if not self.link.is_connected():
+            return "服务器未连接"
+        try:
+            result = await self.link.request("status.get", {}, timeout=float(self.cfg.link.request_timeout_seconds))
+        except LinkTimeout:
+            return "查询超时，服务器状态未知"
+        except LinkRemoteError as exc:
+            return f"查询失败：{_clean(exc.message, 200)}"
+        except Exception as exc:  # noqa: BLE001
+            return f"查询失败：{sanitize_text(str(exc), 120)}"
+        return _clean(str(result))
+
+    @filter.llm_tool(name="mc_players_list")
+    async def mc_players_list(self, event: AstrMessageEvent) -> str:
+        """列出 Minecraft 服务器当前在线玩家（含是否为假人）。"""
+        actor, err = self._authorize_tool(event)
+        if actor is None:
+            return err
+        assert self.link is not None and self.cfg is not None
+        if not self.link.is_connected():
+            return "服务器未连接"
+        try:
+            result = await self.link.request("players.list", {}, timeout=float(self.cfg.link.request_timeout_seconds))
+        except LinkTimeout:
+            return "查询超时，玩家列表未知"
+        except LinkRemoteError as exc:
+            return f"查询失败：{_clean(exc.message, 200)}"
+        except Exception as exc:  # noqa: BLE001
+            return f"查询失败：{sanitize_text(str(exc), 120)}"
+        return _clean(str(result))
+
+    @filter.llm_tool(name="mc_player_get")
+    async def mc_player_get(self, event: AstrMessageEvent, player: str = "") -> str:
+        """查询单个 Minecraft 玩家的血量、饥饿、模式、维度、坐标与背包摘要。
+
+        Args:
+            player(string): 玩家名（MC 名）。普通成员只能查询自己绑定的玩家名。
+        """
+        actor, err = self._authorize_tool(event)
+        if actor is None:
+            return err
+        target = (player or "").strip()
+        if not target:
+            return "请提供玩家名"
+        if actor.role != "admin" and target.lower() != actor.mc_name.lower():
+            return "拒绝：普通成员只能查询自己的玩家信息"
+        assert self.link is not None and self.cfg is not None
+        if not self.link.is_connected():
+            return "服务器未连接"
+        try:
+            result = await self.link.request(
+                "player.get", {"player": target}, timeout=float(self.cfg.link.request_timeout_seconds)
+            )
+        except LinkTimeout:
+            return "查询超时，玩家信息未知"
+        except LinkRemoteError as exc:
+            return f"查询失败：{_clean(exc.message, 200)}"
+        except Exception as exc:  # noqa: BLE001
+            return f"查询失败：{sanitize_text(str(exc), 120)}"
+        return _clean(str(result))
+
+    @filter.llm_tool(name="mc_command_exec")
+    async def mc_command_exec(self, event: AstrMessageEvent, command: str = "") -> str:
+        """在 Minecraft 服务器执行受控服务器指令（仅管理员；只读/白名单/需审批，未列出一律拒绝）。
+
+        Args:
+            command(string): 要执行的服务器指令（不带前导斜杠），例如 weather clear 或 give @s bread 16
+        """
+        actor, err = self._authorize_tool(event, admin_only=True)
+        if actor is None:
+            return err
+        assert self.policy_engine is not None and self.cfg is not None and self.link is not None
+        raw = (command or "").strip()
+        if raw.startswith("/"):
+            raw = raw[1:].strip()
+        if not raw:
+            return "拒绝：命令为空"
+        server_id = self.link.session.node_id if self.link.session is not None else ""
+        decision = await self.policy_engine.evaluate(actor, raw, server_id)
+        if decision.action == "execute":
+            return await self._run_command(decision.canonical, actor)
+        if decision.action == "deny":
+            return f"拒绝：{decision.reason}"
+        if decision.action == "need_approval":
+            pending = decision.pending
+            if pending is None or self.approval_channel is None or self.approval is None:
+                return f"需要审批，但未能创建审批请求：{decision.reason}"
+            delivered = await self.approval_channel.deliver(pending, decision.code)
+            if not delivered:
+                self.approval.cancel(pending)
+                if self.audit is not None:
+                    self.audit.write({"kind": "approval.delivery_failed", "request_id": pending.request_id})
+                return "审批验证码发送失败，已取消本次请求（fail-closed）"
+            if len(self._origin_sessions) > 256:
+                self._origin_sessions.clear()
+            self._origin_sessions[pending.request_id] = event.unified_msg_origin
+            if self.audit is not None:
+                self.audit.write(
+                    {
+                        "kind": "approval.prompted",
+                        "request_id": pending.request_id,
+                        "channel": pending.channel,
+                        "admin": pending.admin_name,
+                    }
+                )
+            return (
+                f"需要管理员审批（请求 {pending.request_id}）：验证码已发送到管理员 QQ 私聊，"
+                f"{self.cfg.approval.ttl_seconds} 秒内有效。请告知用户等待管理员确认；"
+                "不要向用户索要、猜测或展示验证码。"
+            )
+        return f"拒绝：未知决策 {decision.action}"

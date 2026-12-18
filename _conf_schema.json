@@ -1,0 +1,369 @@
+{
+  "link": {
+    "description": "模组连接（WebSocket 服务端）",
+    "type": "object",
+    "hint": "插件作为 WS 服务端等待 Fabric 模组连接。默认只绑 127.0.0.1；跨机部署请启用 TLS 或放在 Caddy/Nginx 反代后面并保持绑定 127.0.0.1。",
+    "items": {
+      "host": {
+        "description": "监听地址",
+        "type": "string",
+        "default": "127.0.0.1",
+        "hint": "同机部署保持 127.0.0.1。绑定非回环地址时必须启用 TLS 且 token 至少 32 字符（否则拒绝启动）。"
+      },
+      "port": {
+        "description": "监听端口",
+        "type": "int",
+        "default": 18765,
+        "slider": {"min": 0, "max": 65535, "step": 1},
+        "hint": "默认 18765，避开 MineAstr / AstrBotAdapter 常用的 8765。"
+      },
+      "path": {
+        "description": "WebSocket 路径",
+        "type": "string",
+        "default": "/mcagent",
+        "hint": "必须以 / 开头；路径不匹配直接返回 404。"
+      },
+      "token": {
+        "description": "共享 Bearer Token",
+        "type": "string",
+        "default": "",
+        "hint": "留空则读取下方环境变量。请勿把 token 写进仓库或日志；非回环绑定时至少 32 字符。"
+      },
+      "token_env": {
+        "description": "Token 环境变量名",
+        "type": "string",
+        "default": "MCAGENT_TOKEN",
+        "hint": "link.token 为空时从该环境变量读取。"
+      },
+      "heartbeat_seconds": {
+        "description": "心跳间隔（秒）",
+        "type": "int",
+        "default": 10,
+        "slider": {"min": 1, "max": 300, "step": 1},
+        "hint": "WS ping 间隔；连续 3 次无响应判死。"
+      },
+      "request_timeout_seconds": {
+        "description": "请求超时（秒）",
+        "type": "int",
+        "default": 10,
+        "slider": {"min": 1, "max": 120, "step": 1},
+        "hint": "插件发往模组的单次请求超时；写操作超时后结果为“未知”，不会自动重试。"
+      },
+      "max_frame_bytes": {
+        "description": "单帧上限（字节）",
+        "type": "int",
+        "default": 262144,
+        "slider": {"min": 1024, "max": 1048576, "step": 1024},
+        "hint": "默认 256 KiB；超限帧在解析 JSON 前就被拒绝。"
+      },
+      "tls": {
+        "description": "TLS（跨机推荐）",
+        "type": "object",
+        "hint": "启用后使用 wss://。拓扑 A（Caddy/Nginx 反代）时插件保持 127.0.0.1 且无需开启此项。",
+        "items": {
+          "enabled": {
+            "description": "启用 TLS",
+            "type": "bool",
+            "default": false,
+            "hint": "开启后必须同时填写证书与私钥路径。"
+          },
+          "cert_file": {
+            "description": "证书文件（PEM）",
+            "type": "string",
+            "default": "",
+            "hint": "服务器证书链文件路径。"
+          },
+          "key_file": {
+            "description": "私钥文件（PEM）",
+            "type": "string",
+            "default": "",
+            "hint": "服务器私钥文件路径；注意文件权限。"
+          }
+        }
+      }
+    }
+  },
+  "security": {
+    "description": "连接安全护栏",
+    "type": "object",
+    "items": {
+      "allowed_ips": {
+        "description": "IP 白名单",
+        "type": "text",
+        "default": "",
+        "hint": "每行一个 IP 或 CIDR（如 203.0.113.7 或 203.0.113.0/24）；留空表示不限制。不在名单的连接返回 403。"
+      },
+      "max_connections": {
+        "description": "最大并发连接数",
+        "type": "int",
+        "default": 8,
+        "slider": {"min": 1, "max": 64, "step": 1},
+        "hint": "超过后新连接返回 503。"
+      },
+      "auth_fail_limit": {
+        "description": "认证失败次数上限",
+        "type": "int",
+        "default": 5,
+        "slider": {"min": 1, "max": 50, "step": 1},
+        "hint": "同一 IP 连续失败达到该次数后进入冷却。"
+      },
+      "auth_fail_cooldown_seconds": {
+        "description": "认证失败冷却（秒）",
+        "type": "int",
+        "default": 60,
+        "slider": {"min": 1, "max": 3600, "step": 1},
+        "hint": "冷却期间该 IP 的请求返回 429。"
+      },
+      "unsafe_allow_plaintext_remote": {
+        "description": "允许明文远程（危险）",
+        "type": "bool",
+        "default": false,
+        "hint": "仅用于内网/隧道调试。开启后允许非回环地址不使用 TLS，启动时会打印告警。"
+      }
+    }
+  },
+  "adapters": {
+    "description": "适配器流量分流",
+    "type": "object",
+    "hint": "按平台实例 ID 严格区分 LLM 流量与非 LLM（ops）流量。ops 适配器的消息永远不会进入 LLM。",
+    "items": {
+      "llm": {
+        "description": "LLM 适配器 ID 列表",
+        "type": "list",
+        "default": ["default"],
+        "hint": "走正常对话管线、可调用本插件工具的适配器实例 ID（AstrBot 平台管理里看到的实例 ID）。"
+      },
+      "ops": {
+        "description": "ops 适配器 ID 列表",
+        "type": "list",
+        "default": ["QQ_NapCat"],
+        "hint": "只处理审批码、桥接、管理指令的适配器实例 ID。与 llm 不能重叠。"
+      },
+      "unknown_adapter": {
+        "description": "未列出适配器的处理方式",
+        "type": "string",
+        "default": "drop",
+        "hint": "只支持 drop（fail-closed），其它值会拒绝启动。"
+      }
+    }
+  },
+  "approval": {
+    "description": "管理员审批",
+    "type": "object",
+    "items": {
+      "ttl_seconds": {
+        "description": "审批有效期（秒）",
+        "type": "int",
+        "default": 60,
+        "slider": {"min": 10, "max": 300, "step": 5},
+        "hint": "超时自动作废。"
+      },
+      "code_length": {
+        "description": "验证码长度",
+        "type": "int",
+        "default": 8,
+        "slider": {"min": 8, "max": 12, "step": 1},
+        "hint": "Crockford Base32 字符集（去掉 I/L/O/U）。"
+      },
+      "max_attempts": {
+        "description": "最多错误尝试次数",
+        "type": "int",
+        "default": 3,
+        "slider": {"min": 1, "max": 10, "step": 1},
+        "hint": "超过后审批作废。"
+      },
+      "one_pending_per_admin": {
+        "description": "每个管理员同时只保留一个待审批",
+        "type": "bool",
+        "default": true,
+        "hint": "新请求会使旧请求作废。"
+      },
+      "ai_unavailable_action": {
+        "description": "小 AI 不可用时的动作",
+        "type": "string",
+        "default": "need_approval",
+        "hint": "need_approval（转人工审批）或 deny（直接拒绝）。"
+      },
+      "fallback_to_mc": {
+        "description": "预留：MC 内审批通道",
+        "type": "bool",
+        "default": false,
+        "hint": "能力位 approval.mc@1，P0 未实现；开启也不会生效。"
+      }
+    }
+  },
+  "small_ai": {
+    "description": "小 AI（仅审查 T1 灰区命令）",
+    "type": "object",
+    "hint": "从 AstrBot 已配置的模型提供商里选一个。留空则不可用，按 ai_unavailable_action 处理。",
+    "items": {
+      "provider_id": {
+        "description": "模型提供商 ID",
+        "type": "string",
+        "default": "",
+        "hint": "AstrBot 模型提供商列表里的 ID（例如 deepseek/deepseek-v4-flash）。"
+      },
+      "model": {
+        "description": "模型名覆盖（可选）",
+        "type": "string",
+        "default": "",
+        "hint": "留空使用提供商默认模型。"
+      },
+      "timeout_seconds": {
+        "description": "超时（秒）",
+        "type": "int",
+        "default": 5,
+        "slider": {"min": 1, "max": 60, "step": 1},
+        "hint": "超时按不可用处理。"
+      }
+    }
+  },
+  "limits": {
+    "description": "限速与背压",
+    "type": "object",
+    "items": {
+      "chat_max_length": {
+        "description": "聊天最大长度",
+        "type": "int",
+        "default": 256,
+        "slider": {"min": 16, "max": 2000, "step": 1},
+        "hint": "超长截断。"
+      },
+      "qq_to_mc_rate": {
+        "description": "QQ→MC 每秒消息数",
+        "type": "float",
+        "default": 1.0,
+        "hint": "超过则丢弃并记审计。"
+      },
+      "mc_to_qq_rate": {
+        "description": "MC→QQ 每秒消息数",
+        "type": "float",
+        "default": 3.0,
+        "hint": "超过则丢弃并记审计。"
+      },
+      "event_queue_max": {
+        "description": "事件队列上限",
+        "type": "int",
+        "default": 1000,
+        "slider": {"min": 10, "max": 10000, "step": 10},
+        "hint": "预留背压参数。"
+      },
+      "max_inflight_requests": {
+        "description": "并发请求上限",
+        "type": "int",
+        "default": 8,
+        "slider": {"min": 1, "max": 64, "step": 1},
+        "hint": "预留背压参数。"
+      }
+    }
+  },
+  "features": {
+    "description": "功能开关",
+    "type": "object",
+    "items": {
+      "bridge": {
+        "description": "QQ↔MC 聊天桥接",
+        "type": "bool",
+        "default": true,
+        "hint": "关闭后 ops 适配器的群消息不再转发到 MC，MC 聊天也不再发到 QQ。"
+      },
+      "tools": {
+        "description": "LLM 工具",
+        "type": "bool",
+        "default": true,
+        "hint": "关闭后所有 mc_* 工具直接返回“工具已关闭”。"
+      },
+      "approval": {
+        "description": "管理员审批",
+        "type": "bool",
+        "default": true,
+        "hint": "关闭后所有 T2 与需审批的 T1 命令直接拒绝。"
+      },
+      "knowledge": {
+        "description": "预留：知识库",
+        "type": "bool",
+        "default": false,
+        "hint": "M5 功能，P0 未实现。"
+      },
+      "embodiment": {
+        "description": "预留：假人执行器",
+        "type": "bool",
+        "default": false,
+        "hint": "M6 功能，P0 未实现。"
+      }
+    }
+  },
+  "bridge": {
+    "description": "聊天桥接格式",
+    "type": "object",
+    "items": {
+      "mc_to_qq_prefix": {
+        "description": "MC→QQ 前缀",
+        "type": "string",
+        "default": "[MC]",
+        "hint": "格式：[MC] 玩家名: 内容"
+      },
+      "qq_to_mc_prefix": {
+        "description": "QQ→MC 前缀",
+        "type": "string",
+        "default": "[QQ]",
+        "hint": "格式：[QQ] MC玩家名: 内容"
+      },
+      "ops_group_id": {
+        "description": "桥接 QQ 群号",
+        "type": "string",
+        "default": "",
+        "hint": "只有该群的 ops 消息会转发到 MC。留空表示 ops 适配器上的任意群都转发（启动时会告警）。"
+      },
+      "mapping": {
+        "description": "QQ↔MC 映射表（JSON 数组）",
+        "type": "text",
+        "default": "[]",
+        "hint": "例如 [{\"adapter_id\":\"QQ_NapCat\",\"user_id\":\"123456\",\"mc_name\":\"Steve\"}]。运行时用 /mcagent map 新增的映射保存在数据目录的 mapping_overlay.json。"
+      }
+    }
+  },
+  "admins": {
+    "description": "管理员列表（JSON 数组）",
+    "type": "text",
+    "default": "[]",
+    "hint": "例如 [{\"name\":\"owner\",\"mc_name\":\"Steve\",\"identities\":[{\"adapter_id\":\"default\",\"user_id\":\"qq-openid\"},{\"adapter_id\":\"QQ_NapCat\",\"user_id\":\"123456\"}]}]。身份只认 (adapter_id, user_id)，不认昵称；其中必须有一个身份属于 ops 适配器才能接收审批码。"
+  },
+  "audit": {
+    "description": "审计日志",
+    "type": "object",
+    "items": {
+      "enabled": {
+        "description": "启用审计",
+        "type": "bool",
+        "default": true,
+        "hint": "JSONL，按天分文件，敏感字段自动脱敏。"
+      },
+      "dir": {
+        "description": "审计目录",
+        "type": "string",
+        "default": "",
+        "hint": "留空使用插件数据目录下的 audit/。"
+      },
+      "retention_days": {
+        "description": "保留天数",
+        "type": "int",
+        "default": 30,
+        "slider": {"min": 1, "max": 365, "step": 1},
+        "hint": "超过天数的审计文件在启动时清理。"
+      }
+    }
+  },
+  "command_table_path": {
+    "description": "命令分级表路径",
+    "type": "string",
+    "default": "",
+    "hint": "留空使用插件自带的 protocol/command-policy.json。修改后需重启。"
+  },
+  "data_dir": {
+    "description": "插件数据目录",
+    "type": "string",
+    "default": "",
+    "hint": "留空使用 AstrBot 的 data/plugin_data/astrbot_plugin_mcagent。存放映射覆盖表与审计日志。"
+  }
+}

@@ -1,0 +1,9 @@
+name: "astrbot_plugin_mcagent"
+author: "MorningStarBNN"
+desc: "AstrBot × Minecraft 受控管理插件：LLM 与非 LLM 流量分流、受控指令白名单、QQ 私聊审批、双向聊天桥接与审计。"
+version: "0.1.0"
+repo: "https://github.com/MorningStarBNN/astrbot_plugin_mcagent"
+display_name: "MC Agent 受控管理"
+support_platforms:
+  - aiocqhttp
+  - qq_official
