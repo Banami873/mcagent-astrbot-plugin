@@ -1,0 +1,36 @@
+"""Approval delivery channels.
+
+P0 ships only :class:`QQPrivateApprovalChannel`: the verification code is sent
+to the admin's private chat on the ops adapter. The MC channel (``approval.mc@1``)
+is reserved and not implemented in P0.
+"""
+
+from __future__ import annotations
+
+from typing import Awaitable, Callable
+
+from .approval import Pending, format_code
+
+
+class QQPrivateApprovalChannel:
+    """Deliver the approval code through the ops adapter's private chat."""
+
+    name = "qq_private"
+
+    def __init__(self, sender: Callable[[str, str, str], Awaitable[bool]]):
+        self._sender = sender
+
+    async def deliver(self, pending: Pending, code: str) -> bool:
+        adapter_id, user_id = pending.admin_identity
+        ttl = max(1, int(pending.expires_at - pending.created_at))
+        text = (
+            "【MC Agent 审批】\n"
+            f"请求：{pending.command}\n"
+            f"验证码：{format_code(code)}\n"
+            f"{ttl} 秒内回复本验证码确认；回复其他内容或超时都会作废。\n"
+            "请勿把验证码转发给任何人。"
+        )
+        try:
+            return bool(await self._sender(adapter_id, user_id, text))
+        except Exception:  # noqa: BLE001 - delivery failure is reported as False (fail-closed)
+            return False
