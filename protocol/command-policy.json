@@ -1,0 +1,80 @@
+{
+  "version": 1,
+  "description": "Shared command tier table (plugin rule layer + mod guard). default = deny. Paths are literal command path tokens after Brigadier-style parsing; argument tokens are validated by constraints.",
+  "default": "deny",
+  "max_command_length": 256,
+  "deny_if_contains": [
+    "clickEvent",
+    "click_event",
+    "run_command"
+  ],
+  "tiers": {
+    "T0": [
+      {"path": ["list"], "ai_review": false},
+      {"path": ["time", "query"], "ai_review": false},
+      {"path": ["whitelist", "list"], "ai_review": false},
+      {"path": ["seed"], "ai_review": false}
+    ],
+    "T1": [
+      {"path": ["weather", "clear"], "ai_review": false},
+      {"path": ["weather", "rain"], "ai_review": true, "args": {"duration": {"max": 600}}},
+      {"path": ["weather", "thunder"], "ai_review": true, "args": {"duration": {"max": 600}}},
+      {"path": ["time", "set", "day"], "ai_review": false},
+      {"path": ["time", "set", "noon"], "ai_review": false},
+      {"path": ["time", "set", "night"], "ai_review": false},
+      {"path": ["time", "set", "midnight"], "ai_review": false},
+      {
+        "path": ["give"],
+        "ai_review": true,
+        "constraints": {
+          "targets": "self_only",
+          "max_count": 64,
+          "allow_components": false
+        }
+      }
+    ],
+    "T2": [
+      {"path": ["op"], "ai_review": false},
+      {"path": ["deop"], "ai_review": false},
+      {"path": ["kick"], "ai_review": false},
+      {"path": ["ban"], "ai_review": false},
+      {"path": ["pardon"], "ai_review": false},
+      {"path": ["whitelist", "add"], "ai_review": false},
+      {"path": ["whitelist", "remove"], "ai_review": false},
+      {"path": ["gamemode"], "ai_review": false},
+      {"path": ["tp"], "ai_review": false},
+      {"path": ["difficulty"], "ai_review": false},
+      {"path": ["gamerule"], "ai_review": false}
+    ],
+    "T3": [
+      {"path": ["stop"]},
+      {"path": ["ban-ip"]},
+      {"path": ["pardon-ip"]},
+      {"path": ["reload"]},
+      {"path": ["datapack"]},
+      {"path": ["function"]},
+      {"path": ["schedule"]},
+      {"path": ["tick"]},
+      {"path": ["forceload"]},
+      {"path": ["publish"]},
+      {"path": ["transfer"]},
+      {"path": ["execute"]},
+      {"path": ["tellraw"]},
+      {"path": ["title"]},
+      {"path": ["setblock"]},
+      {"path": ["fill"]},
+      {"path": ["clone"]},
+      {"path": ["summon"]},
+      {"path": ["item"]},
+      {"path": ["loot"]},
+      {"path": ["data"]},
+      {"path": ["worldborder"]},
+      {"path": ["save-all"]},
+      {"path": ["save-off"]},
+      {"path": ["save-on"]},
+      {"path": ["spawnpoint"]},
+      {"path": ["whitelist", "on"]},
+      {"path": ["whitelist", "off"]}
+    ]
+  }
+}
