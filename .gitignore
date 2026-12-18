@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual environments
+.venv/
+venv/
+
+# Local runtime data / secrets
+data/
+*.pem
+*.key
+*.crt
+!tests/**/*.pem
+
+# Editors
+.idea/
+.vscode/
+.DS_Store
