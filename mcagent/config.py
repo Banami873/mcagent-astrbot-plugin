@@ -1,0 +1,397 @@
+"""Configuration loading, defaults and safety validation.
+
+All connection parameters, constants and toggles live here (G11).
+Security guardrails (cross-machine, D2-v0.3):
+  * binding a non-loopback address requires a token and TLS, unless
+    ``security.unsafe_allow_plaintext_remote`` is explicitly enabled;
+  * non-loopback tokens must be at least 32 characters.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+from dataclasses import dataclass, field
+from typing import Any, Mapping
+
+LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+TOKEN_ENV_DEFAULT = "MCAGENT_TOKEN"
+
+
+class ConfigError(ValueError):
+    """Raised when the configuration is missing or unsafe."""
+
+
+@dataclass
+class TlsConfig:
+    enabled: bool = False
+    cert_file: str = ""
+    key_file: str = ""
+
+
+@dataclass
+class LinkConfig:
+    host: str = "127.0.0.1"
+    port: int = 18765
+    path: str = "/mcagent"
+    token: str = ""
+    token_env: str = TOKEN_ENV_DEFAULT
+    heartbeat_seconds: int = 10
+    request_timeout_seconds: int = 10
+    max_frame_bytes: int = 262144
+
+
+@dataclass
+class SecurityConfig:
+    allowed_ips: list[str] = field(default_factory=list)
+    max_connections: int = 8
+    auth_fail_limit: int = 5
+    auth_fail_cooldown_seconds: int = 60
+    unsafe_allow_plaintext_remote: bool = False
+
+
+@dataclass
+class AdaptersConfig:
+    llm: list[str] = field(default_factory=list)
+    ops: list[str] = field(default_factory=list)
+    unknown_adapter: str = "drop"
+
+
+@dataclass
+class ApprovalConfig:
+    ttl_seconds: int = 60
+    code_length: int = 8
+    max_attempts: int = 3
+    one_pending_per_admin: bool = True
+    ai_unavailable_action: str = "need_approval"  # or "deny"
+    fallback_to_mc: bool = False  # reserved (approval.mc@1), not implemented in P0
+
+
+@dataclass
+class SmallAIConfig:
+    provider_id: str = ""
+    model: str = ""
+    timeout_seconds: int = 5
+
+
+@dataclass
+class LimitsConfig:
+    chat_max_length: int = 256
+    qq_to_mc_rate: float = 1.0  # messages per second
+    mc_to_qq_rate: float = 3.0
+    event_queue_max: int = 1000
+    max_inflight_requests: int = 8
+
+
+@dataclass
+class FeaturesConfig:
+    bridge: bool = True
+    tools: bool = True
+    approval: bool = True
+    knowledge: bool = False
+    embodiment: bool = False
+
+
+@dataclass
+class BridgeConfig:
+    mc_to_qq_prefix: str = "[MC]"
+    qq_to_mc_prefix: str = "[QQ]"
+    ops_group_id: str = ""
+    mapping: list[dict[str, str]] = field(default_factory=list)
+
+
+@dataclass
+class AdminConfig:
+    name: str = ""
+    mc_name: str = ""
+    identities: list[dict[str, str]] = field(default_factory=list)
+
+
+@dataclass
+class AuditConfig:
+    enabled: bool = True
+    dir: str = ""
+    retention_days: int = 30
+
+
+@dataclass
+class Config:
+    link: LinkConfig = field(default_factory=LinkConfig)
+    tls: TlsConfig = field(default_factory=TlsConfig)
+    security: SecurityConfig = field(default_factory=SecurityConfig)
+    adapters: AdaptersConfig = field(default_factory=AdaptersConfig)
+    approval: ApprovalConfig = field(default_factory=ApprovalConfig)
+    small_ai: SmallAIConfig = field(default_factory=SmallAIConfig)
+    limits: LimitsConfig = field(default_factory=LimitsConfig)
+    features: FeaturesConfig = field(default_factory=FeaturesConfig)
+    bridge: BridgeConfig = field(default_factory=BridgeConfig)
+    admins: list[AdminConfig] = field(default_factory=list)
+    audit: AuditConfig = field(default_factory=AuditConfig)
+    command_table_path: str = ""
+    data_dir: str = ""
+
+    def is_loopback(self) -> bool:
+        return self.link.host in LOOPBACK_HOSTS
+
+
+def _as_bool(value: Any, default: bool) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes", "on"}
+    return bool(value)
+
+
+def _as_int(value: Any, default: int, name: str) -> int:
+    if value is None or value == "":
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError) as exc:
+        raise ConfigError(f"{name} 必须是整数") from exc
+
+
+def _as_float(value: Any, default: float, name: str) -> float:
+    if value is None or value == "":
+        return default
+    try:
+        return float(value)
+    except (TypeError, ValueError) as exc:
+        raise ConfigError(f"{name} 必须是数字") from exc
+
+
+def _as_str_list(value: Any, name: str) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return []
+        if text.startswith("["):
+            try:
+                value = json.loads(text)
+            except json.JSONDecodeError as exc:
+                raise ConfigError(f"{name} 不是合法的 JSON 数组") from exc
+        else:
+            return [part.strip() for part in re.split(r"[,\n]+", text) if part.strip()]
+    if not isinstance(value, list):
+        raise ConfigError(f"{name} 必须是字符串列表")
+    return [str(item).strip() for item in value if str(item).strip()]
+
+
+def _as_json_list(value: Any, name: str) -> list[dict]:
+    if value is None or value == "":
+        return []
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except json.JSONDecodeError as exc:
+            raise ConfigError(f"{name} 不是合法的 JSON") from exc
+    if not isinstance(value, list):
+        raise ConfigError(f"{name} 必须是 JSON 数组")
+    result: list[dict] = []
+    for item in value:
+        if not isinstance(item, dict):
+            raise ConfigError(f"{name} 的每一项必须是对象")
+        result.append({str(k): str(v) for k, v in item.items()})
+    return result
+
+
+def load_config(raw: Mapping[str, Any] | None, env: Mapping[str, str] | None = None) -> Config:
+    """Build a validated Config from AstrBot's plugin config dict."""
+
+    raw = dict(raw or {})
+    env = os.environ if env is None else env
+
+    link_raw = dict(raw.get("link") or {})
+    tls_raw = dict(link_raw.get("tls") or raw.get("tls") or {})
+    security_raw = dict(raw.get("security") or {})
+    adapters_raw = dict(raw.get("adapters") or {})
+    approval_raw = dict(raw.get("approval") or {})
+    small_ai_raw = dict(raw.get("small_ai") or raw.get("policy", {}).get("small_ai") or {})
+    limits_raw = dict(raw.get("limits") or {})
+    features_raw = dict(raw.get("features") or {})
+    bridge_raw = dict(raw.get("bridge") or {})
+    audit_raw = dict(raw.get("audit") or {})
+
+    token_env = str(link_raw.get("token_env") or TOKEN_ENV_DEFAULT).strip() or TOKEN_ENV_DEFAULT
+    token = str(link_raw.get("token") or "").strip() or str(env.get(token_env, "") or "").strip()
+
+    cfg = Config(
+        link=LinkConfig(
+            host=str(link_raw.get("host") or "127.0.0.1").strip(),
+            port=_as_int(link_raw.get("port"), 18765, "link.port"),
+            path=str(link_raw.get("path") or "/mcagent").strip(),
+            token=token,
+            token_env=token_env,
+            heartbeat_seconds=_as_int(link_raw.get("heartbeat_seconds"), 10, "link.heartbeat_seconds"),
+            request_timeout_seconds=_as_int(link_raw.get("request_timeout_seconds"), 10, "link.request_timeout_seconds"),
+            max_frame_bytes=_as_int(link_raw.get("max_frame_bytes"), 262144, "link.max_frame_bytes"),
+        ),
+        tls=TlsConfig(
+            enabled=_as_bool(tls_raw.get("enabled"), False),
+            cert_file=str(tls_raw.get("cert_file") or "").strip(),
+            key_file=str(tls_raw.get("key_file") or "").strip(),
+        ),
+        security=SecurityConfig(
+            allowed_ips=_as_str_list(security_raw.get("allowed_ips"), "security.allowed_ips"),
+            max_connections=_as_int(security_raw.get("max_connections"), 8, "security.max_connections"),
+            auth_fail_limit=_as_int(security_raw.get("auth_fail_limit"), 5, "security.auth_fail_limit"),
+            auth_fail_cooldown_seconds=_as_int(
+                security_raw.get("auth_fail_cooldown_seconds"), 60, "security.auth_fail_cooldown_seconds"
+            ),
+            unsafe_allow_plaintext_remote=_as_bool(
+                security_raw.get("unsafe_allow_plaintext_remote"), False
+            ),
+        ),
+        adapters=AdaptersConfig(
+            llm=_as_str_list(adapters_raw.get("llm"), "adapters.llm"),
+            ops=_as_str_list(adapters_raw.get("ops"), "adapters.ops"),
+            unknown_adapter=str(adapters_raw.get("unknown_adapter") or "drop").strip(),
+        ),
+        approval=ApprovalConfig(
+            ttl_seconds=_as_int(approval_raw.get("ttl_seconds"), 60, "approval.ttl_seconds"),
+            code_length=_as_int(approval_raw.get("code_length"), 8, "approval.code_length"),
+            max_attempts=_as_int(approval_raw.get("max_attempts"), 3, "approval.max_attempts"),
+            one_pending_per_admin=_as_bool(approval_raw.get("one_pending_per_admin"), True),
+            ai_unavailable_action=str(approval_raw.get("ai_unavailable_action") or "need_approval").strip(),
+            fallback_to_mc=_as_bool(approval_raw.get("fallback_to_mc"), False),
+        ),
+        small_ai=SmallAIConfig(
+            provider_id=str(small_ai_raw.get("provider_id") or "").strip(),
+            model=str(small_ai_raw.get("model") or "").strip(),
+            timeout_seconds=_as_int(small_ai_raw.get("timeout_seconds"), 5, "small_ai.timeout_seconds"),
+        ),
+        limits=LimitsConfig(
+            chat_max_length=_as_int(limits_raw.get("chat_max_length"), 256, "limits.chat_max_length"),
+            qq_to_mc_rate=_as_float(limits_raw.get("qq_to_mc_rate"), 1.0, "limits.qq_to_mc_rate"),
+            mc_to_qq_rate=_as_float(limits_raw.get("mc_to_qq_rate"), 3.0, "limits.mc_to_qq_rate"),
+            event_queue_max=_as_int(limits_raw.get("event_queue_max"), 1000, "limits.event_queue_max"),
+            max_inflight_requests=_as_int(
+                limits_raw.get("max_inflight_requests"), 8, "limits.max_inflight_requests"
+            ),
+        ),
+        features=FeaturesConfig(
+            bridge=_as_bool(features_raw.get("bridge"), True),
+            tools=_as_bool(features_raw.get("tools"), True),
+            approval=_as_bool(features_raw.get("approval"), True),
+            knowledge=_as_bool(features_raw.get("knowledge"), False),
+            embodiment=_as_bool(features_raw.get("embodiment"), False),
+        ),
+        bridge=BridgeConfig(
+            mc_to_qq_prefix=str(bridge_raw.get("mc_to_qq_prefix") or "[MC]").strip() or "[MC]",
+            qq_to_mc_prefix=str(bridge_raw.get("qq_to_mc_prefix") or "[QQ]").strip() or "[QQ]",
+            ops_group_id=str(bridge_raw.get("ops_group_id") or "").strip(),
+            mapping=_as_json_list(bridge_raw.get("mapping"), "bridge.mapping"),
+        ),
+        admins=[],
+        audit=AuditConfig(
+            enabled=_as_bool(audit_raw.get("enabled"), True),
+            dir=str(audit_raw.get("dir") or "").strip(),
+            retention_days=_as_int(audit_raw.get("retention_days"), 30, "audit.retention_days"),
+        ),
+        command_table_path=str(raw.get("command_table_path") or "").strip(),
+        data_dir=str(raw.get("data_dir") or "").strip(),
+    )
+
+    cfg.admins = _parse_admins(raw.get("admins"))
+
+    validate_config(cfg)
+    return cfg
+
+
+def _parse_admins(value: Any) -> list[AdminConfig]:
+    if value is None or value == "":
+        return []
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except json.JSONDecodeError as exc:
+            raise ConfigError("admins 不是合法的 JSON") from exc
+    if not isinstance(value, list):
+        raise ConfigError("admins 必须是 JSON 数组")
+    admins: list[AdminConfig] = []
+    for item in value:
+        if not isinstance(item, dict):
+            raise ConfigError("admins 的每一项必须是对象")
+        identities_raw = item.get("identities") or []
+        if isinstance(identities_raw, str):
+            try:
+                identities_raw = json.loads(identities_raw)
+            except json.JSONDecodeError as exc:
+                raise ConfigError("admins[].identities 不是合法的 JSON") from exc
+        if not isinstance(identities_raw, list):
+            raise ConfigError("admins[].identities 必须是数组")
+        identities: list[dict[str, str]] = []
+        for ident in identities_raw:
+            if not isinstance(ident, dict):
+                raise ConfigError("admins[].identities 的每一项必须是对象")
+            adapter_id = str(ident.get("adapter_id", "")).strip()
+            user_id = str(ident.get("user_id", "")).strip()
+            if not adapter_id or not user_id:
+                raise ConfigError("admins[].identities 每项都需要 adapter_id 与 user_id")
+            identities.append({"adapter_id": adapter_id, "user_id": user_id})
+        admins.append(
+            AdminConfig(
+                name=str(item.get("name", "")).strip(),
+                mc_name=str(item.get("mc_name", "")).strip(),
+                identities=identities,
+            )
+        )
+    return admins
+
+
+def validate_config(cfg: Config) -> None:
+    link = cfg.link
+    if not (0 <= link.port <= 65535):
+        raise ConfigError("link.port 必须在 0–65535 之间（0 = 由系统分配，仅测试用）")
+    if not link.path.startswith("/"):
+        raise ConfigError("link.path 必须以 / 开头")
+    if not (1024 <= link.max_frame_bytes <= 1048576):
+        raise ConfigError("link.max_frame_bytes 必须在 1024–1048576 之间")
+    if not (1 <= link.heartbeat_seconds <= 300):
+        raise ConfigError("link.heartbeat_seconds 必须在 1–300 之间")
+    if not (1 <= link.request_timeout_seconds <= 120):
+        raise ConfigError("link.request_timeout_seconds 必须在 1–120 之间")
+
+    if cfg.tls.enabled and (not cfg.tls.cert_file or not cfg.tls.key_file):
+        raise ConfigError("link.tls.enabled=true 时必须同时配置 cert_file 与 key_file")
+
+    if not cfg.is_loopback():
+        if not cfg.security.unsafe_allow_plaintext_remote and not cfg.tls.enabled:
+            raise ConfigError(
+                "跨机部署必须启用 TLS（link.tls.enabled=true，或放在 Caddy/Nginx 反代后面并绑定 127.0.0.1）。"
+                "如确需明文远程，请显式设置 security.unsafe_allow_plaintext_remote=true。"
+            )
+        if len(link.token) < 32:
+            raise ConfigError("非回环绑定时 link.token 至少 32 个字符（或用环境变量 MCAGENT_TOKEN）")
+
+    if not (10 <= cfg.approval.ttl_seconds <= 300):
+        raise ConfigError("approval.ttl_seconds 必须在 10–300 之间")
+    if not (8 <= cfg.approval.code_length <= 12):
+        raise ConfigError("approval.code_length 必须在 8–12 之间")
+    if not (1 <= cfg.approval.max_attempts <= 10):
+        raise ConfigError("approval.max_attempts 必须在 1–10 之间")
+    if cfg.approval.ai_unavailable_action not in {"need_approval", "deny"}:
+        raise ConfigError("approval.ai_unavailable_action 只能是 need_approval 或 deny")
+
+    if not (16 <= cfg.limits.chat_max_length <= 2000):
+        raise ConfigError("limits.chat_max_length 必须在 16–2000 之间")
+    if cfg.limits.qq_to_mc_rate <= 0 or cfg.limits.mc_to_qq_rate <= 0:
+        raise ConfigError("聊天限速必须大于 0")
+    if cfg.limits.event_queue_max < 10:
+        raise ConfigError("limits.event_queue_max 至少 10")
+
+    if cfg.adapters.unknown_adapter != "drop":
+        raise ConfigError("adapters.unknown_adapter 只支持 drop（fail-closed）")
+    overlap = set(cfg.adapters.llm) & set(cfg.adapters.ops)
+    if overlap:
+        raise ConfigError(f"适配器不能同时属于 llm 与 ops：{sorted(overlap)}")
+
+    if cfg.security.max_connections < 1:
+        raise ConfigError("security.max_connections 至少 1")
+    if cfg.security.auth_fail_limit < 1 or cfg.security.auth_fail_cooldown_seconds < 1:
+        raise ConfigError("认证退避参数必须大于 0")
