@@ -108,3 +108,30 @@ def test_admins_json_string_supported():
     )
     cfg = load_config(raw, env={})
     assert cfg.admins[0].identities == [{"adapter_id": "ops-1", "user_id": "u1"}]
+
+
+def test_conf_schema_defaults_load():
+    import json
+    from pathlib import Path
+
+    schema_path = Path(__file__).resolve().parents[1] / "_conf_schema.json"
+    schema = json.loads(schema_path.read_text(encoding="utf-8"))
+
+    def collect(node):
+        out = {}
+        for key, spec in node.items():
+            if not isinstance(spec, dict) or "type" not in spec:
+                continue
+            if spec["type"] == "object" and isinstance(spec.get("items"), dict):
+                out[key] = collect(spec["items"])
+            elif "default" in spec:
+                out[key] = spec["default"]
+        return out
+
+    raw = collect(schema)
+    cfg = load_config(raw, env={})
+    assert cfg.link.port == 18765
+    assert cfg.adapters.llm == ["default"]
+    assert cfg.adapters.ops == ["QQ_NapCat"]
+    assert cfg.bridge.mapping == []
+    assert cfg.admins == []

@@ -36,3 +36,34 @@ def test_capability_negotiation_keeps_lower_version_and_unknown():
     assert out == ["status.get@1", "players.list@1", "event.chat@1"]
     assert P.has_capability(out, "status.get")
     assert not P.has_capability(out, "bogus.method")
+
+
+def test_protocol_fixtures():
+    import json
+    from pathlib import Path
+
+    from mcagent.protocol import (
+        ProtocolError,
+        negotiate_capabilities,
+        parse_envelope,
+    )
+
+    root = Path(__file__).resolve().parents[1]
+    data = json.loads((root / "protocol" / "fixtures" / "envelopes.json").read_text(encoding="utf-8"))
+    for case in data["envelopes"]:
+        env = parse_envelope(case["raw"])
+        if case["kind"] == "request":
+            assert env.is_request and env.raw["method"] == case["method"]
+        elif case["kind"] == "response":
+            assert env.is_response
+        else:
+            assert env.is_event
+    for case in data["invalid"]:
+        try:
+            parse_envelope(case["raw"])
+        except ProtocolError as exc:
+            assert exc.code == case["code"], case["name"]
+        else:
+            raise AssertionError(f"expected ProtocolError for {case['name']}")
+    caps = data["capabilities"]
+    assert negotiate_capabilities(caps["offered"], caps["supported"]) == caps["negotiated"]
