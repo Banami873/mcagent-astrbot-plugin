@@ -1,0 +1,15 @@
+#!/bin/sh
+# post-commit: 每次提交后把已提交的插件内容同步到 AstrBot 的 plugins 目录。
+# 同步失败不会影响本次提交（post-commit 的退出码也不影响提交结果）。
+root=$(git rev-parse --show-toplevel)
+if [ -x "$root/.venv/Scripts/python.exe" ]; then
+  PY="$root/.venv/Scripts/python.exe"
+elif [ -x "$root/.venv/bin/python" ]; then
+  PY="$root/.venv/bin/python"
+elif command -v python >/dev/null 2>&1; then
+  PY=python
+else
+  echo "[mcagent-sync] 找不到 python，跳过同步" >&2
+  exit 0
+fi
+"$PY" "$root/scripts/sync_to_astrbot.py" || echo "[mcagent-sync] 同步失败，提交已保留" >&2
