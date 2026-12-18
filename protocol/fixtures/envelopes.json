@@ -1,0 +1,36 @@
+{
+  "version": 1,
+  "envelopes": [
+    {
+      "name": "request",
+      "raw": "{\"jsonrpc\":\"2.0\",\"id\":\"req-1\",\"method\":\"status.get\",\"params\":{}}",
+      "kind": "request",
+      "method": "status.get"
+    },
+    {
+      "name": "result",
+      "raw": "{\"jsonrpc\":\"2.0\",\"id\":\"req-1\",\"result\":{\"ok\":true}}",
+      "kind": "response"
+    },
+    {
+      "name": "error",
+      "raw": "{\"jsonrpc\":\"2.0\",\"id\":\"req-1\",\"error\":{\"code\":-32005,\"message\":\"denied by guard\",\"data\":{\"reason\":\"tier T3\"}}}",
+      "kind": "response"
+    },
+    {
+      "name": "event",
+      "raw": "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"event\":\"chat\",\"event_id\":1,\"ts\":1790000000000,\"data\":{\"player_name\":\"Steve\",\"message\":\"hi\",\"is_bot\":false}}}",
+      "kind": "event"
+    }
+  ],
+  "invalid": [
+    {"name": "not_json", "raw": "hello", "code": -32700},
+    {"name": "not_object", "raw": "[1,2,3]", "code": -32600},
+    {"name": "wrong_jsonrpc", "raw": "{\"jsonrpc\":\"1.0\",\"id\":\"1\",\"method\":\"x\"}", "code": -32600}
+  ],
+  "capabilities": {
+    "offered": ["status.get@2", "players.list@1", "unknown.method@1", "badformat"],
+    "supported": ["status.get@1", "players.list@3", "player.get@1"],
+    "negotiated": ["status.get@1", "players.list@1"]
+  }
+}
