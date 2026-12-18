@@ -1,0 +1,110 @@
+import pytest
+
+from mcagent.config import ConfigError, load_config
+from tests.conftest import TOKEN, make_raw
+
+
+def test_defaults_and_env_token():
+    raw = make_raw()
+    raw["link"]["token"] = ""
+    cfg = load_config(raw, env={"MCAGENT_TOKEN": TOKEN})
+    assert cfg.link.token == TOKEN
+    assert cfg.link.port == 18765
+    assert cfg.link.path == "/mcagent"
+    assert cfg.approval.ttl_seconds == 60
+    assert cfg.approval.code_length == 8
+    assert cfg.approval.max_attempts == 3
+    assert cfg.approval.ai_unavailable_action == "need_approval"
+    assert cfg.adapters.llm == ["llm-1"]
+    assert cfg.adapters.ops == ["ops-1"]
+    assert cfg.features.bridge is True
+    assert cfg.is_loopback()
+
+
+def test_remote_bind_requires_tls():
+    raw = make_raw(link={"host": "0.0.0.0", "port": 18765, "path": "/mcagent", "token": TOKEN})
+    with pytest.raises(ConfigError, match="TLS"):
+        load_config(raw, env={})
+
+
+def test_remote_bind_requires_long_token():
+    raw = make_raw(
+        link={
+            "host": "0.0.0.0",
+            "port": 18765,
+            "path": "/mcagent",
+            "token": "short",
+            "tls": {"enabled": True, "cert_file": "cert.pem", "key_file": "key.pem"},
+        }
+    )
+    with pytest.raises(ConfigError, match="32"):
+        load_config(raw, env={})
+
+
+def test_remote_bind_with_tls_and_long_token_ok():
+    raw = make_raw(
+        link={
+            "host": "0.0.0.0",
+            "port": 18765,
+            "path": "/mcagent",
+            "token": TOKEN,
+            "tls": {"enabled": True, "cert_file": "cert.pem", "key_file": "key.pem"},
+        }
+    )
+    cfg = load_config(raw, env={})
+    assert cfg.tls.enabled is True
+    assert not cfg.is_loopback()
+
+
+def test_remote_plaintext_requires_explicit_unsafe_flag():
+    raw = make_raw(
+        link={"host": "0.0.0.0", "port": 18765, "path": "/mcagent", "token": TOKEN},
+        security={"unsafe_allow_plaintext_remote": True},
+    )
+    cfg = load_config(raw, env={})
+    assert cfg.security.unsafe_allow_plaintext_remote is True
+
+
+def test_adapter_overlap_rejected():
+    raw = make_raw(adapters={"llm": ["a"], "ops": ["a"]})
+    with pytest.raises(ConfigError, match="适配器"):
+        load_config(raw, env={})
+
+
+def test_unknown_adapter_policy_must_be_drop():
+    raw = make_raw(adapters={"llm": [], "ops": [], "unknown_adapter": "llm"})
+    with pytest.raises(ConfigError, match="drop"):
+        load_config(raw, env={})
+
+
+def test_bad_bounds_rejected():
+    raw = make_raw(approval={"ttl_seconds": 5})
+    with pytest.raises(ConfigError):
+        load_config(raw, env={})
+    raw = make_raw(approval={"code_length": 4})
+    with pytest.raises(ConfigError):
+        load_config(raw, env={})
+    raw = make_raw(approval={"ai_unavailable_action": "allow"})
+    with pytest.raises(ConfigError):
+        load_config(raw, env={})
+    raw = make_raw(link={"host": "127.0.0.1", "port": 18765, "path": "mcagent", "token": TOKEN})
+    with pytest.raises(ConfigError):
+        load_config(raw, env={})
+
+
+def test_admins_and_mapping_parsed():
+    cfg = load_config(make_raw(), env={})
+    assert len(cfg.admins) == 1
+    assert cfg.admins[0].name == "owner"
+    assert cfg.admins[0].identities[1] == {"adapter_id": "ops-1", "user_id": "ops-openid-owner"}
+    assert cfg.bridge.mapping[0]["mc_name"] == "Alex"
+
+
+def test_admins_json_string_supported():
+    raw = make_raw()
+    raw["admins"] = (
+        '[{"name":"owner","mc_name":"Steve","identities":'
+        '[{"adapter_id":"ops-1","user_id":"u1"}]}]'
+    )
+    cfg = load_config(raw, env={})
+    assert cfg.admins[0].identities == [{"adapter_id": "ops-1", "user_id": "u1"}]
