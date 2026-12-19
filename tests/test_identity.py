@@ -48,6 +48,22 @@ def test_ops_identity_lookup():
     assert svc.ops_identity("nobody") is None
 
 
+def test_mc_actor_must_match_configured_admin_and_owner():
+    svc = make_service()
+    assert svc.admin_for_mc_actor("Steve").name == "owner"
+    assert svc.admin_for_mc_actor("owner").name == "owner"
+    assert svc.admin_for_mc_actor("Mono_official") is None
+    assert svc.canonical_admin_name("Mono_official") == ""
+    assert svc.is_owner("Steve") is False  # owner_name 未配置
+
+    cfg = load_config(make_raw(owner_name="owner"), env={})
+    svc2 = IdentityService(cfg, data_dir=None)
+    assert svc2.canonical_admin_name("Steve") == "owner"
+    assert svc2.is_owner("Steve") is True
+    assert svc2.is_owner("owner") is True
+    assert svc2.is_owner("Mono_official") is False
+
+
 def test_unknown_user_pending_and_mapping(tmp_path):
     svc = make_service(tmp_path)
     entry = svc.note_unknown("ops-1", "openid-new", "新人", "大家好")

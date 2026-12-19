@@ -65,9 +65,12 @@ class IdentityService:
         self._unified = unified_api
         self._admins_by_identity: dict[tuple[str, str], AdminConfig] = {}
         self._admins_by_name: dict[str, AdminConfig] = {}
+        self._admins_by_mc_name: dict[str, AdminConfig] = {}
         for admin in config.admins:
             if admin.name:
                 self._admins_by_name[admin.name] = admin
+            if admin.mc_name:
+                self._admins_by_mc_name[admin.mc_name.lower()] = admin
             for ident in admin.identities:
                 self._admins_by_identity[(ident["adapter_id"], ident["user_id"])] = admin
 
@@ -358,6 +361,30 @@ class IdentityService:
 
     def admin_for_identity(self, adapter_id: str, user_id: str) -> AdminConfig | None:
         return self._admins_by_identity.get((adapter_id, user_id))
+
+    def admin_for_mc_actor(self, actor_name: str) -> AdminConfig | None:
+        """Resolve an in-game name sent by the mod to a configured admin entry.
+
+        The mod sends the server-side player name; accept either the configured
+        ``mc_name`` or the admin entry ``name`` (case-insensitive) and never
+        promote an unknown name to admin.
+        """
+
+        value = str(actor_name or "").strip()
+        if not value:
+            return None
+        admin = self._admins_by_mc_name.get(value.lower())
+        if admin is not None:
+            return admin
+        return self._admins_by_name.get(value)
+
+    def canonical_admin_name(self, actor_name: str) -> str:
+        admin = self.admin_for_mc_actor(actor_name)
+        return admin.name if admin is not None and admin.name else ""
+
+    def is_owner(self, actor_name: str) -> bool:
+        owner = (self.config.owner_name or "").strip()
+        return bool(owner) and self.canonical_admin_name(actor_name) == owner
 
     def pending_list(self) -> list[dict[str, Any]]:
         return sorted(self._pending.values(), key=lambda x: x.get("last_seen", 0), reverse=True)

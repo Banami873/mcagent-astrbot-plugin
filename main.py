@@ -4,10 +4,12 @@ Responsibilities:
   * run the WebSocket link server that the Fabric mod connects to;
   * hard-intercept messages from ``adapters.ops`` before they can reach the LLM
     (high-priority custom filter + ``stop_event``), routing them only to
-    deterministic handlers: approval-code replies, QQ<->MC bridge, admin commands;
+    deterministic handlers: approval-code replies, QQ<->MC bridge, read-only
+    admin diagnostics;
   * expose LLM tools (``mc_status`` / ``mc_players_list`` / ``mc_player_get`` /
     ``mc_command_exec``) that are only usable on ``adapters.llm``;
-  * run the policy pipeline: identity -> whitelist rules -> small AI -> approval.
+  * entry methods only convert input/output; approval lifecycle is owned by
+    ``mcagent.approval_flow`` and the policy pipeline.
 
 Messages from adapters that are in neither list are ignored (fail-closed).
 """
@@ -16,7 +18,6 @@ import asyncio
 import logging
 import os
 import re
-import time
 import uuid
 from pathlib import Path
 from typing import Any
@@ -32,6 +33,7 @@ from astrbot.core.star.filter.custom_filter import CustomFilter
 from astrbot.core.star.star_tools import StarTools
 
 from .mcagent.approval import ApprovalManager
+from .mcagent.approval_flow import ApprovalFlow
 from .mcagent.audit import AuditLog
 from .mcagent.bridge import Bridge, sanitize_text
 from .mcagent.channels import DualApprovalChannel, MCPrivateApprovalChannel, QQPrivateApprovalChannel
@@ -181,6 +183,7 @@ class MCAgentPlugin(Star):
         self.identity: IdentityService | None = None
         self.approval: ApprovalManager | None = None
         self.approval_channel: QQPrivateApprovalChannel | None = None
+        self.approval_flow: ApprovalFlow | None = None
         self.policy_engine: PolicyEngine | None = None
         self.audit: AuditLog | None = None
         self.bridge: Bridge | None = None
@@ -189,7 +192,6 @@ class MCAgentPlugin(Star):
         self.conversation: ConversationService | None = None
         self._mc_connected = False
         self._tasks: set[asyncio.Task] = set()
-        self._origin_sessions: dict[str, str] = {}
         self._started = False
 
         try:
@@ -240,6 +242,10 @@ class MCAgentPlugin(Star):
             except Exception as exc:  # noqa: BLE001
                 logger.error(f"[mcagent] 本地状态库初始化失败：{exc}")
                 self.state = None
+        if cfg.features.approval and self.state is None:
+            # 审批决定不能以内存字典当重启依据：状态库不可用时直接关闭审批能力。
+            logger.error("[mcagent] 审批已开启但本地状态库不可用，审批能力关闭（fail-closed）")
+            cfg.features.approval = False
         self.approval = ApprovalManager(cfg.approval, state=self.state)
         self.approval_channel = DualApprovalChannel(
             QQPrivateApprovalChannel(self._send_ops_private),
@@ -273,6 +279,15 @@ class MCAgentPlugin(Star):
         self.policy_engine = PolicyEngine(
             cfg, policy, self.approval, self.identity, small_ai, self.audit
         )
+        self.approval_flow = ApprovalFlow(
+            config=cfg,
+            policy_engine=self.policy_engine,
+            approval=self.approval,
+            channel=self.approval_channel,
+            audit=self.audit,
+            execute_command=self._run_command,
+            notify_origin=self._notify_origin,
+        )
         if cfg.features.privacy and self.state is not None:
             try:
                 self.privacy = ConsentStore(self.state, self.identity)
@@ -298,7 +313,7 @@ class MCAgentPlugin(Star):
         _OPS_ADAPTER_IDS.update(cfg.adapters.ops)
 
         if cfg.adapters.ops and not cfg.bridge.ops_group_id:
-            logger.warning("[mcagent] bridge.ops_group_id 为空：ops 适配器上的任意群消息都会被当作桥接群")
+            logger.warning("[mcagent] bridge.ops_group_id 为空：群内绑定、桥接与管理指令一律不消费（fail-closed）")
         if cfg.security.unsafe_allow_plaintext_remote and not cfg.tls.enabled and not cfg.is_loopback():
             logger.warning("[mcagent] 已开启 unsafe_allow_plaintext_remote：跨机明文传输不受保护")
         target = (
@@ -561,55 +576,91 @@ class MCAgentPlugin(Star):
                 )
 
     async def _handle_admin_request(self, data: dict) -> None:
-        """M01/M02：模组侧 PlayerCommandGate 拦截的真人直输敏感命令，接入审批流。
+        """M01/M02：模组侧 PlayerCommandGate 拦截的真人直输敏感命令，接入统一审批流。
 
-        原命令已在模组侧取消（不重放）；这里按现有策略引擎建立申请并投递到审批通道。
-        管理员名字（actor）必须能解析出 ops 身份，否则策略引擎会 fail-closed 拒绝。
+        原命令已在模组侧取消（不重放）。事件里的 actor 是服务端玩家名，必须能在
+        配置的管理员名单（mc_name/name）中解析，否则按 fail-closed 拒绝，绝不凭
+        线缆里的名字直接授予 admin 角色。审批人始终是配置的服主。
         """
-        if self.cfg is None or self.policy_engine is None or self.approval is None or self.approval_channel is None:
+
+        if (
+            self.cfg is None
+            or self.identity is None
+            or self.approval_flow is None
+        ):
             return
         actor_name = str(data.get("actor", "")).strip()
         command = str(data.get("command", "")).strip()
         request_id = str(data.get("request_id", "")).strip()
         if not actor_name or not command:
             return
+        admin = self.identity.admin_for_mc_actor(actor_name)
+        if admin is None:
+            if self.audit is not None:
+                self.audit.write(
+                    {
+                        "kind": "admin.request.denied",
+                        "request_id": request_id,
+                        "actor": actor_name[:32],
+                        "reason": "actor 不在配置的管理员名单中",
+                    }
+                )
+            return
+        actor = Actor(
+            adapter_id="mc",
+            user_id=actor_name,
+            role="admin",
+            name=admin.name or actor_name,
+            mc_name=admin.mc_name or actor_name,
+            mc_names=(admin.mc_name or actor_name,),
+        )
         server_id = self.link.session.node_id if self.link is not None and self.link.session is not None else ""
-        actor = Actor(adapter_id="mc", user_id=actor_name, role="admin", name=actor_name, mc_name=actor_name)
         try:
-            decision = await self.policy_engine.evaluate(actor, command, server_id)
+            outcome = await self.approval_flow.request(
+                actor,
+                command,
+                server_id=server_id,
+                origin="mc_direct",
+            )
         except Exception as exc:  # noqa: BLE001
             if self.audit is not None:
-                self.audit.write({"kind": "admin.request.error", "request_id": request_id, "error": sanitize_text(str(exc), 160)})
+                self.audit.write(
+                    {"kind": "admin.request.error", "request_id": request_id, "error": sanitize_text(str(exc), 160)}
+                )
             return
-        if decision.action == "need_approval" and decision.pending is not None:
-            pending = decision.pending
-            delivered = await self.approval_channel.deliver(pending, decision.code)
-            if not delivered:
-                self.approval.cancel(pending)
-                if self.audit is not None:
-                    self.audit.write({"kind": "approval.delivery_failed", "request_id": pending.request_id, "origin": "mc_direct", "mod_request_id": request_id})
-                return
+        if outcome.action == "need_approval" and outcome.pending is not None:
             if self.audit is not None:
-                self.audit.write({"kind": "approval.prompted", "request_id": pending.request_id, "origin": "mc_direct", "mod_request_id": request_id, "admin": pending.admin_name, "requester": pending.requester, "tier": pending.tier})
-        elif decision.action != "execute":
-            if self.audit is not None:
-                self.audit.write({"kind": "admin.request.denied", "request_id": request_id, "actor": actor_name, "reason": decision.reason})
+                self.audit.write({"kind": "admin.request.linked", "request_id": request_id, "approval_id": outcome.pending.request_id})
+        elif outcome.action != "execute" and self.audit is not None:
+            self.audit.write(
+                {"kind": "admin.request.denied", "request_id": request_id, "actor": actor_name, "reason": outcome.reason}
+            )
         # execute 分支不重放原输入：模组侧已取消，放行类命令走原生命令路径
 
     async def _handle_approval_reply(self, data: dict) -> None:
         """M03：服主在 MC 内 /mc approve|reject 的私有事件，进入同一审批记录。"""
-        if self.approval is None or self.cfg is None:
+
+        if self.approval_flow is None or self.cfg is None or self.identity is None:
             return
         request_id = str(data.get("request_id", "")).strip()
         decision = str(data.get("decision", "")).strip()
         actor_name = str(data.get("actor", "")).strip()
-        if not request_id:
+        if not request_id or not actor_name:
             return
-        result = self.approval.decide_mc(request_id, decision, actor_name)
-        if self.audit is not None:
-            self.audit.write({"kind": "approval.reply.mc", "request_id": request_id, "actor": actor_name, "result": result.kind})
-        if result.kind == "approved" and result.pending is not None:
-            await self._execute_approved(result.pending)
+        # 事件 actor 是服务端玩家名；只有配置的服主本人可以决定，其他人不进入状态机。
+        canonical = self.identity.canonical_admin_name(actor_name)
+        if not canonical or not self.identity.is_owner(actor_name):
+            if self.audit is not None:
+                self.audit.write(
+                    {
+                        "kind": "approval.reply.mc",
+                        "request_id": request_id,
+                        "actor": actor_name[:32],
+                        "result": "not_admin",
+                    }
+                )
+            return
+        await self.approval_flow.decide_mc(request_id, decision, canonical)
 
     # ------------------------------------------------------------------ identity helpers
     @staticmethod
@@ -715,49 +766,18 @@ class MCAgentPlugin(Star):
         )
         return _format_command_result(result)
 
-    async def _execute_approved(self, pending) -> str:
-        assert self.audit is not None
-        self.audit.write(
-            {
-                "kind": "approval.consumed",
-                "request_id": pending.request_id,
-                "admin": pending.admin_name,
-                "command": pending.command,
-            }
-        )
-        actor = Actor(
-            adapter_id=pending.admin_identity[0],
-            user_id=pending.admin_identity[1],
-            role="admin",
-            name=pending.admin_name,
-            mc_name="",
-        )
-        if self.approval is not None:
-            if not self.approval.claim_execution(pending.request_id):
-                return f"请求 {pending.request_id}：已处理或不可再次执行"
-        proof = {
-            "channel": pending.channel,
-            "request_id": pending.request_id,
-            "admin": pending.admin_name,
-            "command_hash": pending.command_hash,
-            "approved_at": int(time.time()),
-        }
-        execution_key = self.approval.execution_key(pending.request_id) if self.approval is not None else ""
-        text = await self._run_command(pending.command, actor, proof=proof, idempotency_key=execution_key)
-        status = "unknown" if text.startswith("结果未知") else ("done" if text.startswith("已执行") else "failed")
-        if self.approval is not None:
-            self.approval.finish_execution(pending.request_id, status, text[:180])
-        umo = self._origin_sessions.pop(pending.request_id, "")
-        if umo:
-            await self._notify_origin(umo, f"[MC Agent] 审批请求 {pending.request_id} 已确认：{text}")
-        return f"请求 {pending.request_id}：{text}"
-
-    # ------------------------------------------------------------------ admin commands
+    # ------------------------------------------------------------------ admin diagnostics
     @staticmethod
     def _is_admin_command(text: str) -> bool:
         return is_admin_command(text)
 
     async def _handle_admin_command(self, actor: Actor, text: str, adapter_id: str) -> str:
+        """Read-only operator diagnostics on the ops/LLM adapter.
+
+        Mutating legacy subcommands (``/mcagent map``, ``/mcagent pending``) were
+        removed: bindings go through the G02c/G02d self-bind paths only.
+        """
+
         assert self.cfg is not None and self.identity is not None and self.link is not None
         if actor.role != "admin":
             return "只有管理员可以使用 /mcagent 指令"
@@ -780,6 +800,7 @@ class MCAgentPlugin(Star):
                 )
             lines.append(f"适配器：llm={self.cfg.adapters.llm} ops={self.cfg.adapters.ops}")
             lines.append(f"映射 {len(self.identity.mapping_list())} 条，待映射 {len(self.identity.pending_list())} 条")
+            lines.append(f"审批人：{self.cfg.owner_name or '未配置（审批 fail-closed）'}")
             return "\n".join(lines)
         if sub == "players":
             if not self.link.is_connected():
@@ -806,41 +827,11 @@ class MCAgentPlugin(Star):
                         flags.append(f"ping={p.get('ping')}")
                     lines.append(f"- {name}" + (f"（{'，'.join(flags)}）" if flags else ""))
             return "在线玩家：\n" + "\n".join(lines)
-        if sub == "pending":
-            pending = self.identity.pending_list()
-            if not pending:
-                return "没有待映射的 QQ 用户"
-            lines = [
-                f"- {item.get('adapter_id')}:{item.get('user_id')} 昵称={item.get('nickname', '')} "
-                f"次数={item.get('count', 0)} 最近：{_clean(str(item.get('last_text', '')), 40)}"
-                for item in pending[:30]
-            ]
-            return "待映射用户（用 /mcagent map <adapter_id> <user_id> <MC名> 绑定）：\n" + "\n".join(lines)
-        if sub == "map":
-            if len(args) < 4:
-                return "用法：/mcagent map <adapter_id> <user_id> <MC名>"
-            target_adapter, target_user, mc_name = args[1], args[2], args[3]
-            if not MC_NAME_RE.match(mc_name):
-                return "MC 名只能是 1–16 位字母、数字或下划线"
-            try:
-                self.identity.map_user(target_adapter, target_user, mc_name)
-            except ValueError as exc:
-                return f"绑定失败：{exc}"
-            if self.audit is not None:
-                self.audit.write(
-                    {
-                        "kind": "mapping.added",
-                        "by": actor.to_dict(),
-                        "target": {"adapter_id": target_adapter, "user_id": target_user, "mc_name": mc_name},
-                    }
-                )
-            return f"已绑定 {target_adapter}:{target_user} → {mc_name}"
         return (
-            "MC Agent 指令：\n"
-            "/mcagent status — 连接与分流状态\n"
+            "MC Agent 只读诊断指令：\n"
+            "/mcagent status — 连接、分流与审批人配置\n"
             "/mcagent players — 在线玩家\n"
-            "/mcagent pending — 待映射 QQ 用户\n"
-            "/mcagent map <adapter_id> <user_id> <MC名> — 绑定映射"
+            "绑定请使用 QQ 群 /mc bind <MC名> 或游戏内 /mc bind <QQ号>。"
         )
 
     # ------------------------------------------------------------------ ops traffic (approval/admin only; other messages still reach LLM)
@@ -873,35 +864,33 @@ class MCAgentPlugin(Star):
                     consumed = True
                     replies.append(await self._handle_admin_command(actor, text, adapter_id))
                 elif route == "approval":
-                    assert self.approval is not None
+                    assert self.approval_flow is not None
                     # pending.admin_identity is the admin's configured ops identity; use it
                     # for verification even if unified_id rewrote the event's sender id.
                     verify_uid = canonical_user_id
                     ops_identity = self.identity.ops_identity(actor.name)
                     if ops_identity is not None and ops_identity[0] == adapter_id:
                         verify_uid = ops_identity[1]
-                    result = self.approval.verify_reply(adapter_id, verify_uid, text, actor.name)
-                    if result.kind != "no_pending":
+                    outcome = await self.approval_flow.decide_qq(
+                        adapter_id,
+                        verify_uid,
+                        text,
+                        actor.name,
+                        actor=actor.to_dict(),
+                    )
+                    if outcome.result.kind != "no_pending":
                         consumed = True
-                        if self.audit is not None:
-                            self.audit.write(
-                                {
-                                    "kind": "approval.reply",
-                                    "actor": actor.to_dict(),
-                                    "result": result.kind,
-                                    "request_id": result.pending.request_id if result.pending else "",
-                                }
-                            )
-                        if result.kind == "consumed" and result.pending is not None:
-                            replies.append(await self._execute_approved(result.pending))
+                        if outcome.execution_text:
+                            replies.append(outcome.execution_text)
                         else:
-                            replies.append(result.message)
+                            replies.append(outcome.result.message)
                 # route == "pass": not ops traffic — leave the event alone so the normal
                 # LLM chat pipeline still answers on this adapter.
                 return
 
             group_id = str(event.get_group_id() or "")
-            if self.cfg.bridge.ops_group_id and group_id != self.cfg.bridge.ops_group_id:
+            # 群内 ops 流量必须先命中指定群；未配置或不在指定群时一律不消费、不授权。
+            if not in_designated_group(group_id, self.cfg.bridge.ops_group_id):
                 return
             route = ops_group_route(
                 text, is_admin=is_admin, trigger=self.cfg.bridge.qq_trigger_prefix
@@ -911,8 +900,6 @@ class MCAgentPlugin(Star):
                 replies.append(await self._handle_admin_command(actor, text, adapter_id))
                 return
             if route == "bind":
-                if not in_designated_group(group_id, self.cfg.bridge.ops_group_id):
-                    return
                 consumed = True
                 reply = handle_qq_bind(
                     self.identity,
@@ -1116,40 +1103,30 @@ class MCAgentPlugin(Star):
         actor, err = self._authorize_tool(event, admin_only=True)
         if actor is None:
             return err
-        assert self.policy_engine is not None and self.cfg is not None and self.link is not None
+        assert self.approval_flow is not None and self.cfg is not None and self.link is not None
         raw = (command or "").strip()
         if raw.startswith("/"):
             raw = raw[1:].strip()
         if not raw:
             return "拒绝：命令为空"
         server_id = self.link.session.node_id if self.link.session is not None else ""
-        decision = await self.policy_engine.evaluate(actor, raw, server_id)
-        if decision.action == "execute":
-            return await self._run_command(decision.canonical, actor)
-        if decision.action == "deny":
-            return f"拒绝：{decision.reason}"
-        if decision.action == "need_approval":
-            pending = decision.pending
-            if pending is None or self.approval_channel is None or self.approval is None:
-                return f"需要审批，但未能创建审批请求：{decision.reason}"
-            delivered = await self.approval_channel.deliver(pending, decision.code)
-            if not delivered:
-                self.approval.cancel(pending)
-                if self.audit is not None:
-                    self.audit.write({"kind": "approval.delivery_failed", "request_id": pending.request_id})
-                return "审批验证码发送失败，已取消本次请求（fail-closed）"
-            if len(self._origin_sessions) > 256:
-                self._origin_sessions.clear()
-            self._origin_sessions[pending.request_id] = event.unified_msg_origin
-            if self.audit is not None:
-                self.audit.write(
-                    {
-                        "kind": "approval.prompted",
-                        "request_id": pending.request_id,
-                        "channel": pending.channel,
-                        "admin": pending.admin_name,
-                    }
-                )
+        outcome = await self.approval_flow.request(
+            actor,
+            raw,
+            server_id=server_id,
+            origin_umo=event.unified_msg_origin,
+            origin="llm_tool",
+        )
+        if outcome.action == "execute":
+            return await self._run_command(outcome.canonical, actor)
+        if outcome.action == "deny":
+            if outcome.delivery_failed:
+                return outcome.reason
+            return f"拒绝：{outcome.reason}"
+        if outcome.action == "need_approval":
+            pending = outcome.pending
+            if pending is None:
+                return f"需要审批，但未能创建审批请求：{outcome.reason}"
             same_chat = bool(
                 event.is_private_chat()
                 and pending.admin_identity
@@ -1169,4 +1146,4 @@ class MCAgentPlugin(Star):
                 f"（不在当前会话中），{ttl} 秒内有效。请告知对方命令已提交、需要等服主确认；"
                 "不要向任何人索要、猜测或展示验证码。"
             )
-        return f"拒绝：未知决策 {decision.action}"
+        return f"拒绝：未知决策 {outcome.action}"

@@ -60,12 +60,14 @@ class ConsentStore:
 
     # ------------------------------------------------------------------ binding versions
     def _version_row(self, owner: tuple[str, str]) -> tuple[int, bool]:
+        """Binding versions are owned here only; identity bindings are never a fallback."""
+
         rows = self.state.query(
             "SELECT version, bound FROM binding_version WHERE adapter_id=? AND user_id=?",
             owner,
         )
         if not rows:
-            return 0, bool(self.identity.bindings_for(*owner))
+            return 0, False
         return int(rows[0]["version"]), bool(rows[0]["bound"])
 
     def _current_version(self, owner: tuple[str, str]) -> int:
