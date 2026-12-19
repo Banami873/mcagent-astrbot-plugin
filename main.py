@@ -33,10 +33,12 @@ from astrbot.core.star.star_tools import StarTools
 from .mcagent.approval import ApprovalManager
 from .mcagent.audit import AuditLog
 from .mcagent.bridge import Bridge, sanitize_text
-from .mcagent.channels import QQPrivateApprovalChannel
+from .mcagent.channels import DualApprovalChannel, MCPrivateApprovalChannel, QQPrivateApprovalChannel
 from .mcagent.config import Config, ConfigError, load_config
 from .mcagent.identity import Actor, IdentityService
-from .mcagent.ingress import TrafficRouter
+from .mcagent.ingress import TrafficRouter, handle_qq_bind, parse_bind_command
+from .mcagent.privacy import Audience, ConsentStore
+from .mcagent.state import StateStore
 from .mcagent.link.outbound import OutboundLink
 from .mcagent.link.server import (
     LinkNotConnected,
@@ -119,6 +121,11 @@ def _clean(text: Any, limit: int = TOOL_OUTPUT_LIMIT) -> str:
     return text
 
 
+def safe_mc_name(name: Any) -> str:
+    text = str(name or "")
+    return text if MC_NAME_RE.match(text) else ""
+
+
 def _format_command_result(result: Any) -> str:
     if isinstance(result, dict):
         executed = bool(result.get("executed"))
@@ -153,6 +160,9 @@ class MCAgentPlugin(Star):
         self.policy_engine: PolicyEngine | None = None
         self.audit: AuditLog | None = None
         self.bridge: Bridge | None = None
+        self.state: StateStore | None = None
+        self.privacy: ConsentStore | None = None
+        self._mc_connected = False
         self._tasks: set[asyncio.Task] = set()
         self._origin_sessions: dict[str, str] = {}
         self._started = False
@@ -199,8 +209,17 @@ class MCAgentPlugin(Star):
         audit_dir = Path(cfg.audit.dir) if cfg.audit.dir else data_dir / "audit"
         self.audit = AuditLog(audit_dir, enabled=cfg.audit.enabled, retention_days=cfg.audit.retention_days)
         self.identity = IdentityService(cfg, data_dir)
-        self.approval = ApprovalManager(cfg.approval)
-        self.approval_channel = QQPrivateApprovalChannel(self._send_ops_private)
+        if cfg.features.privacy or cfg.features.approval:
+            try:
+                self.state = StateStore(data_dir / "mono-a.sqlite3")
+            except Exception as exc:  # noqa: BLE001
+                logger.error(f"[mcagent] 本地状态库初始化失败：{exc}")
+                self.state = None
+        self.approval = ApprovalManager(cfg.approval, state=self.state)
+        self.approval_channel = DualApprovalChannel(
+            QQPrivateApprovalChannel(self._send_ops_private),
+            MCPrivateApprovalChannel(self._send_mc_private_approval),
+        )
         self.router = TrafficRouter(cfg.adapters)
 
         if cfg.small_ai.provider_id:
@@ -228,6 +247,12 @@ class MCAgentPlugin(Star):
         self.policy_engine = PolicyEngine(
             cfg, policy, self.approval, self.identity, small_ai, self.audit
         )
+        if cfg.features.privacy and self.state is not None:
+            try:
+                self.privacy = ConsentStore(self.state, self.identity)
+            except Exception as exc:  # noqa: BLE001
+                logger.error(f"[mcagent] 隐私授权存储初始化失败（能力关闭）：{exc}")
+                self.privacy = None
 
         _OPS_ADAPTER_IDS.clear()
         _OPS_ADAPTER_IDS.update(cfg.adapters.ops)
@@ -302,10 +327,35 @@ class MCAgentPlugin(Star):
             try:
                 if self.approval is not None:
                     self.approval.expire_stale()
+                await self._sync_online_state()
             except asyncio.CancelledError:
                 raise
             except Exception:  # noqa: BLE001
                 logger.exception("[mcagent] 维护任务出错")
+
+    async def _sync_online_state(self) -> None:
+        """Reconcile online roster on connect / reconnect transitions (G02d)."""
+
+        if self.identity is None or self.link is None or self.cfg is None:
+            return
+        connected = bool(self.link.is_connected())
+        if not connected:
+            if self._mc_connected:
+                self.identity.mark_online_unknown()
+            self._mc_connected = False
+            return
+        if self._mc_connected:
+            return
+        try:
+            result = await self.link.request(
+                "players.list", {}, timeout=float(self.cfg.link.request_timeout_seconds)
+            )
+        except Exception:  # noqa: BLE001
+            self.identity.mark_online_unknown()
+            return
+        players = result.get("players", []) if isinstance(result, dict) else []
+        self.identity.sync_online(players)
+        self._mc_connected = True
 
     # ------------------------------------------------------------------ senders
     async def _send_ops_private(self, adapter_id: str, user_id: str, text: str) -> bool:
@@ -353,6 +403,19 @@ class MCAgentPlugin(Star):
             return
         raise RuntimeError("没有可用的 ops 平台实例")
 
+    async def _send_mc_private_approval(self, pending, text: str) -> bool:
+        if self.link is None or self.cfg is None or not self.link.is_connected():
+            return False
+        try:
+            await self.link.request(
+                "approval.prompt",
+                {"request_id": pending.request_id, "text": text},
+                timeout=float(self.cfg.link.request_timeout_seconds),
+            )
+            return True
+        except Exception:  # noqa: BLE001
+            return False
+
     async def _notify_origin(self, umo: str, text: str) -> None:
         try:
             await self.context.send_message(umo, MessageChain().message(text))
@@ -381,6 +444,32 @@ class MCAgentPlugin(Star):
         if event == "chat" and self.bridge is not None:
             await self.bridge.on_mc_chat(data)
             return
+        if self.identity is not None:
+            if event == "player.join":
+                self.identity.on_player_join(str(data.get("player_name", "")))
+            elif event == "player.leave":
+                self.identity.on_player_leave(str(data.get("player_name", "")))
+            elif event == "identity.bind":
+                outcome = self.identity.self_bind_from_mc(
+                    str(data.get("qq", "")), str(data.get("mc_name", ""))
+                )
+                if self.audit is not None:
+                    self.audit.write({
+                        "kind": "identity.bind.mc",
+                        "mc_name": outcome.mc_name or str(data.get("mc_name", ""))[:16],
+                        "result": outcome.kind,
+                    })
+            elif event == "privacy.grant" and self.privacy is not None:
+                owner = (str(data.get("adapter_id", "")), str(data.get("user_id", "")))
+                audience = Audience(str(data.get("audience_kind", "")), str(data.get("audience_id", "")))
+                outcome = self.privacy.grant(
+                    owner=owner,
+                    item_ref=str(data.get("item_ref", "")),
+                    audience=audience,
+                    granter=owner,
+                )
+                if self.audit is not None:
+                    self.audit.write({"kind": "privacy.grant", "ok": outcome.ok, "item_ref": str(data.get("item_ref", ""))[:64]})
         if self.audit is not None:
             self.audit.write({"kind": "mc.event", "event": event, "data": data})
 
@@ -442,13 +531,15 @@ class MCAgentPlugin(Star):
         return actor, ""
 
     # ------------------------------------------------------------------ command execution
-    async def _run_command(self, canonical: str, actor: Actor, proof: dict | None = None) -> str:
+    async def _run_command(
+        self, canonical: str, actor: Actor, proof: dict | None = None, idempotency_key: str = ""
+    ) -> str:
         assert self.cfg is not None and self.link is not None and self.audit is not None
         if not self.link.is_connected():
             return "失败：Minecraft 服务器未连接"
         params: dict[str, Any] = {
             "command": canonical,
-            "idempotency_key": uuid.uuid4().hex,
+            "idempotency_key": idempotency_key or uuid.uuid4().hex,
             "actor": actor.to_dict(),
         }
         if proof:
@@ -492,6 +583,9 @@ class MCAgentPlugin(Star):
             name=pending.admin_name,
             mc_name="",
         )
+        if self.approval is not None:
+            if not self.approval.claim_execution(pending.request_id):
+                return f"请求 {pending.request_id}：已处理或不可再次执行"
         proof = {
             "channel": pending.channel,
             "request_id": pending.request_id,
@@ -499,7 +593,11 @@ class MCAgentPlugin(Star):
             "command_hash": pending.command_hash,
             "approved_at": int(time.time()),
         }
-        text = await self._run_command(pending.command, actor, proof=proof)
+        execution_key = self.approval.execution_key(pending.request_id) if self.approval is not None else ""
+        text = await self._run_command(pending.command, actor, proof=proof, idempotency_key=execution_key)
+        status = "unknown" if text.startswith("结果未知") else ("done" if text.startswith("已执行") else "failed")
+        if self.approval is not None:
+            self.approval.finish_execution(pending.request_id, status, text[:180])
         umo = self._origin_sessions.pop(pending.request_id, "")
         if umo:
             await self._notify_origin(umo, f"[MC Agent] 审批请求 {pending.request_id} 已确认：{text}")
@@ -657,13 +755,25 @@ class MCAgentPlugin(Star):
             if actor.role == "admin" and self._is_admin_command(text):
                 replies.append(await self._handle_admin_command(actor, text, adapter_id))
                 return
+            if parse_bind_command(text) is not None:
+                reply = handle_qq_bind(self.identity, adapter_id, canonical_user_id, text, self.privacy)
+                if reply:
+                    replies.append(reply)
+                return
             if not self.cfg.features.bridge or self.bridge is None:
                 return
 
             async def _reply(message: str) -> None:
                 replies.append(message)
 
-            await self.bridge.on_qq_group_message(adapter_id, canonical_user_id, nickname, text, reply=_reply)
+            message_id = ""
+            try:
+                message_id = str(getattr(getattr(event, "message_obj", None), "message_id", "") or "")
+            except Exception:  # noqa: BLE001
+                message_id = ""
+            await self.bridge.handle_qq_group_message(
+                adapter_id, canonical_user_id, nickname, text, reply=_reply, message_id=message_id
+            )
         except Exception:  # noqa: BLE001
             logger.exception("[mcagent] ops 消息处理出错")
         finally:
