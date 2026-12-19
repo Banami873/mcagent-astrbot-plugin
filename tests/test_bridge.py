@@ -91,3 +91,84 @@ async def test_admin_can_send_with_mc_name(tmp_path):
     bridge, _, link, _, _ = build(tmp_path)
     await bridge.on_qq_group_message("ops-1", "ops-openid-owner", "群主", "hi")
     assert link.requests[0][1]["text"] == "[QQ] Steve: hi"
+
+
+# --- G02 / G02d: #mc trigger, offline signature, dedupe ---
+
+def build2(tmp_path, **bridge_overrides):
+    bridge_cfg = {
+        "mapping": [{"adapter_id": "ops-1", "user_id": "ops-openid-alex", "mc_name": "Alex"}],
+        "ops_group_id": "group-1",
+    }
+    bridge_cfg.update(bridge_overrides)
+    cfg = load_config(make_raw(bridge=bridge_cfg), env={})
+    identity = IdentityService(cfg, data_dir=tmp_path)
+    link = FakeLink()
+    sent = []
+
+    async def send_group(line):
+        sent.append(line)
+
+    clock = FakeClock()
+    bridge = Bridge(cfg, identity, link, AuditLog(tmp_path / "audit"), send_group, clock=clock)
+    return bridge, identity, link, sent, clock
+
+
+async def test_trigger_prefix_required_and_stripped(tmp_path):
+    bridge, identity, link, _, clock = build2(tmp_path)
+    identity.sync_online(["Alex"])
+    await bridge.handle_qq_group_message("ops-1", "ops-openid-alex", "Alex", "#mc 我马上就来")
+    assert len(link.requests) == 1
+    assert link.requests[0][1]["text"] == "[QQ] Alex: 我马上就来"
+    for bad in ["无前缀闲聊", "#mc", "#mc   ", "句中才出现 #mc 内容", "#mcx 内容", "@mono 你好"]:
+        clock.now += 2.0
+        await bridge.handle_qq_group_message("ops-1", "ops-openid-alex", "Alex", bad)
+    assert len(link.requests) == 1
+
+
+async def test_offline_signature_format(tmp_path):
+    bridge, identity, link, _, clock = build2(tmp_path)
+    identity.on_player_join("Bobby", ts=10.0)
+    identity.on_player_leave("Bobby")
+    identity.on_player_join("Alex", ts=20.0)
+    identity.on_player_leave("Alex")
+    identity.sync_online([])
+    await bridge.handle_qq_group_message("ops-1", "ops-openid-alex", "Alex", "#mc 我等会来")
+    assert link.requests[0][1]["text"] == "[QQ·离线] Alex：我等会来"
+    # unknown online state must not pretend offline
+    identity.mark_online_unknown()
+    clock.now += 2.0
+    await bridge.handle_qq_group_message("ops-1", "ops-openid-alex", "Alex", "#mc 我再等等")
+    assert len(link.requests) == 1
+    # multiple online -> no forwarding
+    identity.sync_online(["Alex", "Bobby"])
+    identity.self_bind("ops-1", "ops-openid-alex", "Bobby")
+    clock.now += 2.0
+    await bridge.handle_qq_group_message("ops-1", "ops-openid-alex", "Alex", "#mc 谁能收到")
+    assert len(link.requests) == 1
+
+
+async def test_duplicate_mc_and_qq_delivery_forwarded_once(tmp_path):
+    bridge, identity, link, sent, clock = build2(tmp_path)
+    identity.sync_online(["Alex"])
+    data = {"player_name": "Steve", "message": "hello", "is_bot": False, "event_id": 7, "server_id": "mc-main", "session": "s1"}
+    await bridge.on_mc_chat(data)
+    await bridge.on_mc_chat(dict(data))
+    clock.now += 1.0
+    await bridge.on_mc_chat({**data, "message": "hello again", "event_id": 8})
+    assert sent == ["[MC] Steve: hello", "[MC] Steve: hello again"]
+    await bridge.handle_qq_group_message("ops-1", "ops-openid-alex", "Alex", "#mc hi", message_id="m1")
+    await bridge.handle_qq_group_message("ops-1", "ops-openid-alex", "Alex", "#mc hi", message_id="m1")
+    assert len(link.requests) == 1
+
+
+async def test_qq_group_unmapped_without_prefix_only_prompts_binding(tmp_path):
+    bridge, identity, link, _, clock = build2(tmp_path)
+    replies = []
+
+    async def reply(text):
+        replies.append(text)
+
+    await bridge.handle_qq_group_message("ops-1", "openid-new", "新人", "#mc 你好", reply=reply)
+    assert link.requests == []
+    assert replies and "绑定" in replies[0]
