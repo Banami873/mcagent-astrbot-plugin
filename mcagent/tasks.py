@@ -26,9 +26,12 @@ class TaskResult:
 
 
 class TaskManager:
-    def __init__(self, state, clock: Callable[[], float] = time.time):
+    def __init__(self, state, clock: Callable[[], float] = time.time, stop_hook: Callable[[str], Any] | None = None):
         self.state = state
         self.clock = clock
+        # 停止信号唯一出口：任务转为 stopped 时立即直连执行后端（mcagent-body 的 /stop），
+        # 不排在模型请求或任务轮询之后（ADR 0001 §2.3）。由阶段 6 接线注入。
+        self.stop_hook = stop_hook
 
     # ------------------------------------------------------------------ queries
     def get(self, task_id: str) -> dict[str, Any] | None:
@@ -134,7 +137,18 @@ class TaskManager:
         return self._update(task_id, ("paused",), status="running", reason="")
 
     def stop(self, task_id: str) -> TaskResult:
-        return self._update(task_id, ACTIVE_STATUSES, status="stopped", stop_requested=1)
+        result = self._update(task_id, ACTIVE_STATUSES, status="stopped", stop_requested=1)
+        if result.ok and self.stop_hook is not None:
+            # 状态先落库再发停止信号：即使信号发送失败，任务也不得自动恢复，
+            # 由调用方通过 /status 回查角色是否已停（不重发写动作）。
+            try:
+                self.stop_hook(task_id)
+            except Exception as exc:  # noqa: BLE001
+                return TaskResult(
+                    True, result.created, result.task,
+                    f"已标记停止，但停止信号发送失败：{type(exc).__name__}（需用 /status 回查）",
+                )
+        return result
 
     def mark_step(self, task_id: str, step: str, *, intent_emitted: bool = False) -> TaskResult:
         fields: dict[str, Any] = {"last_verified_step": step}

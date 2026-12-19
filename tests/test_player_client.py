@@ -9,9 +9,12 @@ import pytest
 from mcagent.config import ConfigError, load_config
 from mcagent.player_client import (
     MccBridgeClient,
+    McagentBodyClient,
     PlayerClientError,
     PlayerClientTimeout,
     PlayerClientUnavailable,
+    connection_state,
+    create_player_client,
     distance,
     normalize_base_url,
     self_position,
@@ -180,3 +183,79 @@ def test_config_player_client_loopback_only():
     raw = make_raw(player_client={"base_url": "http://127.0.0.1:8765", "follow_distance": 99})
     with pytest.raises(ConfigError, match="follow_distance"):
         load_config(raw, env={})
+
+
+def test_config_backend_defaults_to_body_and_rejects_unknown():
+    cfg = load_config(make_raw(player_client={"base_url": "http://127.0.0.1:8765"}), env={})
+    assert cfg.player_client.backend == "mcagent-body"
+    cfg = load_config(
+        make_raw(player_client={"backend": "mcc", "base_url": "http://127.0.0.1:8765"}), env={}
+    )
+    assert cfg.player_client.backend == "mcc"
+    with pytest.raises(ConfigError, match="player_client.backend"):
+        load_config(make_raw(player_client={"backend": "console"}), env={})
+
+
+def test_create_player_client_selects_backend():
+    body_cfg = load_config(make_raw(player_client={"base_url": "http://127.0.0.1:8765"}), env={})
+    assert isinstance(create_player_client(body_cfg.player_client), McagentBodyClient)
+    mcc_cfg = load_config(
+        make_raw(player_client={"backend": "mcc", "base_url": "http://127.0.0.1:8765"}), env={}
+    )
+    assert isinstance(create_player_client(mcc_cfg.player_client), MccBridgeClient)
+
+
+def test_body_client_uses_only_phase2_whitelist_routes_and_payloads():
+    srv = _Server(lambda method, path, payload: (200, {"ok": True, "accepted": True}))
+    try:
+        client = McagentBodyClient(f"http://127.0.0.1:{srv.port}", timeout_seconds=2)
+        assert asyncio.run(client.health())["ok"] is True
+        assert asyncio.run(client.status())["ok"] is True
+        assert asyncio.run(client.chat("你好", request_id="c1"))["accepted"] is True
+        assert asyncio.run(
+            client.move(1.5, 64, -3, range_radius=2, timeout_ms=1500, request_id="m1")
+        )["ok"] is True
+        assert asyncio.run(client.stop(request_id="s1"))["ok"] is True
+        assert srv.calls == [
+            ("GET", "/health", None),
+            ("GET", "/status", None),
+            ("POST", "/chat", {"text": "你好", "request_id": "c1"}),
+            ("POST", "/move", {"x": 1.5, "y": 64.0, "z": -3.0, "range": 2, "timeout_ms": 1500, "request_id": "m1"}),
+            ("POST", "/stop", {"request_id": "s1"}),
+        ]
+        # 只有 Phase 2 最小集：不冒称 /inventory、/nav 或通用命令已可用
+        public = {name for name in dir(McagentBodyClient) if not name.startswith("_")}
+        assert public == {"health", "status", "chat", "move", "stop"}
+    finally:
+        srv.close()
+
+
+def test_body_client_surfaces_sidecar_error_codes():
+    srv = _Server(
+        lambda method, path, payload: (409, {"error": "busy" if path == "/move" else "not_connected"})
+    )
+    try:
+        client = McagentBodyClient(f"http://127.0.0.1:{srv.port}", timeout_seconds=2)
+        with pytest.raises(PlayerClientError, match="busy"):
+            asyncio.run(client.move(1, 64, 1))
+        with pytest.raises(PlayerClientError, match="not_connected"):
+            asyncio.run(client.chat("hi"))
+    finally:
+        srv.close()
+
+
+def test_connection_state_distinguishes_manual_exit_and_disconnect():
+    assert connection_state({"state": "connected", "connected": True}) == "connected"
+    assert connection_state({"state": "disconnected", "connected": False, "manual_exit": False}) == "disconnected"
+    assert connection_state({"state": "quit", "manual_exit": True}) == "manual_exit"
+    assert connection_state({"state": "connecting"}) == "connecting"
+    assert connection_state({"client_status": "Connected"}) == "connected"
+    assert connection_state({"client_status": "Disconnected"}) == "disconnected"
+    assert connection_state({"connected": True}) == "connected"
+    assert connection_state(None) == "unknown"
+    assert connection_state({"foo": 1}) == "unknown"
+
+
+def test_self_position_accepts_body_flat_shape():
+    assert self_position({"self": {"x": 1, "y": 2.5, "z": -3}}) == (1.0, 2.5, -3.0)
+    assert self_position({"self": {"x": "bad", "y": 1, "z": 1}}) is None

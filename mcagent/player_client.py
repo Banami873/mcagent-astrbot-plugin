@@ -1,11 +1,20 @@
-"""MCC remote bridge HTTP client for mono's in-game character (U06 / L1).
+"""Local player-character client adapter for mono's in-game body (U06 / G01–G08).
 
-Talks only to a loopback HTTP endpoint owned by the locally running
-``mcc-remote-bridge`` plugin (default ``http://127.0.0.1:8765``).  Only the
-whitelisted routes used by L1 skills are exposed here: ``/health``,
-``/status``, ``/inventory``, ``/chat`` and ``/nav``.  The bridge's generic
-``/command`` and ``/host`` routes are deliberately never called: the character
-does not get a general host/console/command channel (SPEC L1/G10 requirement).
+The plugin talks only to a loopback HTTP endpoint owned by a local process
+(default ``http://127.0.0.1:8765``).  Two backends are selectable by
+``player_client.backend`` (ADR 0001):
+
+* ``mcagent-body`` (default / primary): the mineflayer sidecar in the root
+  repository.  Whitelisted routes: ``GET /health``, ``GET /status``,
+  ``POST /chat``, ``POST /move``, ``POST /stop``.  Routes not implemented yet
+  (inventory etc.) are not exposed here; callers must not treat them as
+  available.
+* ``mcc`` (frozen fallback): the MCC ``mcc-remote-bridge`` plugin.  Only the
+  original whitelist is exposed: ``/health``, ``/status``, ``/inventory``,
+  ``/chat`` and ``/nav``.
+
+Neither backend exposes ``/command``, ``/host`` or arbitrary paths: the
+character never gets a general host/console/command channel (SPEC G10).
 """
 
 from __future__ import annotations
@@ -17,33 +26,37 @@ import socket
 from typing import Any
 from urllib.parse import urlsplit
 
-# Hosts the game control API is allowed to live on.  The bridge binds
+# Hosts the game control API is allowed to live on.  The backends bind
 # 127.0.0.1 by default; anything non-loopback would expose the character
 # control interface to the network and is rejected fail-closed.
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
+BACKEND_BODY = "mcagent-body"
+BACKEND_MCC = "mcc"
+BACKENDS = (BACKEND_BODY, BACKEND_MCC)
+
 
 class PlayerClientError(RuntimeError):
-    """Bridge call failed or returned an unusable response."""
+    """Backend call failed or returned an unusable response."""
 
 
 class PlayerClientTimeout(PlayerClientError):
-    """Bridge call did not answer in time (write state may be unknown)."""
+    """Backend call did not answer in time (write state may be unknown)."""
 
 
 class PlayerClientUnavailable(PlayerClientError):
-    """Bridge is unreachable (connection refused / reset)."""
+    """Backend is unreachable (connection refused / reset)."""
 
 
 def normalize_base_url(base_url: str) -> str:
-    """Validate and normalize the bridge URL; only loopback http:// is allowed."""
+    """Validate and normalize the backend URL; only loopback http:// is allowed."""
 
     raw = str(base_url or "").strip()
     if not raw:
         raise ValueError("player_client.base_url 未配置")
     parts = urlsplit(raw)
     if parts.scheme != "http":
-        raise ValueError("player_client.base_url 只支持 http（本机 MCC 桥接）")
+        raise ValueError("player_client.base_url 只支持 http（本机回环执行后端）")
     if parts.username or parts.password:
         raise ValueError("player_client.base_url 不能包含用户名或密码")
     host = (parts.hostname or "").lower()
@@ -60,8 +73,12 @@ def normalize_base_url(base_url: str) -> str:
     return f"http://{display_host}:{port}"
 
 
-class MccBridgeClient:
-    """Minimal async HTTP client for the MCC remote bridge (loopback only)."""
+class _LoopbackClient:
+    """Shared loopback HTTP transport for the selectable player backends.
+
+    Subclasses only add whitelisted route methods; they never accept a raw
+    path or command from callers.
+    """
 
     def __init__(self, base_url: str, timeout_seconds: float = 5.0):
         self.base_url = normalize_base_url(base_url)
@@ -81,7 +98,7 @@ class MccBridgeClient:
             except (OSError, http.client.HTTPException) as exc:
                 # 连接阶段失败（拒绝连接 / 连接超时 / 端口关闭）都属于“不可达”，
                 # 与“已连上但响应超时”（写入结果可能未知）区分开。
-                raise PlayerClientUnavailable(f"MCC 桥接不可达：{exc}") from exc
+                raise PlayerClientUnavailable(f"角色执行后端不可达：{exc}") from exc
             body = None
             headers = {"Accept": "application/json"}
             if payload is not None:
@@ -92,9 +109,9 @@ class MccBridgeClient:
                 resp = conn.getresponse()
                 data = resp.read()
             except socket.timeout as exc:
-                raise PlayerClientTimeout(f"MCC 桥接请求超时：{path}") from exc
+                raise PlayerClientTimeout(f"角色执行后端请求超时：{path}") from exc
             except (ConnectionError, OSError, http.client.HTTPException) as exc:
-                raise PlayerClientUnavailable(f"MCC 桥接连接中断：{exc}") from exc
+                raise PlayerClientUnavailable(f"角色执行后端连接中断：{exc}") from exc
         finally:
             try:
                 conn.close()
@@ -104,14 +121,14 @@ class MccBridgeClient:
         try:
             parsed = json.loads(text) if text else {}
         except json.JSONDecodeError as exc:
-            raise PlayerClientError(f"MCC 桥接返回非 JSON（HTTP {resp.status}）") from exc
+            raise PlayerClientError(f"角色执行后端返回非 JSON（HTTP {resp.status}）") from exc
         if not isinstance(parsed, dict):
-            raise PlayerClientError("MCC 桥接返回了无法识别的结果")
+            raise PlayerClientError("角色执行后端返回了无法识别的结果")
         if resp.status >= 400:
             message = str(parsed.get("error") or parsed.get("message") or f"HTTP {resp.status}")
             raise PlayerClientError(message)
         if parsed.get("ok") is False:
-            raise PlayerClientError(str(parsed.get("error") or "MCC 桥接返回失败"))
+            raise PlayerClientError(str(parsed.get("error") or "角色执行后端返回失败"))
         return parsed
 
     async def _request(
@@ -120,12 +137,15 @@ class MccBridgeClient:
         limit = float(self.timeout_seconds if timeout is None else timeout)
         return await asyncio.to_thread(self._request_sync, method, path, payload, limit)
 
-    # ------------------------------------------------------------------ whitelisted routes
     async def health(self) -> dict[str, Any]:
         return await self._request("GET", "/health")
 
     async def status(self) -> dict[str, Any]:
         return await self._request("GET", "/status")
+
+
+class MccBridgeClient(_LoopbackClient):
+    """Minimal async client for the frozen MCC remote bridge (fallback backend)."""
 
     async def inventory(self) -> dict[str, Any]:
         return await self._request("GET", "/inventory")
@@ -148,17 +168,124 @@ class MccBridgeClient:
         return await self._request("POST", "/nav", payload, timeout=timeout)
 
 
+class McagentBodyClient(_LoopbackClient):
+    """Minimal async client for the ``mcagent-body`` mineflayer sidecar (primary).
+
+    Route set is the ADR 0001 Phase 2 whitelist only.  ``/inventory`` or other
+    L1 routes are intentionally absent until the sidecar implements and is
+    smoke-verified for them.
+    """
+
+    async def chat(self, message: str, request_id: str | None = None) -> dict[str, Any]:
+        payload: dict[str, Any] = {"text": str(message)}
+        if request_id:
+            payload["request_id"] = str(request_id)
+        return await self._request("POST", "/chat", payload)
+
+    async def move(
+        self,
+        x: float,
+        y: float,
+        z: float,
+        *,
+        range_radius: int = 1,
+        timeout_ms: int = 20000,
+        request_id: str | None = None,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        """Ask the sidecar to path-find to ``(x, y, z)``.
+
+        The HTTP call blocks until arrival / stop / timeout (or disconnect).
+        ``timeout`` bounds the HTTP wait; by default it leaves 5 s slack on
+        top of the sidecar-side ``timeout_ms``.  Write calls are sent once;
+        after a timeout the caller re-checks ``/status`` instead of resending.
+        """
+
+        payload: dict[str, Any] = {
+            "x": float(x),
+            "y": float(y),
+            "z": float(z),
+            "range": int(range_radius),
+            "timeout_ms": int(timeout_ms),
+        }
+        if request_id:
+            payload["request_id"] = str(request_id)
+        http_timeout = float(timeout) if timeout is not None else max(
+            self.timeout_seconds, int(timeout_ms) / 1000.0 + 5.0
+        )
+        return await self._request("POST", "/move", payload, timeout=http_timeout)
+
+    async def stop(self, request_id: str | None = None) -> dict[str, Any]:
+        payload: dict[str, Any] = {}
+        if request_id:
+            payload["request_id"] = str(request_id)
+        return await self._request("POST", "/stop", payload)
+
+
+def create_player_client(config: Any) -> _LoopbackClient:
+    """Build the configured backend client from ``PlayerClientConfig``.
+
+    ``config.backend`` selects ``mcagent-body`` (primary) or ``mcc``
+    (frozen fallback).  Unknown values are rejected fail-closed.
+    """
+
+    backend = str(getattr(config, "backend", BACKEND_BODY) or BACKEND_BODY).strip().lower()
+    base_url = str(getattr(config, "base_url", "") or "")
+    timeout_seconds = float(getattr(config, "timeout_seconds", 5.0))
+    if backend == BACKEND_BODY:
+        return McagentBodyClient(base_url, timeout_seconds=timeout_seconds)
+    if backend == BACKEND_MCC:
+        return MccBridgeClient(base_url, timeout_seconds=timeout_seconds)
+    raise ValueError(f"未知的 player_client.backend：{backend}（只支持 mcagent-body 或 mcc）")
+
+
+def connection_state(status: dict[str, Any]) -> str:
+    """Classify connection status across backends.
+
+    Returns one of ``connected`` / ``connecting`` / ``manual_exit`` /
+    ``disconnected`` / ``unknown``.  A deliberate manual exit is kept distinct
+    from an unexpected disconnect (U06 / G08: after manual exit, no reconnect
+    for 60 s; after accidental disconnect the character must come back).
+    """
+
+    if not isinstance(status, dict):
+        return "unknown"
+    # mcagent-body: state = idle|connecting|connected|disconnected|quit
+    if "state" in status:
+        state = str(status.get("state") or "").lower()
+        if status.get("manual_exit") is True or state == "quit":
+            return "manual_exit"
+        if state == "connected" and status.get("connected") is not False:
+            return "connected"
+        if state == "connecting":
+            return "connecting"
+        if state in {"disconnected", "idle"}:
+            return "disconnected"
+        return "unknown"
+    # MCC bridge: client_status = Connected|Disconnected|...
+    if "client_status" in status:
+        client_status = str(status.get("client_status") or "").lower()
+        if client_status == "connected":
+            return "connected"
+        if client_status in {"disconnected", "connecting"}:
+            return "disconnected" if client_status == "disconnected" else "connecting"
+        return "unknown"
+    if isinstance(status.get("connected"), bool):
+        return "connected" if status["connected"] else "disconnected"
+    return "unknown"
+
+
 def self_position(status: dict[str, Any]) -> tuple[float, float, float] | None:
-    """Extract ``self.position`` as a numeric triple, or ``None`` if absent."""
+    """Extract the character position as ``(x, y, z)`` from either backend shape."""
 
     if not isinstance(status, dict):
         return None
     me = status.get("self")
     if not isinstance(me, dict):
         return None
-    pos = me.get("position")
-    if not isinstance(pos, dict):
-        return None
+    pos: Any = me
+    if isinstance(me.get("position"), dict):
+        pos = me["position"]
     try:
         return float(pos["x"]), float(pos["y"]), float(pos["z"])
     except (KeyError, TypeError, ValueError):

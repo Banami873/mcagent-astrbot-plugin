@@ -93,3 +93,49 @@ def test_reject_missing_skill_and_stop_from_pending(tmp_path):
     submit(mgr, "t3", "walk")
     assert mgr.stop("t3").ok
     st.close()
+
+
+def test_stop_signal_calls_hook_once_when_state_transitions(tmp_path):
+    calls = []
+    st = StateStore(tmp_path / "mono-a.sqlite3")
+    mgr = TaskManager(st, clock=lambda: 1000.0, stop_hook=lambda tid: calls.append(tid))
+    submit(mgr, "t1", "walk to pine station")
+    assert mgr.start("t1", skill_version="walk@1").ok
+    first = mgr.stop("t1")
+    assert first.ok and calls == ["t1"]
+    # 已停止的任务不重复发停止信号
+    again = mgr.stop("t1")
+    assert not again.ok and calls == ["t1"]
+    st.close()
+
+
+def test_stop_signal_failure_keeps_task_stopped_and_reports(tmp_path):
+    def boom(task_id):
+        raise RuntimeError("sidecar unreachable")
+
+    st = StateStore(tmp_path / "mono-a.sqlite3")
+    mgr = TaskManager(st, clock=lambda: 1000.0, stop_hook=boom)
+    submit(mgr, "t1", "walk")
+    assert mgr.start("t1", skill_version="walk@1").ok
+    result = mgr.stop("t1")
+    assert result.ok and mgr.get("t1")["status"] == "stopped"
+    assert "停止信号" in result.message
+    assert not mgr.start("t1", skill_version="walk@1").ok
+    st.close()
+
+
+def test_stop_signal_fires_once_for_pending_task_and_not_for_final(tmp_path):
+    calls = []
+    st = StateStore(tmp_path / "mono-a.sqlite3")
+    mgr = TaskManager(st, clock=lambda: 1000.0, stop_hook=lambda tid: calls.append(tid))
+    submit(mgr, "t1", "walk")
+    # 尚未 start 的 pending 任务转为 stopped 时同样只发一次停止信号
+    assert mgr.stop("t1").ok and calls == ["t1"]
+    # 已停止 / 不存在 / 已拒绝（终态）的任务不再发停止信号
+    assert not mgr.stop("t1").ok
+    assert not mgr.stop("missing").ok
+    submit(mgr, "t2", "walk")
+    assert mgr.reject("t2", "玩家取消").ok
+    assert not mgr.stop("t2").ok
+    assert calls == ["t1"]
+    st.close()

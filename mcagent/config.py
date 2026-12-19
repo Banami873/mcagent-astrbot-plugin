@@ -91,9 +91,10 @@ class LimitsConfig:
 
 @dataclass
 class PlayerClientConfig:
-    """MCC remote bridge endpoint for mono's in-game character (L1 / U06)."""
+    """Local player-character backend for mono's in-game body (L1 / U06, ADR 0001)."""
 
-    base_url: str = ""  # 本机 MCC 桥接，例如 http://127.0.0.1:8765；只允许回环 http
+    backend: str = "mcagent-body"  # mcagent-body（mineflayer sidecar，主）| mcc（冻结降级通道）
+    base_url: str = ""  # 本机执行后端，例如 http://127.0.0.1:8765；只允许回环 http
     timeout_seconds: float = 5.0
     nav_timeout_seconds: float = 65.0  # 单次 /nav 等待上限（桥接会等到到达或失败）
     max_move_distance: float = 256.0  # 单次指令允许的最大直线距离（格）
@@ -346,6 +347,7 @@ def load_config(raw: Mapping[str, Any] | None, env: Mapping[str, str] | None = N
             timezone=str(budget_raw.get("timezone") or "Asia/Shanghai").strip() or "Asia/Shanghai",
         ),
         player_client=PlayerClientConfig(
+            backend=str(player_raw.get("backend") or "mcagent-body").strip().lower(),
             base_url=str(player_raw.get("base_url") or "").strip(),
             timeout_seconds=_as_float(player_raw.get("timeout_seconds"), 5.0, "player_client.timeout_seconds"),
             nav_timeout_seconds=_as_float(
@@ -480,7 +482,13 @@ def validate_config(cfg: Config) -> None:
     if cfg.security.auth_fail_limit < 1 or cfg.security.auth_fail_cooldown_seconds < 1:
         raise ConfigError("认证退避参数必须大于 0")
 
-    # 角色控制（MCC 桥接）：只允许本机回环 http 地址，避免把角色控制接口暴露到网络。
+    # 角色控制（执行层）：后端只允许本机回环 http 地址，避免把角色控制接口暴露到网络。
+    from .player_client import BACKENDS
+
+    if cfg.player_client.backend not in BACKENDS:
+        raise ConfigError(
+            f"player_client.backend 只支持 mcagent-body（主）或 mcc（降级），实际为 {cfg.player_client.backend!r}"
+        )
     if cfg.player_client.base_url:
         from .player_client import normalize_base_url
 
@@ -490,7 +498,7 @@ def validate_config(cfg: Config) -> None:
             raise ConfigError(str(exc)) from exc
     if cfg.features.embodiment and not cfg.player_client.base_url:
         raise ConfigError(
-            "features.embodiment=true 时必须配置 player_client.base_url（本机 MCC 桥接，如 http://127.0.0.1:8765）"
+            "features.embodiment=true 时必须配置 player_client.base_url（本机回环执行后端，如 http://127.0.0.1:8765）"
         )
     pc = cfg.player_client
     if not (0.5 <= pc.timeout_seconds <= 60):
