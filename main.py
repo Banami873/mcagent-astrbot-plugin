@@ -45,6 +45,10 @@ from .mcagent.conversation import (
     apply_recall_policy,
 )
 from .mcagent.identity import Actor, IdentityService
+from .mcagent.hooks import (
+    CompanionParticipationHook,
+    LivingMemoryMemoryHook,
+)
 from .mcagent.ingress import (
     TrafficRouter,
     handle_qq_bind,
@@ -276,7 +280,14 @@ class MCAgentPlugin(Star):
                 logger.error(f"[mcagent] 隐私授权存储初始化失败（能力关闭）：{exc}")
                 self.privacy = None
         if cfg.features.conversation:
-            self.conversation = ConversationService(cfg, self.identity, self.privacy)
+            resolve_context = lambda: getattr(self, "context", None)  # noqa: E731
+            self.conversation = ConversationService(
+                cfg,
+                self.identity,
+                self.privacy,
+                memory_hook=LivingMemoryMemoryHook(cfg, resolve_context),
+                participation_hook=CompanionParticipationHook(cfg, resolve_context),
+            )
             if self.privacy is None:
                 logger.warning(
                     "[mcagent] features.conversation 已开启但隐私授权存储不可用："

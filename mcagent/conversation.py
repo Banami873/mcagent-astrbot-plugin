@@ -111,6 +111,14 @@ class RecallPolicy:
     reason: str
 
 
+class HookUnavailable(RuntimeError):
+    """A wired hook adapter's upstream plugin is absent or not ready.
+
+    ``ConversationService`` maps this to the ``unavailable`` state instead of
+    ``error`` so a missing optional plugin does not look like a crash.
+    """
+
+
 @dataclass(frozen=True)
 class Experience:
     """One verifiable public game event, deduped across original/forward copy."""
@@ -437,8 +445,10 @@ class ConversationService:
                 memory_state = "unavailable"
             else:
                 try:
-                    await self._call_hook(self.memory_hook, decision.experience)
-                    memory_state = "remembered"
+                    stored = await self._call_hook(self.memory_hook, decision.experience)
+                    memory_state = "skipped" if stored is False else "remembered"
+                except HookUnavailable:
+                    memory_state = "unavailable"
                 except Exception:  # noqa: BLE001
                     memory_state = "error"
 
@@ -457,6 +467,8 @@ class ConversationService:
                         participation = "replied"
                     else:
                         participation = "skipped"
+                except HookUnavailable:
+                    participation = "unavailable"
                 except Exception:  # noqa: BLE001 - adapter failure never breaks forwarding
                     participation = "error"
         return replace(
