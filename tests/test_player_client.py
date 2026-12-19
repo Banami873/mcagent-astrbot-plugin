@@ -93,15 +93,17 @@ def test_client_uses_only_whitelisted_routes_and_payloads():
         assert asyncio.run(client.inventory())["ok"] is True
         assert asyncio.run(client.chat("你好"))["ok"] is True
         assert asyncio.run(client.nav(1.5, 84, -3, range_radius=2))["ok"] is True
+        assert asyncio.run(client.respawn())["ok"] is True
         assert srv.calls == [
             ("GET", "/status", None),
             ("GET", "/inventory", None),
             ("POST", "/chat", {"message": "你好"}),
             ("POST", "/nav", {"x": 1.5, "y": 84.0, "z": -3.0, "range": 2}),
+            ("POST", "/respawn", {}),
         ]
         # 角色不得拿到通用命令/宿主通道（只暴露白名单方法）
         public = {name for name in dir(MccBridgeClient) if not name.startswith("_")}
-        assert public == {"health", "status", "inventory", "chat", "nav"}
+        assert public == {"health", "status", "inventory", "chat", "nav", "respawn"}
     finally:
         srv.close()
 

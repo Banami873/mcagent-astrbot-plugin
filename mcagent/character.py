@@ -45,6 +45,7 @@ SKILLS: dict[str, SkillSpec] = {
     "go": SkillSpec("character.go", "1", "寻路走到坐标或在线玩家附近"),
     "follow": SkillSpec("character.follow", "1", "跟随在线玩家，直到叫停或超时"),
     "stop": SkillSpec("character.stop", "1", "叫停当前角色任务"),
+    "respawn": SkillSpec("character.respawn", "1", "角色死亡后在重生点复活"),
 }
 
 
@@ -68,6 +69,23 @@ def sanitize_chat(text: str, max_length: int) -> str:
     return raw
 
 
+def is_dead(status: Any) -> bool:
+    """MCC reports ``self.health == 0`` while the character is dead (awaiting respawn)."""
+
+    if not isinstance(status, dict) or not status.get("connected"):
+        return False
+    me = status.get("self")
+    if not isinstance(me, dict):
+        return False
+    health = me.get("health")
+    if isinstance(health, bool):
+        return False
+    try:
+        return float(health) <= 0.0
+    except (TypeError, ValueError):
+        return False
+
+
 def format_character_status(status: Any, active_task: dict[str, Any] | None = None) -> str:
     if not isinstance(status, dict):
         return "无法识别角色状态"
@@ -83,6 +101,11 @@ def format_character_status(status: Any, active_task: dict[str, Any] | None = No
         f"- 位置：{pos_text}｜维度：{me.get('dimension') or '未知'}",
         f"- 血量：{me.get('health')}｜饥饿：{me.get('food')}｜模式：{me.get('gamemode')}｜在地面：{me.get('on_ground')}",
     ]
+    if is_dead(status):
+        lines.append(
+            "- 状态：角色已死亡，正等待复活；MCC 不会自动复活。请调用 mc_character_respawn 在重生点复活，"
+            "复活前无法移动或跟随。"
+        )
     server = status.get("server")
     if isinstance(server, dict) and server.get("host"):
         lines.append(f"- 服务器：{server.get('host')}:{server.get('port')}（{server.get('version') or ''}）")
@@ -307,6 +330,29 @@ class CharacterService:
         self._audit({"kind": "character.say", "actor": actor_name, "text": message[:120]})
         return f"已在 MC 公屏说出：{message}"
 
+    async def respawn(self, *, actor_name: str = "") -> str:
+        try:
+            before = await self.client.status()
+        except PlayerClientError as exc:
+            return f"无法读取角色状态：{exc}"
+        if not before.get("connected"):
+            return "角色当前未连接服务器，无法复活"
+        if not is_dead(before):
+            return "角色没有死亡，无需复活。"
+        try:
+            await self.client.respawn()
+        except PlayerClientError as exc:
+            return f"角色复活失败：{exc}"
+        self._audit({"kind": "character.respawn", "actor": actor_name})
+        try:
+            after = await self.client.status()
+        except PlayerClientError:
+            return "已发送复活请求，但暂时无法确认复活后的状态。"
+        here = self_position(after)
+        pos_text = f"({here[0]:.1f}, {here[1]:.1f}, {here[2]:.1f})" if here else "未知"
+        me = after.get("self") or {}
+        return f"角色已在重生点复活：血量 {me.get('health')}，位置 {pos_text}。"
+
     # ------------------------------------------------------------------ go
     async def start_go(
         self,
@@ -334,6 +380,8 @@ class CharacterService:
             return TaskStart(False, f"无法读取角色状态：{exc}")
         if not status.get("connected"):
             return TaskStart(False, "你自己在游戏中的角色当前未连接服务器，无法移动")
+        if is_dead(status):
+            return TaskStart(False, "角色已死亡，请先调用 mc_character_respawn 复活再移动")
         before = self_position(status)
         if before is None:
             return TaskStart(False, "无法读取角色当前位置")
@@ -475,6 +523,8 @@ class CharacterService:
             return TaskStart(False, f"无法读取角色状态：{exc}")
         if not status.get("connected"):
             return TaskStart(False, "你自己在游戏中的角色当前未连接服务器，无法跟随")
+        if is_dead(status):
+            return TaskStart(False, "角色已死亡，请先调用 mc_character_respawn 复活再跟随")
         before = self_position(status)
         if before is None:
             return TaskStart(False, "无法读取角色当前位置")
@@ -537,6 +587,11 @@ class CharacterService:
                     return
                 if not status.get("connected"):
                     reason = "角色已与服务器断开连接"
+                    self._follow_failed(task_id, reason)
+                    await self._notify(origin, f"[MC Agent] 角色任务 {task_id} 未完成：{reason}")
+                    return
+                if is_dead(status):
+                    reason = "角色已死亡，跟随中止"
                     self._follow_failed(task_id, reason)
                     await self._notify(origin, f"[MC Agent] 角色任务 {task_id} 未完成：{reason}")
                     return

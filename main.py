@@ -1205,3 +1205,13 @@ class MCAgentPlugin(Star):
         assert self.character is not None
         label = self._actor_label(actor, event)
         return _clean(await self.character.stop(actor_name=label), 500)
+
+    @filter.llm_tool(name="mc_character_respawn")
+    async def mc_character_respawn(self, event: AstrMessageEvent) -> str:
+        """让游戏中已死亡的自己（角色）在重生点复活。角色不会自动复活：死亡后先调用本工具，再移动。"""
+        actor, err = self._authorize_character_tool(event)
+        if actor is None:
+            return err
+        assert self.character is not None
+        label = self._actor_label(actor, event)
+        return _clean(await self.character.respawn(actor_name=label), 500)

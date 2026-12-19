@@ -21,7 +21,9 @@ SELF_ROLE_LINE = (
 EMBODIMENT_LINES = (
     "- 你在 Minecraft 里的化身由 MCC 操控：可用 mc_character_status / mc_character_inventory 看自己的"
     "坐标、血量、背包；mc_character_say 在 MC 公屏说话；mc_character_go 走到玩家或坐标；"
-    "mc_character_follow 跟随玩家；mc_character_stop 叫停。",
+    "mc_character_follow 跟随玩家；mc_character_stop 叫停；mc_character_respawn 在死亡后复活。",
+    "- 角色死亡后不会自动复活（状态里血量为 0 并标注已死亡）：先调用 mc_character_respawn 在重生点复活，"
+    "复活前 go/follow 会被拒绝；不要说自己已经复活，除非工具返回成功。",
     "- 角色移动（go/follow）是后台任务：工具立刻返回任务号，到达/失败/超时会另发 [MC Agent] 角色任务 通知；"
     "一次只能做一个角色任务，已有任务未结束时再发新任务会被拒绝。",
     "- 叫停限制：MCC 桥接目前不支持取消已经在进行的寻路，叫停只保证不再发起新动作，角色可能把当前这段路走完；"

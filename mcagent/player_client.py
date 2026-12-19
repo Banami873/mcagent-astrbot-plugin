@@ -3,7 +3,8 @@
 Talks only to a loopback HTTP endpoint owned by the locally running
 ``mcc-remote-bridge`` plugin (default ``http://127.0.0.1:8765``).  Only the
 whitelisted routes used by L1 skills are exposed here: ``/health``,
-``/status``, ``/inventory``, ``/chat`` and ``/nav``.  The bridge's generic
+``/status``, ``/inventory``, ``/chat``, ``/nav`` and ``/respawn`` (the latter
+only lets a dead character respawn at its spawn point).  The bridge's generic
 ``/command`` and ``/host`` routes are deliberately never called: the character
 does not get a general host/console/command channel (SPEC L1/G10 requirement).
 """
@@ -132,6 +133,11 @@ class MccBridgeClient:
 
     async def chat(self, message: str) -> dict[str, Any]:
         return await self._request("POST", "/chat", {"message": str(message)})
+
+    async def respawn(self) -> dict[str, Any]:
+        """Ask MCC to respawn the dead character at its spawn point."""
+
+        return await self._request("POST", "/respawn", {})
 
     async def nav(
         self, x: float, y: float, z: float, *, range_radius: int = 1, timeout: float = 65.0
