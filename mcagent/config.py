@@ -433,9 +433,8 @@ def validate_config(cfg: Config) -> None:
 
     if cfg.adapters.unknown_adapter != "drop":
         raise ConfigError("adapters.unknown_adapter 只支持 drop（fail-closed）")
-    overlap = set(cfg.adapters.llm) & set(cfg.adapters.ops)
-    if overlap:
-        raise ConfigError(f"适配器不能同时属于 llm 与 ops：{sorted(overlap)}")
+    # 同一适配器可以同时出现在 llm 与 ops：mono 聊天的 QQ 实例也可接收服主审批回复；
+    # 插件只消费其中的管理/审批/桥接触发消息，其余照常交给 LLM（见 ingress.py）。
 
     if cfg.security.max_connections < 1:
         raise ConfigError("security.max_connections 至少 1")

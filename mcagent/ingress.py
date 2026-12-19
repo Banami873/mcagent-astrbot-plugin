@@ -1,7 +1,14 @@
-"""Adapter traffic routing: LLM vs ops vs drop (G6, strict separation)."""
+"""Adapter traffic routing: LLM vs ops vs drop (G6, strict separation).
+
+An adapter may belong to both ``llm`` and ``ops`` (e.g. mono's QQ bot is also
+where the owner replies to approvals). In that case only real ops traffic
+(admin commands, approval codes, bind commands, ``#mc`` bridge messages) is
+consumed; every other message keeps flowing to the normal LLM chat pipeline.
+"""
 
 from __future__ import annotations
 
+from .approval import CROCKFORD, normalize_code
 from .config import AdaptersConfig
 
 
@@ -21,9 +28,71 @@ class TrafficRouter:
             return "llm"
         return "drop"
 
+    def is_llm(self, adapter_id: str | None) -> bool:
+        """True when the adapter may use mcagent's LLM tools (ops+llm overlap allowed)."""
+
+        return bool(adapter_id) and adapter_id in self.llm
+
+    def is_ops(self, adapter_id: str | None) -> bool:
+        return bool(adapter_id) and adapter_id in self.ops
+
 
 BIND_USAGE = "用法：/mc bind <MC玩家名>"
 _MC_NAME_RE = __import__("re").compile(r"^[A-Za-z0-9_]{1,16}$")
+
+
+def is_admin_command(text: str) -> bool:
+    parts = (text or "").strip().split()
+    return bool(parts) and parts[0].lstrip("/").lower() == "mcagent"
+
+
+def has_bridge_trigger(text: str, trigger: str) -> bool:
+    """True when ``text`` is ``<trigger><whitespace><non-empty body>``."""
+
+    stripped = (text or "").strip()
+    if not trigger or not stripped.startswith(trigger):
+        return False
+    rest = stripped[len(trigger):]
+    return bool(rest) and rest[0].isspace() and bool(rest.strip())
+
+
+def _is_code_like(text: str, code_length: int) -> bool:
+    code = normalize_code(text)
+    return code_length > 0 and len(code) == code_length and all(ch in CROCKFORD for ch in code)
+
+
+def ops_private_route(text: str, *, is_admin: bool, code_length: int) -> str:
+    """Route a private message on an ops adapter.
+
+    Returns ``admin_command`` / ``approval`` / ``pass``. ``pass`` means "not
+    ops traffic": leave the event alone so the normal LLM chat still answers
+    (the same QQ bot may host mono). Non-admins never get approval handling.
+    """
+
+    if not is_admin:
+        return "pass"
+    if is_admin_command(text):
+        return "admin_command"
+    if _is_code_like(text, code_length):
+        return "approval"
+    return "pass"
+
+
+def ops_group_route(text: str, *, is_admin: bool, trigger: str = "#mc") -> str:
+    """Route a group message on an ops adapter.
+
+    Returns ``admin_command`` / ``bind`` / ``bridge`` / ``pass``. Only the
+    explicit commands/prefix are consumed; ordinary group chat still reaches
+    the LLM (mono).
+    """
+
+    if is_admin and is_admin_command(text):
+        return "admin_command"
+    if parse_bind_command(text) is not None:
+        return "bind"
+    if has_bridge_trigger(text, trigger):
+        return "bridge"
+    return "pass"
 
 
 def parse_bind_command(text: str) -> str | None:

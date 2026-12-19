@@ -32,7 +32,8 @@ class QQPrivateApprovalChannel:
             f"请求：{pending.command}\n"
             f"{requester}"
             f"验证码：{format_code(code)}\n"
-            f"{ttl} 秒内回复本验证码确认；回复其他内容或超时都会作废。\n"
+            f"{ttl} 秒内回复本验证码确认；超时作废。\n"
+            "其他文字不会影响本次审批（会当作普通聊天）。\n"
             "请勿把验证码转发给任何人。"
         )
         try:

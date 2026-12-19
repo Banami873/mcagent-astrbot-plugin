@@ -65,10 +65,12 @@ def test_remote_plaintext_requires_explicit_unsafe_flag():
     assert cfg.security.unsafe_allow_plaintext_remote is True
 
 
-def test_adapter_overlap_rejected():
+def test_adapter_overlap_allowed_for_chat_plus_approval():
+    # mono 聊天的 QQ 实例可以同时接收服主审批回复
     raw = make_raw(adapters={"llm": ["a"], "ops": ["a"]})
-    with pytest.raises(ConfigError, match="适配器"):
-        load_config(raw, env={})
+    cfg = load_config(raw, env={})
+    assert cfg.adapters.llm == ["a"]
+    assert cfg.adapters.ops == ["a"]
 
 
 def test_unknown_adapter_policy_must_be_drop():

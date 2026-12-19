@@ -36,7 +36,13 @@ from .mcagent.bridge import Bridge, sanitize_text
 from .mcagent.channels import DualApprovalChannel, MCPrivateApprovalChannel, QQPrivateApprovalChannel
 from .mcagent.config import Config, ConfigError, load_config
 from .mcagent.identity import Actor, IdentityService
-from .mcagent.ingress import TrafficRouter, handle_qq_bind, parse_bind_command
+from .mcagent.ingress import (
+    TrafficRouter,
+    handle_qq_bind,
+    is_admin_command,
+    ops_group_route,
+    ops_private_route,
+)
 from .mcagent.privacy import Audience, ConsentStore
 from .mcagent.state import StateStore
 from .mcagent.link.outbound import OutboundLink
@@ -580,7 +586,7 @@ class MCAgentPlugin(Star):
         if not self.cfg.features.tools:
             return None, "MC Agent 工具已关闭"
         adapter_id = event.get_platform_id()
-        if self.router.classify(adapter_id) != "llm":
+        if not self.router.is_llm(adapter_id):
             return None, "拒绝：该会话不属于 LLM 适配器，不能调用 MC 工具"
         actor = self._resolve_actor(event)
         if actor.role == "unmapped":
@@ -665,10 +671,7 @@ class MCAgentPlugin(Star):
     # ------------------------------------------------------------------ admin commands
     @staticmethod
     def _is_admin_command(text: str) -> bool:
-        parts = (text or "").strip().split()
-        if not parts:
-            return False
-        return parts[0].lstrip("/").lower() == "mcagent"
+        return is_admin_command(text)
 
     async def _handle_admin_command(self, actor: Actor, text: str, adapter_id: str) -> str:
         assert self.cfg is not None and self.identity is not None and self.link is not None
@@ -756,10 +759,11 @@ class MCAgentPlugin(Star):
             "/mcagent map <adapter_id> <user_id> <MC名> — 绑定映射"
         )
 
-    # ------------------------------------------------------------------ ops traffic (never reaches LLM)
+    # ------------------------------------------------------------------ ops traffic (approval/admin only; other messages still reach LLM)
     @filter.custom_filter(OpsTrafficFilter, priority=100000)
     async def on_ops_traffic(self, event: AstrMessageEvent):
         replies: list[str] = []
+        consumed = False
         try:
             if self.cfg is None or self.router is None or self.identity is None:
                 return
@@ -774,70 +778,84 @@ class MCAgentPlugin(Star):
             candidates = self._candidate_user_ids(event)
             actor = self.identity.resolve_any(adapter_id, candidates, nickname)
             canonical_user_id = actor.user_id or user_id
+            is_admin = actor.role == "admin"
 
             if event.is_private_chat():
-                if actor.role != "admin":
-                    if self.audit is not None:
-                        self.audit.write({"kind": "ops.private_ignored", "actor": actor.to_dict()})
-                    return
-                if self._is_admin_command(text):
+                route = ops_private_route(
+                    text, is_admin=is_admin, code_length=self.cfg.approval.code_length
+                )
+                if route == "admin_command":
+                    consumed = True
                     replies.append(await self._handle_admin_command(actor, text, adapter_id))
-                    return
-                assert self.approval is not None
-                # pending.admin_identity is the admin's configured ops identity; use it
-                # for verification even if unified_id rewrote the event's sender id.
-                verify_uid = canonical_user_id
-                ops_identity = self.identity.ops_identity(actor.name)
-                if ops_identity is not None and ops_identity[0] == adapter_id:
-                    verify_uid = ops_identity[1]
-                result = self.approval.verify_reply(adapter_id, verify_uid, text, actor.name)
-                if self.audit is not None and result.kind != "no_pending":
-                    self.audit.write(
-                        {
-                            "kind": "approval.reply",
-                            "actor": actor.to_dict(),
-                            "result": result.kind,
-                            "request_id": result.pending.request_id if result.pending else "",
-                        }
-                    )
-                if result.kind == "consumed" and result.pending is not None:
-                    replies.append(await self._execute_approved(result.pending))
-                elif result.kind != "no_pending":
-                    replies.append(result.message)
+                elif route == "approval":
+                    assert self.approval is not None
+                    # pending.admin_identity is the admin's configured ops identity; use it
+                    # for verification even if unified_id rewrote the event's sender id.
+                    verify_uid = canonical_user_id
+                    ops_identity = self.identity.ops_identity(actor.name)
+                    if ops_identity is not None and ops_identity[0] == adapter_id:
+                        verify_uid = ops_identity[1]
+                    result = self.approval.verify_reply(adapter_id, verify_uid, text, actor.name)
+                    if result.kind != "no_pending":
+                        consumed = True
+                        if self.audit is not None:
+                            self.audit.write(
+                                {
+                                    "kind": "approval.reply",
+                                    "actor": actor.to_dict(),
+                                    "result": result.kind,
+                                    "request_id": result.pending.request_id if result.pending else "",
+                                }
+                            )
+                        if result.kind == "consumed" and result.pending is not None:
+                            replies.append(await self._execute_approved(result.pending))
+                        else:
+                            replies.append(result.message)
+                # route == "pass": not ops traffic — leave the event alone so the normal
+                # LLM chat pipeline still answers on this adapter.
                 return
 
             group_id = str(event.get_group_id() or "")
             if self.cfg.bridge.ops_group_id and group_id != self.cfg.bridge.ops_group_id:
-                if self.audit is not None:
-                    self.audit.write({"kind": "ops.group_ignored", "group_id": group_id})
                 return
-            if actor.role == "admin" and self._is_admin_command(text):
+            route = ops_group_route(
+                text, is_admin=is_admin, trigger=self.cfg.bridge.qq_trigger_prefix
+            )
+            if route == "admin_command":
+                consumed = True
                 replies.append(await self._handle_admin_command(actor, text, adapter_id))
                 return
-            if parse_bind_command(text) is not None:
+            if route == "bind":
+                consumed = True
                 reply = handle_qq_bind(self.identity, adapter_id, canonical_user_id, text, self.privacy)
                 if reply:
                     replies.append(reply)
                 return
-            if not self.cfg.features.bridge or self.bridge is None:
-                return
+            if route == "bridge":
+                consumed = True
+                if not self.cfg.features.bridge or self.bridge is None:
+                    return
 
-            async def _reply(message: str) -> None:
-                replies.append(message)
+                async def _reply(message: str) -> None:
+                    replies.append(message)
 
-            message_id = ""
-            try:
-                message_id = str(getattr(getattr(event, "message_obj", None), "message_id", "") or "")
-            except Exception:  # noqa: BLE001
                 message_id = ""
-            await self.bridge.handle_qq_group_message(
-                adapter_id, canonical_user_id, nickname, text, reply=_reply, message_id=message_id
-            )
+                try:
+                    message_id = str(getattr(getattr(event, "message_obj", None), "message_id", "") or "")
+                except Exception:  # noqa: BLE001
+                    message_id = ""
+                await self.bridge.handle_qq_group_message(
+                    adapter_id, canonical_user_id, nickname, text, reply=_reply, message_id=message_id
+                )
+                return
+            # route == "pass": ordinary group chat keeps reaching the LLM (mono).
         except Exception:  # noqa: BLE001
             logger.exception("[mcagent] ops 消息处理出错")
         finally:
-            # ops traffic must never fall through to the LLM pipeline
-            event.stop_event()
+            # Only messages this plugin actually handled (approval/admin/bind/bridge)
+            # are consumed; everything else must keep flowing to the normal pipeline.
+            if consumed:
+                event.stop_event()
         for reply in replies:
             yield event.plain_result(reply)
 
@@ -847,7 +865,7 @@ class MCAgentPlugin(Star):
         if self.cfg is None or self.router is None or self.identity is None:
             return
         adapter_id = event.get_platform_id()
-        if self.router.classify(adapter_id) != "llm":
+        if not self.router.is_llm(adapter_id):
             event.stop_event()
             return
         actor = self._resolve_actor(event)
