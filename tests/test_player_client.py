@@ -205,7 +205,7 @@ def test_create_player_client_selects_backend():
     assert isinstance(create_player_client(mcc_cfg.player_client), MccBridgeClient)
 
 
-def test_body_client_uses_only_phase2_whitelist_routes_and_payloads():
+def test_body_client_uses_only_whitelist_routes_and_payloads():
     srv = _Server(lambda method, path, payload: (200, {"ok": True, "accepted": True}))
     try:
         client = McagentBodyClient(f"http://127.0.0.1:{srv.port}", timeout_seconds=2)
@@ -223,9 +223,10 @@ def test_body_client_uses_only_phase2_whitelist_routes_and_payloads():
             ("POST", "/move", {"x": 1.5, "y": 64.0, "z": -3.0, "range": 2, "timeout_ms": 1500, "request_id": "m1"}),
             ("POST", "/stop", {"request_id": "s1"}),
         ]
-        # 只有 Phase 2 最小集：不冒称 /inventory、/nav 或通用命令已可用
+        # 白名单只含已实现路由（Phase 2 + L1 首批 inventory/equip/toss/eat/interact + follow/flee）；
+        # 不冒称 /nav、/command、/host、截图等尚未实现的能力可用
         public = {name for name in dir(McagentBodyClient) if not name.startswith("_")}
-        assert public == {"health", "status", "chat", "move", "stop"}
+        assert public == {"health", "status", "chat", "move", "stop", "inventory", "sort_inventory", "equip", "toss", "eat", "interact", "follow", "flee"}
     finally:
         srv.close()
 
@@ -259,3 +260,44 @@ def test_connection_state_distinguishes_manual_exit_and_disconnect():
 def test_self_position_accepts_body_flat_shape():
     assert self_position({"self": {"x": 1, "y": 2.5, "z": -3}}) == (1.0, 2.5, -3.0)
     assert self_position({"self": {"x": "bad", "y": 1, "z": 1}}) is None
+
+
+def test_body_l1_client_routes_and_payloads():
+    def handler(method, path, payload):
+        return 200, {"ok": True, "method": method, "path": path, "payload": payload}
+
+    srv = _Server(handler)
+    try:
+        client = McagentBodyClient(f"http://127.0.0.1:{srv.port}")
+        assert asyncio.run(client.inventory())["path"] == "/inventory"
+        assert asyncio.run(client.sort_inventory())["path"] == "/sort"
+        asyncio.run(client.equip("iron_pickaxe", "hand"))
+        asyncio.run(client.equip("iron_helmet", "head"))
+        asyncio.run(client.toss("cobblestone", 2))
+        asyncio.run(client.eat("bread"))
+        asyncio.run(client.eat())
+        asyncio.run(client.interact(1.2, 64, -3))
+        assert srv.calls[0] == ("GET", "/inventory", None)
+        assert srv.calls[1] == ("POST", "/sort", {})
+        assert srv.calls[2] == ("POST", "/equip", {"item": "iron_pickaxe", "destination": "hand"})
+        assert srv.calls[4] == ("POST", "/toss", {"item": "cobblestone", "count": 2})
+        assert srv.calls[5] == ("POST", "/eat", {"item": "bread"})
+        assert srv.calls[6] == ("POST", "/eat", {})
+        assert srv.calls[7] == ("POST", "/interact", {"x": 1.2, "y": 64.0, "z": -3.0})
+        assert srv.calls[3] == ("POST", "/equip", {"item": "iron_helmet", "destination": "head"})
+    finally:
+        srv.close()
+
+
+def test_body_l1_client_error_maps_to_player_client_error():
+    def handler(method, path, payload):
+        return 404, {"error": "item_not_found"}
+
+    srv = _Server(handler)
+    try:
+        client = McagentBodyClient(f"http://127.0.0.1:{srv.port}")
+        with pytest.raises(PlayerClientError) as exc:
+            asyncio.run(client.equip("diamond", "hand"))
+        assert "item_not_found" in str(exc.value)
+    finally:
+        srv.close()
