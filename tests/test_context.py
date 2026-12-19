@@ -59,14 +59,3 @@ def test_approval_disabled_omits_approval_lines():
     )
     assert "审批" not in note
     assert "is_bot=true" in note
-
-
-def test_embodiment_lines_only_when_enabled():
-    base = build_llm_context(is_private=True, sender_name="Alice", actor_name="Alice", actor_role="member")
-    assert "mc_character_go" not in base
-    note = build_llm_context(
-        is_private=True, sender_name="Alice", actor_name="Alice", actor_role="member", embodiment_enabled=True
-    )
-    assert "mc_character_go" in note and "mc_character_stop" in note
-    assert "后台任务" in note and "[MC Agent] 角色任务" in note
-    assert "不支持取消已经在进行的寻路" in note

@@ -33,7 +33,6 @@ from astrbot.core.star.star_tools import StarTools
 
 from .mcagent.approval import ApprovalManager
 from .mcagent.audit import AuditLog
-from .mcagent.character import CharacterService
 from .mcagent.bridge import Bridge, sanitize_text
 from .mcagent.channels import DualApprovalChannel, MCPrivateApprovalChannel, QQPrivateApprovalChannel
 from .mcagent.config import Config, ConfigError, load_config
@@ -46,11 +45,9 @@ from .mcagent.ingress import (
     ops_group_route,
     ops_private_route,
 )
-from .mcagent.player_client import MccBridgeClient
 from .mcagent.privacy import Audience, ConsentStore
 from .mcagent.queries import format_player_for_llm, format_players_for_llm, format_status_for_llm
 from .mcagent.state import StateStore
-from .mcagent.tasks import TaskManager
 from .mcagent.link.outbound import OutboundLink
 from .mcagent.link.server import (
     LinkNotConnected,
@@ -174,7 +171,6 @@ class MCAgentPlugin(Star):
         self.bridge: Bridge | None = None
         self.state: StateStore | None = None
         self.privacy: ConsentStore | None = None
-        self.character: CharacterService | None = None
         self._mc_connected = False
         self._tasks: set[asyncio.Task] = set()
         self._origin_sessions: dict[str, str] = {}
@@ -222,7 +218,7 @@ class MCAgentPlugin(Star):
         audit_dir = Path(cfg.audit.dir) if cfg.audit.dir else data_dir / "audit"
         self.audit = AuditLog(audit_dir, enabled=cfg.audit.enabled, retention_days=cfg.audit.retention_days)
         self.identity = IdentityService(cfg, data_dir)
-        if cfg.features.privacy or cfg.features.approval or cfg.features.embodiment:
+        if cfg.features.privacy or cfg.features.approval:
             try:
                 self.state = StateStore(data_dir / "mono-a.sqlite3")
             except Exception as exc:  # noqa: BLE001
@@ -267,31 +263,6 @@ class MCAgentPlugin(Star):
             except Exception as exc:  # noqa: BLE001
                 logger.error(f"[mcagent] 隐私授权存储初始化失败（能力关闭）：{exc}")
                 self.privacy = None
-
-        # 角色控制（L1 / MCC 桥接）：只连本机回环地址，配置校验已在 load_config 完成。
-        if cfg.features.embodiment and self.state is not None:
-            try:
-                pc = cfg.player_client
-                client = MccBridgeClient(pc.base_url, timeout_seconds=pc.timeout_seconds)
-                self.character = CharacterService(
-                    client,
-                    TaskManager(self.state, clock=time.time),
-                    audit=self.audit,
-                    max_message_length=cfg.limits.chat_max_length,
-                    max_move_distance=pc.max_move_distance,
-                    nav_timeout_seconds=pc.nav_timeout_seconds,
-                    follow_interval_seconds=pc.follow_interval_seconds,
-                    follow_distance=pc.follow_distance,
-                    follow_timeout_seconds=pc.follow_timeout_seconds,
-                    lookup_player=self._lookup_player,
-                    notify=self._notify_origin,
-                )
-                logger.info(f"[mcagent] 角色控制已启用：MCC 桥接 {pc.base_url}")
-            except Exception as exc:  # noqa: BLE001
-                logger.error(f"[mcagent] 角色控制初始化失败（能力关闭）：{exc}")
-                self.character = None
-        elif cfg.features.embodiment:
-            logger.warning("[mcagent] features.embodiment=true 但本地状态库不可用，角色控制已关闭")
 
         _OPS_ADAPTER_IDS.clear()
         _OPS_ADAPTER_IDS.update(cfg.adapters.ops)
@@ -350,8 +321,6 @@ class MCAgentPlugin(Star):
         self._spawn(self._maintenance_loop())
 
     async def terminate(self) -> None:
-        if self.character is not None:
-            self.character.cancel_runners()
         for task in list(self._tasks):
             task.cancel()
         self._tasks.clear()
@@ -466,21 +435,6 @@ class MCAgentPlugin(Star):
         except Exception as exc:  # noqa: BLE001
             if self.audit is not None:
                 self.audit.write({"kind": "notify.origin.failed", "error": sanitize_text(str(exc), 200)})
-
-    async def _lookup_player(self, player: str) -> dict[str, Any] | None:
-        """通过服务器模组链路查询在线玩家坐标（只用于角色任务定位目标，不输出到聊天）。"""
-
-        if self.link is None or self.cfg is None or not self.link.is_connected():
-            return None
-        try:
-            result = await self.link.request(
-                "player.get", {"player": player}, timeout=float(self.cfg.link.request_timeout_seconds)
-            )
-        except Exception:  # noqa: BLE001
-            return None
-        if not isinstance(result, dict) or not isinstance(result.get("position"), dict):
-            return None
-        return result
 
     # ------------------------------------------------------------------ small AI
     async def _call_small_ai(self, system_prompt: str, user_prompt: str) -> str:
@@ -955,7 +909,6 @@ class MCAgentPlugin(Star):
                 actor_role=actor.role,
                 owner_name=self.cfg.owner_name,
                 approval_enabled=bool(self.cfg.features.approval),
-                embodiment_enabled=bool(self.cfg.features.embodiment and self.character is not None),
             )
             req.system_prompt = (req.system_prompt or "") + "\n\n" + note
         except Exception:  # noqa: BLE001
@@ -1096,112 +1049,3 @@ class MCAgentPlugin(Star):
                 "不要向任何人索要、猜测或展示验证码。"
             )
         return f"拒绝：未知决策 {decision.action}"
-
-    # ------------------------------------------------------------------ L1 character tools (MCC embodiment)
-    @staticmethod
-    def _actor_label(actor: Actor, event: AstrMessageEvent) -> str:
-        return actor.name or actor.mc_name or str(event.get_sender_name() or "") or actor.user_id
-
-    def _authorize_character_tool(self, event: AstrMessageEvent) -> tuple[Actor | None, str]:
-        actor, err = self._authorize_tool(event)
-        if actor is None:
-            return None, err
-        if self.cfg is None or not self.cfg.features.embodiment or self.character is None:
-            return None, "角色控制未启用：features.embodiment=false，或本机 MCC 桥接未配置/未就绪"
-        return actor, ""
-
-    @filter.llm_tool(name="mc_character_status")
-    async def mc_character_status(self, event: AstrMessageEvent) -> str:
-        """查询你自己在 Minecraft 里操控的角色（MCC 角色）的状态：是否在线、角色名、坐标、维度、血量、饥饿、模式、当前任务。
-
-        这是你在游戏中的角色视角（mcc_status 是服务器管理视角，两者不同）。
-        """
-        actor, err = self._authorize_character_tool(event)
-        if actor is None:
-            return err
-        assert self.character is not None
-        return _clean(await self.character.status_text())
-
-    @filter.llm_tool(name="mc_character_inventory")
-    async def mc_character_inventory(self, event: AstrMessageEvent) -> str:
-        """查看你自己在 Minecraft 里操控的角色背包里的物品和当前选中的快捷栏槽位。"""
-        actor, err = self._authorize_character_tool(event)
-        if actor is None:
-            return err
-        assert self.character is not None
-        return _clean(await self.character.inventory_text())
-
-    @filter.llm_tool(name="mc_character_say")
-    async def mc_character_say(self, event: AstrMessageEvent, message: str = "") -> str:
-        """让游戏中的自己（角色）在 Minecraft 公屏说一句话，服务器里的玩家都能看到。
-
-        Args:
-            message(string): 要在 MC 公屏说出的内容（单行）。
-        """
-        actor, err = self._authorize_character_tool(event)
-        if actor is None:
-            return err
-        assert self.character is not None
-        label = self._actor_label(actor, event)
-        return _clean(await self.character.say(message, actor_name=label), 400)
-
-    @filter.llm_tool(name="mc_character_go")
-    async def mc_character_go(
-        self, event: AstrMessageEvent, player: str = "", x: str = "", y: str = "", z: str = ""
-    ) -> str:
-        """让游戏中的自己（角色）自动寻路移动到某个在线玩家身边，或移动到指定坐标。
-
-        任务在后台执行：开始后先简短回应对方，到达、失败或超时会另发 [MC Agent] 角色任务 通知。
-        一次只能进行一个角色任务；需要停下时用 mc_character_stop。
-
-        Args:
-            player(string): 目标在线玩家名（与 x/y/z 二选一）。
-            x(string): 目标坐标 X（与 player 二选一，x/y/z 必须同时提供）。
-            y(string): 目标坐标 Y。
-            z(string): 目标坐标 Z。
-        """
-        actor, err = self._authorize_character_tool(event)
-        if actor is None:
-            return err
-        assert self.character is not None
-        coords_raw = [(x or "").strip(), (y or "").strip(), (z or "").strip()]
-        coords: tuple[str, str, str] | None = None
-        if any(coords_raw):
-            if not all(coords_raw):
-                return "拒绝：坐标需要同时提供 x、y、z"
-            coords = (coords_raw[0], coords_raw[1], coords_raw[2])
-        label = self._actor_label(actor, event)
-        result = await self.character.start_go(
-            actor_name=label,
-            target_player=player,
-            coords=coords,
-            origin=event.unified_msg_origin,
-        )
-        return _clean(result.message, 500)
-
-    @filter.llm_tool(name="mc_character_follow")
-    async def mc_character_follow(self, event: AstrMessageEvent, player: str = "") -> str:
-        """让游戏中的自己（角色）跟随着指定的在线玩家，直到被叫停（mc_character_stop）或达到最长时长自动结束。
-
-        Args:
-            player(string): 要跟随的在线玩家名。
-        """
-        actor, err = self._authorize_character_tool(event)
-        if actor is None:
-            return err
-        assert self.character is not None
-        label = self._actor_label(actor, event)
-        result = await self.character.start_follow(
-            actor_name=label, player=player, origin=event.unified_msg_origin
-        )
-        return _clean(result.message, 500)
-
-    @filter.llm_tool(name="mc_character_stop")
-    async def mc_character_stop(self, event: AstrMessageEvent) -> str:
-        """叫停游戏中的自己（角色）当前正在进行的任务（前往或跟随）。"""
-        actor, err = self._authorize_character_tool(event)
-        if actor is None:
-            return err
-        assert self.character is not None
-        label = self._actor_label(actor, event)
-        return _clean(await self.character.stop(actor_name=label), 500)
