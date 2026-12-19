@@ -37,6 +37,13 @@ from .mcagent.bridge import Bridge, sanitize_text
 from .mcagent.channels import DualApprovalChannel, MCPrivateApprovalChannel, QQPrivateApprovalChannel
 from .mcagent.config import Config, ConfigError, load_config
 from .mcagent.context import build_llm_context
+from .mcagent.conversation import (
+    KIND_QQ_GROUP,
+    KIND_QQ_PRIVATE,
+    ConversationEvent,
+    ConversationService,
+    apply_recall_policy,
+)
 from .mcagent.identity import Actor, IdentityService
 from .mcagent.ingress import (
     TrafficRouter,
@@ -171,6 +178,7 @@ class MCAgentPlugin(Star):
         self.bridge: Bridge | None = None
         self.state: StateStore | None = None
         self.privacy: ConsentStore | None = None
+        self.conversation: ConversationService | None = None
         self._mc_connected = False
         self._tasks: set[asyncio.Task] = set()
         self._origin_sessions: dict[str, str] = {}
@@ -263,6 +271,13 @@ class MCAgentPlugin(Star):
             except Exception as exc:  # noqa: BLE001
                 logger.error(f"[mcagent] 隐私授权存储初始化失败（能力关闭）：{exc}")
                 self.privacy = None
+        if cfg.features.conversation:
+            self.conversation = ConversationService(cfg, self.identity, self.privacy)
+            if self.privacy is None:
+                logger.warning(
+                    "[mcagent] features.conversation 已开启但隐私授权存储不可用："
+                    "仅公开放行、私密召回保持关闭（fail-closed）"
+                )
 
         _OPS_ADAPTER_IDS.clear()
         _OPS_ADAPTER_IDS.update(cfg.adapters.ops)
@@ -456,6 +471,19 @@ class MCAgentPlugin(Star):
             return
         if event == "chat" and self.bridge is not None:
             await self.bridge.on_mc_chat(data)
+            if self.conversation is not None:
+                decision = await self.conversation.ingest(ConversationEvent.from_mc_chat(data))
+                if self.audit is not None and decision.accepted:
+                    self.audit.write(
+                        {
+                            "kind": "conversation.event",
+                            "reason": decision.reason,
+                            "output": decision.output_target,
+                            "experience": bool(decision.experience),
+                            "participation": decision.participation,
+                            "memory": decision.memory,
+                        }
+                    )
             return
         if self.identity is not None:
             if event == "player.join":
@@ -911,6 +939,29 @@ class MCAgentPlugin(Star):
                 approval_enabled=bool(self.cfg.features.approval),
             )
             req.system_prompt = (req.system_prompt or "") + "\n\n" + note
+            if self.conversation is not None:
+                if event.is_private_chat():
+                    policy = self.conversation.recall_for(
+                        KIND_QQ_PRIVATE,
+                        adapter_id=str(adapter_id or ""),
+                        user_id=str(actor.user_id or event.get_sender_id() or ""),
+                    )
+                else:
+                    policy = self.conversation.recall_for(
+                        KIND_QQ_GROUP,
+                        adapter_id=str(adapter_id or ""),
+                        group_id=str(event.get_group_id() or ""),
+                    )
+                if not policy.allow_private:
+                    stripped = apply_recall_policy(req, policy)
+                    if stripped and self.audit is not None:
+                        self.audit.write(
+                            {
+                                "kind": "conversation.recall_disabled",
+                                "reason": policy.reason,
+                                "stripped": stripped,
+                            }
+                        )
         except Exception:  # noqa: BLE001
             logger.exception("[mcagent] 注入会话上下文失败")
 

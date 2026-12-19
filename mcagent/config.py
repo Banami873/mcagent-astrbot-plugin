@@ -110,6 +110,7 @@ class FeaturesConfig:
     knowledge: bool = False
     embodiment: bool = False
     privacy: bool = False
+    conversation: bool = False
 
 
 @dataclass
@@ -322,6 +323,7 @@ def load_config(raw: Mapping[str, Any] | None, env: Mapping[str, str] | None = N
             knowledge=_as_bool(features_raw.get("knowledge"), False),
             embodiment=_as_bool(features_raw.get("embodiment"), False),
             privacy=_as_bool(features_raw.get("privacy"), False),
+            conversation=_as_bool(features_raw.get("conversation"), False),
         ),
         bridge=BridgeConfig(
             mc_to_qq_prefix=str(bridge_raw.get("mc_to_qq_prefix") or "[MC]").strip() or "[MC]",

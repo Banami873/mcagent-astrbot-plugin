@@ -318,6 +318,12 @@
         "type": "bool",
         "default": false,
         "hint": "启用后使用数据目录下 mono-a.sqlite3 保存声明式授权（只存事项引用与受众，不存私聊正文）；未就绪时保持关闭。"
+      },
+      "conversation": {
+        "description": "对话隐私门控（A 版阶段 3）",
+        "type": "bool",
+        "default": false,
+        "hint": "启用后 MC 公屏事件经 conversation.py 去重、按受众过滤并在公开/未知受众下关闭 LivingMemory 私密召回；依赖 features.privacy 提供授权存储，未启用时仅放行公开信息。"
       }
     }
   },
