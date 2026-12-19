@@ -470,8 +470,63 @@ class MCAgentPlugin(Star):
                 )
                 if self.audit is not None:
                     self.audit.write({"kind": "privacy.grant", "ok": outcome.ok, "item_ref": str(data.get("item_ref", ""))[:64]})
+        if event == "admin.request":
+            await self._handle_admin_request(data)
+        elif event == "approval.reply":
+            await self._handle_approval_reply(data)
         if self.audit is not None:
             self.audit.write({"kind": "mc.event", "event": event, "data": data})
+
+    async def _handle_admin_request(self, data: dict) -> None:
+        """M01/M02：模组侧 PlayerCommandGate 拦截的真人直输敏感命令，接入审批流。
+
+        原命令已在模组侧取消（不重放）；这里按现有策略引擎建立申请并投递到审批通道。
+        管理员名字（actor）必须能解析出 ops 身份，否则策略引擎会 fail-closed 拒绝。
+        """
+        if self.cfg is None or self.policy_engine is None or self.approval is None or self.approval_channel is None:
+            return
+        actor_name = str(data.get("actor", "")).strip()
+        command = str(data.get("command", "")).strip()
+        request_id = str(data.get("request_id", "")).strip()
+        if not actor_name or not command:
+            return
+        server_id = self.link.session.node_id if self.link is not None and self.link.session is not None else ""
+        actor = Actor(adapter_id="mc", user_id=actor_name, role="admin", name=actor_name, mc_name=actor_name)
+        try:
+            decision = await self.policy_engine.evaluate(actor, command, server_id)
+        except Exception as exc:  # noqa: BLE001
+            if self.audit is not None:
+                self.audit.write({"kind": "admin.request.error", "request_id": request_id, "error": sanitize_text(str(exc), 160)})
+            return
+        if decision.action == "need_approval" and decision.pending is not None:
+            pending = decision.pending
+            delivered = await self.approval_channel.deliver(pending, decision.code)
+            if not delivered:
+                self.approval.cancel(pending)
+                if self.audit is not None:
+                    self.audit.write({"kind": "approval.delivery_failed", "request_id": pending.request_id, "origin": "mc_direct", "mod_request_id": request_id})
+                return
+            if self.audit is not None:
+                self.audit.write({"kind": "approval.prompted", "request_id": pending.request_id, "origin": "mc_direct", "mod_request_id": request_id, "admin": pending.admin_name, "tier": pending.tier})
+        elif decision.action != "execute":
+            if self.audit is not None:
+                self.audit.write({"kind": "admin.request.denied", "request_id": request_id, "actor": actor_name, "reason": decision.reason})
+        # execute 分支不重放原输入：模组侧已取消，放行类命令走原生命令路径
+
+    async def _handle_approval_reply(self, data: dict) -> None:
+        """M03：服主在 MC 内 /mc approve|reject 的私有事件，进入同一审批记录。"""
+        if self.approval is None or self.cfg is None:
+            return
+        request_id = str(data.get("request_id", "")).strip()
+        decision = str(data.get("decision", "")).strip()
+        actor_name = str(data.get("actor", "")).strip()
+        if not request_id:
+            return
+        result = self.approval.decide_mc(request_id, decision, actor_name)
+        if self.audit is not None:
+            self.audit.write({"kind": "approval.reply.mc", "request_id": request_id, "actor": actor_name, "result": result.kind})
+        if result.kind == "approved" and result.pending is not None:
+            await self._execute_approved(result.pending)
 
     # ------------------------------------------------------------------ identity helpers
     @staticmethod
