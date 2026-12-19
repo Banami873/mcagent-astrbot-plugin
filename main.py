@@ -245,6 +245,12 @@ class MCAgentPlugin(Star):
             f"[mcagent] 已加载配置：mode={cfg.link.mode} {target} "
             f"tls={cfg.tls.enabled} llm={cfg.adapters.llm} ops={cfg.adapters.ops}"
         )
+        identities = [
+            f"{admin.name or '?'}@{ident['adapter_id']}/{ident['user_id']}"
+            for admin in cfg.admins
+            for ident in admin.identities
+        ]
+        logger.info(f"[mcagent] 管理员 {len(cfg.admins)} 个，身份 {len(identities)} 条：{identities or '无'}")
 
     def _spawn(self, coro) -> asyncio.Task:
         task = asyncio.create_task(coro)
@@ -635,6 +641,17 @@ class MCAgentPlugin(Star):
             event.stop_event()
             return
         actor = self._resolve_actor(event)
+        if actor.role != "admin":
+            configured = [
+                (ident["adapter_id"], ident["user_id"])
+                for admin in (self.cfg.admins if self.cfg else [])
+                for ident in admin.identities
+            ]
+            logger.warning(
+                f"[mcagent] 拒绝 /mcagent：adapter_id={adapter_id!r} sender_id={actor.user_id!r} "
+                f"sender_name={actor.name!r} role={actor.role} "
+                f"umo={getattr(event, 'unified_msg_origin', '')!r} 已配置管理员身份={configured}"
+            )
         reply = await self._handle_admin_command(actor, event.get_message_str() or "", adapter_id)
         event.stop_event()
         yield event.plain_result(reply)
