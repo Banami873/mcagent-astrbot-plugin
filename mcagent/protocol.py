@@ -61,6 +61,10 @@ SUPPORTED_CAPABILITIES = [
     "event.chat@1",
     "event.player@1",
     "event.advancement@1",
+    "identity.bind@1",
+    "admin.request@1",
+    "approval.mc@1",
+    "player.message@1",
 ]
 
 

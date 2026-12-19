@@ -95,6 +95,13 @@ def ops_group_route(text: str, *, is_admin: bool, trigger: str = "#mc") -> str:
     return "pass"
 
 
+def in_designated_group(group_id: str, configured_group_id: str) -> bool:
+    """G02c: only the configured ops group may use group-side binding."""
+
+    configured = str(configured_group_id or "").strip()
+    return bool(configured) and str(group_id or "").strip() == configured
+
+
 def parse_bind_command(text: str) -> str | None:
     """Return the MC name argument for ``/mc bind <name>``; None if not a bind command.
 
@@ -109,21 +116,52 @@ def parse_bind_command(text: str) -> str | None:
     return parts[2]
 
 
-def handle_qq_bind(identity, adapter_id: str, user_id: str, text: str, privacy=None) -> str | None:
-    """Handle QQ-group self-service bind (G02c). Returns reply text, or None."""
+def handle_qq_bind(
+    identity,
+    adapter_id: str,
+    user_id: str,
+    text: str,
+    privacy=None,
+    *,
+    candidates: list[str] | tuple[str, ...] | None = None,
+    unified_uid: str = "",
+) -> str | None:
+    """Handle QQ-group self-service bind (G02c). Returns reply text, or None.
+
+    With ``candidates``/``unified_uid`` the binding key is canonicalised the
+    same way as the MC-side ``/mc bind <QQ>`` path, so one person's group-side
+    and game-side bindings land on the same identity record.
+    """
 
     arg = parse_bind_command(text)
     if arg is None:
         return None
     if not arg:
         return BIND_USAGE
-    outcome = identity.self_bind(adapter_id, user_id, arg)
+    if candidates:
+        key = identity.canonical_bind_key(adapter_id, candidates, unified_uid)
+        outcome = identity.self_bind_candidates(adapter_id, candidates, arg, unified_uid)
+    else:
+        key = (adapter_id, user_id)
+        outcome = identity.self_bind(adapter_id, user_id, arg)
     if outcome.kind == "created":
         if privacy is not None:
-            privacy.on_binding_changed((adapter_id, user_id), still_bound=True)
+            privacy.on_binding_changed(key, still_bound=True)
         return f"已绑定角色：{outcome.mc_name}"
     if outcome.kind == "exists":
         return f"该角色已绑定：{outcome.mc_name}"
     if outcome.kind == "conflict":
         return "该角色已关联其他账号，请联系服主处理"
     return f"绑定失败：{outcome.message}"
+
+
+def mc_bind_reply(outcome) -> str:
+    """Private in-game reply for an ``identity.bind`` event (only to the player)."""
+
+    if outcome.kind == "created":
+        return f"[MC Agent] 绑定成功：{outcome.mc_name} 已关联到该 QQ"
+    if outcome.kind == "exists":
+        return f"[MC Agent] 该角色已绑定：{outcome.mc_name}"
+    if outcome.kind == "conflict":
+        return "[MC Agent] 绑定失败：该角色已关联其他账号，请联系服主处理"
+    return f"[MC Agent] 绑定失败：{outcome.message}"

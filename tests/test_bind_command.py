@@ -1,7 +1,22 @@
 from mcagent.config import load_config
-from mcagent.identity import IdentityService
-from mcagent.ingress import handle_qq_bind, parse_bind_command
+from mcagent.identity import BindOutcome, IdentityService
+from mcagent.ingress import (
+    handle_qq_bind,
+    in_designated_group,
+    mc_bind_reply,
+    parse_bind_command,
+)
 from tests.conftest import make_raw
+from tests.test_identity import FakeUnifiedApi
+
+
+class FakePrivacy:
+    def __init__(self):
+        self.changes = []
+
+    def on_binding_changed(self, owner, still_bound):
+        self.changes.append((owner, still_bound))
+        return 0
 
 
 def build(tmp_path):
@@ -44,3 +59,39 @@ def test_qq_group_bind_invalid_args(tmp_path):
     reply = handle_qq_bind(identity, "ops-1", "ops-openid-alex", "/mc bind bad_name!")
     assert reply and ("绑定失败" in reply or "用法" in reply)
     assert identity.bindings_for("ops-1", "ops-openid-alex") == ["Alex"]
+
+
+def test_designated_group_only():
+    assert in_designated_group("group-1", "group-1") is True
+    assert in_designated_group("group-2", "group-1") is False
+    # 未配置指定群时群内绑定不生效
+    assert in_designated_group("group-1", "") is False
+    assert in_designated_group("", "group-1") is False
+
+
+def test_group_bind_uses_unified_uid_key_and_notifies_privacy(tmp_path):
+    cfg = load_config(make_raw(), env={})
+    fake = FakeUnifiedApi(aliases={"openid-x": "Xiaohei", "Xiaohei": "Xiaohei"})
+    identity = IdentityService(cfg, data_dir=tmp_path, unified_api=fake)
+    privacy = FakePrivacy()
+    reply = handle_qq_bind(
+        identity,
+        "ops-1",
+        "openid-x",
+        "/mc bind Bobby",
+        privacy,
+        candidates=["openid-x", "Xiaohei"],
+        unified_uid="Xiaohei",
+    )
+    assert reply == "已绑定角色：Bobby"
+    assert identity.bindings_for("ops-1", "Xiaohei") == ["Bobby"]
+    assert privacy.changes == [(("ops-1", "Xiaohei"), True)]
+
+
+def test_mc_bind_reply_messages_do_not_leak_other_qq():
+    assert "Bobby" in mc_bind_reply(BindOutcome("created", "", "Bobby"))
+    assert "已绑定" in mc_bind_reply(BindOutcome("exists", "", "Bobby"))
+    conflict = mc_bind_reply(BindOutcome("conflict", "", ""))
+    assert "其他账号" in conflict and "ops-openid" not in conflict
+    invalid = mc_bind_reply(BindOutcome("invalid", "QQ 号格式错误", ""))
+    assert "QQ 号格式错误" in invalid

@@ -3,9 +3,30 @@ from mcagent.identity import IdentityService
 from tests.conftest import make_raw
 
 
-def make_service(tmp_path=None):
-    cfg = load_config(make_raw(), env={})
-    return IdentityService(cfg, data_dir=tmp_path)
+def make_service(tmp_path=None, unified_api=None, raw=None):
+    cfg = load_config(raw or make_raw(), env={})
+    return IdentityService(cfg, data_dir=tmp_path, unified_api=unified_api)
+
+
+class FakeUnifiedApi:
+    """Minimal stand-in for mcagent.unified_id.UnifiedIdApi."""
+
+    def __init__(self, aliases=None, reverse=None, loaded=True):
+        self.aliases = aliases or {}
+        self.reverse = reverse or {}
+        self.loaded = loaded
+
+    def is_loaded(self):
+        return self.loaded
+
+    def to_uid(self, platform_id, session_id, raw_id, extra_ids=(), nickname=""):
+        for candidate in (raw_id, session_id, *extra_ids):
+            if str(candidate) in self.aliases:
+                return self.aliases[str(candidate)]
+        return None
+
+    def to_raw(self, uid, platform_id=None, session_id=None):
+        return self.reverse.get((uid, platform_id))
 
 
 def test_roles_resolved_by_adapter_and_user():
@@ -182,3 +203,102 @@ def test_offline_signature_uses_last_login_only_for_chat(tmp_path):
     # no last-login record -> no guessed signature
     svc3 = IdentityService(load_config(make_raw(), env={}), data_dir=None)
     assert svc3.select_for_chat("ops-1", "ops-openid-alex").mc_name == ""
+
+
+# --- G02c/G02d: unified_id canonical QQ identity across group and game bind ---
+
+def test_unified_uid_links_game_bind_and_group_bind(tmp_path):
+    fake = FakeUnifiedApi(
+        aliases={"3851885636": "Xiaohei", "openid-x": "Xiaohei", "Xiaohei": "Xiaohei"}
+    )
+    svc = make_service(tmp_path, unified_api=fake)
+
+    # MC 内 /mc bind <数字QQ>：按 unified uid 落到 ops 适配器
+    first = svc.self_bind_from_mc("3851885636", "Bobby")
+    assert first.kind == "created"
+    assert svc.bindings_for("ops-1", "Xiaohei") == ["Bobby"]
+
+    # QQ 群 /mc bind：同一 uid 复用同一条记录，不产生第二条关联
+    second = svc.self_bind_candidates("ops-1", ["openid-x", "Xiaohei"], "Bobby2", unified_uid="Xiaohei")
+    assert second.kind == "created"
+    assert svc.bindings_for("ops-1", "Xiaohei") == ["Bobby", "Bobby2"]
+    assert len(svc.mapping_list()) == 3  # 配置里的 Alex + Bobby + Bobby2
+    # repeated submit adds nothing
+    again = svc.self_bind_candidates("ops-1", ["openid-x", "Xiaohei"], "Bobby", unified_uid="Xiaohei")
+    assert again.kind == "exists"
+    assert len(svc.mapping_list()) == 3
+
+    # 群消息经候选 id 解析到同一身份
+    actor = svc.resolve_any("ops-1", ["openid-x", "Xiaohei"], unified_uid="Xiaohei")
+    assert actor.role == "member"
+    assert set(actor.mc_names) == {"Bobby", "Bobby2"}
+
+    # restart: mapping + unified key index both persist
+    svc2 = make_service(tmp_path, unified_api=fake)
+    assert set(svc2.bindings_for("ops-1", "Xiaohei")) == {"Bobby", "Bobby2"}
+    third = svc2.self_bind_from_mc("3851885636", "Bobby3")
+    assert third.kind == "created"
+    assert set(svc2.bindings_for("ops-1", "Xiaohei")) == {"Bobby", "Bobby2", "Bobby3"}
+
+
+def test_game_bind_reuses_recorded_unmapped_key_for_group_bind(tmp_path):
+    fake = FakeUnifiedApi(aliases={"3851885636": "Xiaohei", "openid-x": "Xiaohei"})
+    svc = make_service(tmp_path, unified_api=fake)
+    # 未绑定用户先在群里说过话：记住 uid -> 原始 openid key
+    actor = svc.resolve_any("ops-1", ["openid-x", "Xiaohei"], unified_uid="Xiaohei")
+    assert actor.role == "unmapped"
+    assert svc.resolve_qq_key("3851885636") == ("ops-1", "openid-x")
+    # 之后无论从游戏还是群内绑定，都落在同一条 key 上
+    assert svc.self_bind_candidates("ops-1", ["openid-x", "Xiaohei"], "Bobby", unified_uid="Xiaohei").kind == "created"
+    assert svc.self_bind_from_mc("3851885636", "Bobby2").kind == "created"
+    assert svc.bindings_for("ops-1", "openid-x") == ["Bobby", "Bobby2"]
+
+
+def test_game_bind_reuses_existing_legacy_mapping_on_other_adapter(tmp_path):
+    raw = make_raw(
+        adapters={"llm": ["llm-1"], "ops": ["ops-1"]},
+        bridge={"mapping": [{"adapter_id": "llm-1", "user_id": "openid-x", "mc_name": "Alex"}]},
+    )
+    fake = FakeUnifiedApi(
+        aliases={"3851885636": "Xiaohei", "openid-x": "Xiaohei", "Xiaohei": "Xiaohei"},
+        reverse={("Xiaohei", "llm-1"): "openid-x"},
+    )
+    svc = make_service(tmp_path, unified_api=fake, raw=raw)
+    # existing single-role association on the llm adapter stays authoritative
+    svc.resolve_any("llm-1", ["openid-x", "Xiaohei"], unified_uid="Xiaohei")
+    out = svc.self_bind_from_mc("3851885636", "Bobby")
+    assert out.kind == "created"
+    assert svc.bindings_for("llm-1", "openid-x") == ["Alex", "Bobby"]
+    assert svc.bindings_for("ops-1", "Xiaohei") == []
+
+
+def test_game_bind_falls_back_to_numeric_id_without_unified_id(tmp_path):
+    fake = FakeUnifiedApi(loaded=False)
+    svc = make_service(tmp_path, unified_api=fake)
+    out = svc.self_bind_from_mc("3851885636", "Bobby")
+    assert out.kind == "created"
+    assert svc.bindings_for("ops-1", "3851885636") == ["Bobby"]
+    assert svc.resolve("ops-1", "3851885636").role == "member"
+
+
+def test_self_bind_conflict_across_adapters_keeps_owner(tmp_path):
+    svc = make_service(tmp_path)
+    res = svc.self_bind("llm-1", "llm-openid-new", "Alex")
+    assert res.kind == "conflict"
+    assert svc.bindings_for("llm-1", "llm-openid-new") == []
+    assert svc.bindings_for("ops-1", "ops-openid-alex") == ["Alex"]
+
+
+def test_resolve_prefers_unique_online_bound_role(tmp_path):
+    svc = make_service(tmp_path)
+    svc.self_bind("ops-1", "ops-openid-alex", "Bobby")
+    svc.sync_online(["Bobby"])
+    actor = svc.resolve("ops-1", "ops-openid-alex")
+    assert actor.mc_name == "Bobby"
+    assert set(actor.mc_names) == {"Alex", "Bobby"}
+    assert svc.select_for_names(actor.mc_names).kind == "online"
+    assert svc.select_for_names(actor.mc_names).mc_name == "Bobby"
+    # both online: no auto-picked operation target
+    svc.sync_online(["Alex", "Bobby"])
+    assert svc.select_for_names(actor.mc_names).kind == "multiple_online"
+    assert svc.select_for_operation("ops-1", "ops-openid-alex").kind == "multiple_online"

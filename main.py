@@ -48,11 +48,15 @@ from .mcagent.identity import Actor, IdentityService
 from .mcagent.ingress import (
     TrafficRouter,
     handle_qq_bind,
+    in_designated_group,
     is_admin_command,
+    mc_bind_reply,
     ops_group_route,
     ops_private_route,
 )
 from .mcagent.privacy import Audience, ConsentStore
+from .mcagent.protocol import has_capability
+from .mcagent.unified_id import load_unified_api
 from .mcagent.queries import format_player_for_llm, format_players_for_llm, format_status_for_llm
 from .mcagent.state import StateStore
 from .mcagent.link.outbound import OutboundLink
@@ -225,7 +229,7 @@ class MCAgentPlugin(Star):
 
         audit_dir = Path(cfg.audit.dir) if cfg.audit.dir else data_dir / "audit"
         self.audit = AuditLog(audit_dir, enabled=cfg.audit.enabled, retention_days=cfg.audit.retention_days)
-        self.identity = IdentityService(cfg, data_dir)
+        self.identity = IdentityService(cfg, data_dir, unified_api=load_unified_api())
         if cfg.features.privacy or cfg.features.approval:
             try:
                 self.state = StateStore(data_dir / "mono-a.sqlite3")
@@ -491,15 +495,19 @@ class MCAgentPlugin(Star):
             elif event == "player.leave":
                 self.identity.on_player_leave(str(data.get("player_name", "")))
             elif event == "identity.bind":
-                outcome = self.identity.self_bind_from_mc(
-                    str(data.get("qq", "")), str(data.get("mc_name", ""))
-                )
+                mc_name = str(data.get("mc_name", ""))
+                outcome = self.identity.self_bind_from_mc(str(data.get("qq", "")), mc_name)
+                if outcome.kind == "created" and self.privacy is not None:
+                    owner = self.identity.owner_of(outcome.mc_name)
+                    if owner is not None:
+                        self.privacy.on_binding_changed(owner, still_bound=True)
                 if self.audit is not None:
                     self.audit.write({
                         "kind": "identity.bind.mc",
-                        "mc_name": outcome.mc_name or str(data.get("mc_name", ""))[:16],
+                        "mc_name": outcome.mc_name or safe_mc_name(mc_name) or mc_name[:16],
                         "result": outcome.kind,
                     })
+                await self._notify_mc_player(safe_mc_name(mc_name), mc_bind_reply(outcome))
             elif event == "privacy.grant" and self.privacy is not None:
                 owner = (str(data.get("adapter_id", "")), str(data.get("user_id", "")))
                 audience = Audience(str(data.get("audience_kind", "")), str(data.get("audience_id", "")))
@@ -517,6 +525,29 @@ class MCAgentPlugin(Star):
             await self._handle_approval_reply(data)
         if self.audit is not None:
             self.audit.write({"kind": "mc.event", "event": event, "data": data})
+
+    async def _notify_mc_player(self, player: str, text: str) -> None:
+        """Private in-game reply for binding results; never broadcasts to public chat."""
+
+        if self.link is None or self.cfg is None or not player or not text:
+            return
+        if not self.link.is_connected():
+            return
+        session = getattr(self.link, "session", None)
+        capabilities = getattr(session, "capabilities", None)
+        if not capabilities or not has_capability(list(capabilities), "player.message"):
+            return  # old mod without player.message@1: binding already applied, no reply RPC
+        try:
+            await self.link.request(
+                "player.message",
+                {"player": player, "text": text},
+                timeout=float(self.cfg.link.request_timeout_seconds),
+            )
+        except Exception as exc:  # noqa: BLE001
+            if self.audit is not None:
+                self.audit.write(
+                    {"kind": "identity.bind.reply_failed", "player": player[:16], "error": sanitize_text(str(exc), 120)}
+                )
 
     async def _handle_admin_request(self, data: dict) -> None:
         """M01/M02：模组侧 PlayerCommandGate 拦截的真人直输敏感命令，接入审批流。
@@ -603,12 +634,23 @@ class MCAgentPlugin(Star):
             add(extra.get("uid"))
         return candidates
 
+    @staticmethod
+    def _candidate_unified_uid(event: AstrMessageEvent) -> str:
+        try:
+            extra = event.get_extra("unified_id")
+        except Exception:  # noqa: BLE001
+            extra = None
+        if isinstance(extra, dict):
+            return str(extra.get("uid") or "").strip()
+        return ""
+
     def _resolve_actor(self, event: AstrMessageEvent) -> Actor:
         assert self.identity is not None
         return self.identity.resolve_any(
             event.get_platform_id(),
             self._candidate_user_ids(event),
             event.get_sender_name() or "",
+            unified_uid=self._candidate_unified_uid(event),
         )
 
     def _authorize_tool(self, event: AstrMessageEvent, *, admin_only: bool = False) -> tuple[Actor | None, str]:
@@ -807,7 +849,8 @@ class MCAgentPlugin(Star):
             user_id = str(event.get_sender_id() or "")
             nickname = event.get_sender_name() or ""
             candidates = self._candidate_user_ids(event)
-            actor = self.identity.resolve_any(adapter_id, candidates, nickname)
+            unified_uid = self._candidate_unified_uid(event)
+            actor = self.identity.resolve_any(adapter_id, candidates, nickname, unified_uid=unified_uid)
             canonical_user_id = actor.user_id or user_id
             is_admin = actor.role == "admin"
 
@@ -857,8 +900,18 @@ class MCAgentPlugin(Star):
                 replies.append(await self._handle_admin_command(actor, text, adapter_id))
                 return
             if route == "bind":
+                if not in_designated_group(group_id, self.cfg.bridge.ops_group_id):
+                    return
                 consumed = True
-                reply = handle_qq_bind(self.identity, adapter_id, canonical_user_id, text, self.privacy)
+                reply = handle_qq_bind(
+                    self.identity,
+                    adapter_id,
+                    canonical_user_id,
+                    text,
+                    self.privacy,
+                    candidates=candidates,
+                    unified_uid=unified_uid,
+                )
                 if reply:
                     replies.append(reply)
                 return
@@ -1011,16 +1064,22 @@ class MCAgentPlugin(Star):
         若返回的玩家 is_bot=true，它就是你自己在游戏中的角色（mono 的化身），不是假人。
 
         Args:
-            player(string): 玩家名（MC 名）。普通成员只能查询自己绑定的玩家名。
+            player(string): 玩家名（MC 名）；留空或填“我/自己/本人”表示当前在线的绑定角色。普通成员只能查询自己绑定的玩家名。
         """
         actor, err = self._authorize_tool(event)
         if actor is None:
             return err
         target = (player or "").strip()
-        if not target:
-            return "请提供玩家名"
-        if actor.role != "admin" and target.lower() != actor.mc_name.lower():
-            return "拒绝：普通成员只能查询自己的玩家信息"
+        if not target or target.lower() in {"我", "自己", "本人", "me", "self"}:
+            assert self.identity is not None
+            selection = self.identity.select_for_names(actor.mc_names)
+            if selection.kind != "online" or not selection.mc_name:
+                return "无法确定你当前在线的绑定角色（未绑定、全部离线或同时在线）"
+            target = selection.mc_name
+        if actor.role != "admin":
+            allowed = {n.lower() for n in actor.mc_names if n}
+            if target.lower() not in allowed:
+                return "拒绝：普通成员只能查询自己绑定的玩家信息"
         assert self.link is not None and self.cfg is not None
         if not self.link.is_connected():
             return "服务器未连接"

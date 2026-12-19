@@ -59,9 +59,10 @@ class IdentityService:
     characters; an MC character is self-bound to at most one QQ identity.
     """
 
-    def __init__(self, config: Config, data_dir: str | Path | None = None):
+    def __init__(self, config: Config, data_dir: str | Path | None = None, unified_api: Any | None = None):
         self.config = config
         self.data_dir = Path(data_dir) if data_dir else None
+        self._unified = unified_api
         self._admins_by_identity: dict[tuple[str, str], AdminConfig] = {}
         self._admins_by_name: dict[str, AdminConfig] = {}
         for admin in config.admins:
@@ -82,6 +83,8 @@ class IdentityService:
         self._online: set[str] | None = None
         self._last_login: dict[str, float] = {}
 
+        # unified uid -> known (adapter_id, user_id) keys for the same person
+        self._unified_keys: dict[str, list[tuple[str, str]]] = {}
         self._pending: dict[tuple[str, str], dict[str, Any]] = {}
         self._load_overlay()
         self._load_pending()
@@ -122,6 +125,17 @@ class IdentityService:
                         self._last_login[str(name).lower()] = float(ts)
                     except (TypeError, ValueError):
                         continue
+            raw_unified = data.get("unified_keys")
+            if isinstance(raw_unified, list):
+                for item in raw_unified:
+                    if not isinstance(item, dict):
+                        continue
+                    unified_uid = str(item.get("uid", "")).strip()
+                    key = (str(item.get("adapter_id", "")), str(item.get("user_id", "")))
+                    if unified_uid and all(key):
+                        keys = self._unified_keys.setdefault(unified_uid, [])
+                        if key not in keys:
+                            keys.append(key)
 
     def _save_overlay(self) -> None:
         if not self.data_dir:
@@ -135,6 +149,11 @@ class IdentityService:
                 if names
             ],
             "last_login": dict(sorted(self._last_login.items())),
+            "unified_keys": [
+                {"uid": unified_uid, "adapter_id": key[0], "user_id": key[1]}
+                for unified_uid, keys in sorted(self._unified_keys.items())
+                for key in keys
+            ],
         }
         _atomic_write(self.data_dir / "mapping_overlay.json", payload)
 
@@ -162,6 +181,69 @@ class IdentityService:
         if mc_name not in names:
             names.append(mc_name)
 
+    # ------------------------------------------------------------------ unified id helpers
+    def _unified_loaded(self) -> bool:
+        if self._unified is None:
+            return False
+        try:
+            return bool(self._unified.is_loaded())
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _configured_adapters(self, preferred: str = "") -> list[str]:
+        out: list[str] = []
+        order = ([preferred] if preferred else []) + list(self.config.adapters.ops) + list(self.config.adapters.llm)
+        for adapter_id in order:
+            if adapter_id and adapter_id not in out:
+                out.append(adapter_id)
+        return out
+
+    def _is_known_key(self, key: tuple[str, str]) -> bool:
+        return key in self._mapping or key in self._admins_by_identity
+
+    def remember_unified_key(self, unified_uid: str, adapter_id: str, user_id: str) -> None:
+        unified_uid = str(unified_uid or "").strip()
+        key = (str(adapter_id or "").strip(), str(user_id or "").strip())
+        if not unified_uid or not all(key):
+            return
+        keys = self._unified_keys.setdefault(unified_uid, [])
+        if key in keys:
+            return
+        keys.append(key)
+        self._save_overlay()
+
+    def _unified_to_uid(
+        self, raw_id: str, platform_id: str = "", session_id: str = "", extra_ids: tuple[str, ...] = ()
+    ) -> str | None:
+        if not raw_id or not self._unified_loaded():
+            return None
+        adapters = self._configured_adapters(platform_id)
+        if not adapters and platform_id:
+            adapters = [platform_id]
+        for adapter_id in adapters or [""]:
+            try:
+                uid = self._unified.to_uid(
+                    platform_id=adapter_id,
+                    session_id=session_id or raw_id,
+                    raw_id=raw_id,
+                    extra_ids=extra_ids,
+                    nickname="",
+                )
+            except Exception:  # noqa: BLE001
+                continue
+            if uid:
+                return str(uid)
+        return None
+
+    def _unified_to_raw(self, unified_uid: str, adapter_id: str) -> str | None:
+        if not unified_uid or not self._unified_loaded():
+            return None
+        try:
+            raw = self._unified.to_raw(unified_uid, platform_id=adapter_id)
+        except Exception:  # noqa: BLE001
+            return None
+        return str(raw).strip() or None if raw else None
+
     # ------------------------------------------------------------------ queries
     def bindings_for(self, adapter_id: str, user_id: str) -> list[str]:
         return list(self._mapping.get((adapter_id, user_id), []))
@@ -179,8 +261,39 @@ class IdentityService:
     def resolve(self, adapter_id: str, user_id: str, nickname: str = "") -> Actor:
         return self.resolve_any(adapter_id, [user_id], nickname)
 
+    def _preferred_name(self, names: list[str]) -> str:
+        if not names:
+            return ""
+        if self._online is not None:
+            online = [n for n in names if n.lower() in self._online]
+            if len(online) == 1:
+                return online[0]
+        return names[0]
+
+    def _bindings_across(
+        self, adapter_id: str, candidates: list[str], extra_id: str = ""
+    ) -> tuple[tuple[str, str] | None, list[str]]:
+        names: list[str] = []
+        matched: tuple[str, str] | None = None
+        search = list(candidates) + ([extra_id] if extra_id and extra_id not in candidates else [])
+        for uid in search:
+            key = (adapter_id, uid)
+            key_names = self._mapping.get(key)
+            if not key_names:
+                continue
+            if matched is None:
+                matched = key
+            for name in key_names:
+                if name not in names:
+                    names.append(name)
+        return matched, names
+
     def resolve_any(
-        self, adapter_id: str, user_ids: list[str] | tuple[str, ...], nickname: str = ""
+        self,
+        adapter_id: str,
+        user_ids: list[str] | tuple[str, ...],
+        nickname: str = "",
+        unified_uid: str = "",
     ) -> Actor:
         """Resolve the first matching candidate id (admin wins over member).
 
@@ -188,25 +301,49 @@ class IdentityService:
         ``sender.user_id`` to a unified uid while the original openid stays in
         the UMO / event extra, so callers pass every known candidate id. The
         returned actor carries the id that actually matched; unmapped actors
-        carry the first (most stable) candidate.
+        carry the first (most stable) candidate. Bindings split across legacy
+        raw ids and a unified uid key are merged for the same adapter.
         """
         candidates: list[str] = []
         for raw in user_ids:
             uid = str(raw or "").strip()
             if uid and uid not in candidates:
                 candidates.append(uid)
+        extra_uid = str(unified_uid or "").strip()
         for uid in candidates:
             admin = self._admins_by_identity.get((adapter_id, uid))
             if admin is not None:
-                names = tuple(self.bindings_for(adapter_id, uid))
+                _, names = self._bindings_across(adapter_id, candidates, extra_uid)
                 if names:
-                    return Actor(adapter_id, uid, "admin", admin.name, names[0], names)
-                return Actor(adapter_id, uid, "admin", admin.name, admin.mc_name, (admin.mc_name,) if admin.mc_name else ())
-        for uid in candidates:
-            names = tuple(self.bindings_for(adapter_id, uid))
-            if names:
-                return Actor(adapter_id, uid, "member", nickname, names[0], names)
+                    actor = Actor(adapter_id, uid, "admin", admin.name, self._preferred_name(names), tuple(names))
+                else:
+                    actor = Actor(
+                        adapter_id,
+                        uid,
+                        "admin",
+                        admin.name,
+                        admin.mc_name,
+                        (admin.mc_name,) if admin.mc_name else (),
+                    )
+                if extra_uid:
+                    self.remember_unified_key(extra_uid, adapter_id, uid)
+                return actor
+        matched_key, names = self._bindings_across(adapter_id, candidates, extra_uid)
+        if names:
+            actor = Actor(
+                adapter_id,
+                matched_key[1] if matched_key else (candidates[0] if candidates else ""),
+                "member",
+                nickname,
+                self._preferred_name(names),
+                tuple(names),
+            )
+            if extra_uid and matched_key:
+                self.remember_unified_key(extra_uid, adapter_id, matched_key[1])
+            return actor
         primary = candidates[0] if candidates else ""
+        if extra_uid and primary:
+            self.remember_unified_key(extra_uid, adapter_id, primary)
         return Actor(adapter_id, primary, "unmapped", nickname, "")
 
     def ops_identity(self, admin_name: str) -> tuple[str, str] | None:
@@ -243,10 +380,14 @@ class IdentityService:
             name = str(name or "").strip().lower()
             if name:
                 roster.add(name)
+        added = False
         for name in roster:
             if name not in self._last_login:
                 self._last_login[name] = stamp
+                added = True
         self._online = roster
+        if added:
+            self._save_overlay()
 
     def mark_online_unknown(self) -> None:
         self._online = None
@@ -272,8 +413,7 @@ class IdentityService:
             return None
         return str(player_name or "").strip().lower() in self._online
 
-    def _candidate_selection(self, adapter_id: str, user_id: str) -> tuple[str, str, str]:
-        names = self.bindings_for(adapter_id, user_id)
+    def _select_from_names(self, names: list[str]) -> tuple[str, str, str]:
         if not names:
             return "unbound", "", "该账号没有绑定 MC 角色"
         if self._online is None:
@@ -289,6 +429,13 @@ class IdentityService:
             return "offline", "", "全部离线且没有最近登录记录"
         recorded.sort(key=lambda item: (item[0], item[1]))
         return "offline", recorded[-1][1], "全部离线，按最近登录署名"
+
+    def _candidate_selection(self, adapter_id: str, user_id: str) -> tuple[str, str, str]:
+        return self._select_from_names(self.bindings_for(adapter_id, user_id))
+
+    def select_for_names(self, names: Iterable[str]) -> Selection:
+        kind, mc_name, reason = self._select_from_names(list(dict.fromkeys(str(n) for n in names if n)))
+        return Selection(kind, mc_name, reason)
 
     def select_for_chat(self, adapter_id: str, user_id: str) -> Selection:
         kind, mc_name, reason = self._candidate_selection(adapter_id, user_id)
@@ -356,7 +503,7 @@ class IdentityService:
         owner = self.owner_of(name)
         if owner == key:
             return BindOutcome("exists", f"该角色已绑定：{name}", name)
-        if owner is not None and owner[0] == key[0]:
+        if owner is not None:
             return BindOutcome("conflict", "该角色已关联其他账号，请联系服主处理")
         self._append_name(key, name)
         self._pending.pop(key, None)
@@ -364,35 +511,103 @@ class IdentityService:
         self._save_pending()
         return BindOutcome("created", f"已绑定：{name}", name)
 
+    def canonical_bind_key(self, adapter_id: str, candidates: list[str] | tuple[str, ...], unified_uid: str = "") -> tuple[str, str]:
+        """Pick the stable key used for a QQ-side self-bind.
+
+        Existing mapping/admin keys are reused first (keeps legacy single-role
+        associations), then a previously remembered unified-uid key, then the
+        unified uid itself, then the first raw candidate.
+        """
+
+        ids: list[str] = []
+        for raw in candidates:
+            value = str(raw or "").strip()
+            if value and value not in ids:
+                ids.append(value)
+        uid = str(unified_uid or "").strip()
+        for candidate in ids:
+            key = (adapter_id, candidate)
+            if self._is_known_key(key):
+                return key
+        if uid:
+            for key in self._unified_keys.get(uid, []):
+                if key[0] == adapter_id:
+                    return key
+            return (adapter_id, uid)
+        if ids:
+            return (adapter_id, ids[0])
+        return (adapter_id, "")
+
+    def self_bind_candidates(
+        self,
+        adapter_id: str,
+        candidates: list[str] | tuple[str, ...],
+        mc_name: str,
+        unified_uid: str = "",
+    ) -> BindOutcome:
+        key = self.canonical_bind_key(adapter_id, candidates, unified_uid)
+        outcome = self.self_bind(key[0], key[1], mc_name)
+        if outcome.kind in {"created", "exists"} and unified_uid:
+            self.remember_unified_key(unified_uid, key[0], key[1])
+        return outcome
+
+    def _resolve_qq_target(self, raw_qq: str, adapter_id: str = "") -> tuple[tuple[str, str] | None, str]:
+        qq = str(raw_qq or "").strip()
+        if not qq:
+            return None, ""
+        adapters = self._configured_adapters(adapter_id)
+        for adapter in adapters:
+            key = (adapter, qq)
+            if self._is_known_key(key):
+                return key, ""
+        uid = self._unified_to_uid(qq, platform_id=adapter_id, session_id=qq, extra_ids=(qq,))
+        if uid:
+            for adapter in adapters:
+                keys = self._unified_keys.get(uid, [])
+                for key in keys:
+                    if key[0] == adapter:
+                        return key, uid
+                if self._is_known_key((adapter, uid)):
+                    return (adapter, uid), uid
+                raw = self._unified_to_raw(uid, adapter)
+                if raw and self._is_known_key((adapter, raw)):
+                    return (adapter, raw), uid
+            target = adapter_id or (adapters[0] if adapters else "")
+            if not target:
+                return None, uid
+            return (target, uid), uid
+        target = adapter_id
+        if not target:
+            ops = list(self.config.adapters.ops)
+            llm = list(self.config.adapters.llm)
+            if ops:
+                target = ops[0]
+            elif llm:
+                target = llm[0]
+        if not target:
+            return None, ""
+        return (target, qq), ""
+
     def resolve_qq_key(self, raw_qq: str, adapter_id: str = "") -> tuple[str, str] | None:
         """Resolve a QQ-side identity key for the MC one-end binding command."""
 
-        qq = str(raw_qq or "").strip()
-        if not qq:
-            return None
-        ops = list(self.config.adapters.ops)
-        for uid in [adapter_id] if adapter_id else ops:
-            if uid and self._key_exists_in_adapter(uid, qq):
-                return (uid, qq)
-        # also look across configured adapters for an existing identity
-        for key in list(self._mapping.keys()) + list(self._admins_by_identity.keys()):
-            if key[1] == qq and (not self.config.adapters.ops or key[0] in self.config.adapters.ops):
-                return key
-        target_adapter = adapter_id or (ops[0] if len(ops) == 1 else "")
-        if not target_adapter:
-            return None
-        return (target_adapter, qq)
+        key, _ = self._resolve_qq_target(raw_qq, adapter_id)
+        return key
 
     def _key_exists_in_adapter(self, adapter_id: str, user_id: str) -> bool:
         return (adapter_id, user_id) in self._mapping or (adapter_id, user_id) in self._admins_by_identity
 
     def self_bind_from_mc(self, raw_qq: str, mc_name: str) -> BindOutcome:
-        key = self.resolve_qq_key(raw_qq)
+        raw = str(raw_qq or "").strip()
+        if not raw.isdigit():
+            return BindOutcome("invalid", "QQ 号格式错误")
+        key, unified_uid = self._resolve_qq_target(raw)
         if key is None:
             return BindOutcome("invalid", "绑定格式错误或无法确定 QQ 适配器")
-        if not str(raw_qq).strip().isdigit():
-            return BindOutcome("invalid", "QQ 号格式错误")
-        return self.self_bind(key[0], key[1], mc_name)
+        outcome = self.self_bind(key[0], key[1], mc_name)
+        if outcome.kind in {"created", "exists"} and unified_uid:
+            self.remember_unified_key(unified_uid, key[0], key[1])
+        return outcome
 
     def unbind(self, adapter_id: str, user_id: str, mc_name: str | None = None) -> bool:
         key = (adapter_id, user_id)

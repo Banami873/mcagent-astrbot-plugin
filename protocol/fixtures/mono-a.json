@@ -29,6 +29,11 @@
       "name": "approval.prompt",
       "capability": "approval.mc@1",
       "raw": "{\"jsonrpc\":\"2.0\",\"id\":\"req-approval-1\",\"method\":\"approval.prompt\",\"params\":{\"request_id\":\"a1b2c3d4e5f6\",\"text\":\"【MC Agent 审批】申请 a1b2c3d4e5f6\"}}"
+    },
+    {
+      "name": "player.message",
+      "capability": "player.message@1",
+      "raw": "{\"jsonrpc\":\"2.0\",\"id\":\"req-bind-result-1\",\"method\":\"player.message\",\"params\":{\"player\":\"Bobby\",\"text\":\"[MC Agent] 绑定成功：Bobby 已关联到该 QQ\"}}"
     }
   ],
   "rules": [
