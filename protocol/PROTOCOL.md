@@ -1,10 +1,11 @@
 # MC Agent 协议 v1（PROTOCOL.md）
 
-本文件是插件（AstrBot 侧，WebSocket 服务端）与模组（Fabric 侧，WebSocket 客户端）之间的唯一协议规范。两端各有一份副本，必须随协议版本同步；命令分级表 `command-policy.json` 双端共用同一份。
+本文件是插件（AstrBot 侧）与模组（Fabric 侧）之间的唯一协议规范。两端各有一份副本，必须随协议版本同步；命令分级表 `command-policy.json` 双端共用同一份。
 
 - 协议版本：`1.0`（主版本 `1`，主版本不同直接拒绝）
 - 传输：WebSocket 文本帧，UTF-8 JSON，信封对齐 JSON-RPC 2.0 骨架
-- 方向约束：**请求只允许插件 → 模组**；**响应与事件只允许模组 → 插件**；握手 `hello` 是唯一允许模组发起的请求
+- 拓扑无关：**谁监听 WS（服务端）由部署模式决定**——默认 `link.mode=server`（模组监听、插件主动拨入，与 `astrbot_plugin_minecraft_adapter` 同方向）；旧拓扑 `link.mode=client`（插件监听、模组拨出）。两种模式下协议语义完全相同。
+- 方向约束：**请求只允许插件 → 模组**；**响应与事件只允许模组 → 插件**；握手 `hello` 是唯一允许模组发起的请求（两种拓扑下都由模组在连接建立后发送）
 - 默认端点：`ws://127.0.0.1:18765/mcagent`（跨机见 §9）
 
 ---
@@ -21,18 +22,18 @@
 
 ### 1.1 鉴权
 
-- 客户端在 WS upgrade 请求里携带 `Authorization: Bearer <token>`。
+- **WS 客户端**（拨出方）在 upgrade 请求里携带 `Authorization: Bearer <token>`：默认拓扑下是插件，旧拓扑下是模组。
 - token 来源：配置 `link.token`，为空时读环境变量 `link.token_env`（默认 `MCAGENT_TOKEN`）。
 - token 不放 URL、不进日志、不进审计。
-- 服务端使用常量时间比较。失败返回 HTTP 401（带 `WWW-Authenticate: Bearer`），不建立应用层会话，不暴露细节。
-- 同一 IP 连续失败达到 `security.auth_fail_limit`（默认 5）次后进入冷却 `auth_fail_cooldown_seconds`（默认 60 秒），期间返回 HTTP 429 + `Retry-After`。
-- 顺序：路径（404）→ 冷却（429）→ IP 白名单（403）→ 并发上限（503）→ 鉴权（401）。
+- **WS 服务端**（默认拓扑下是模组，旧拓扑下是插件）使用常量时间比较。失败返回 HTTP 401（带 `WWW-Authenticate: Bearer`），不建立应用层会话，不暴露细节；路径不匹配直接 HTTP 404。
+- 插件作为服务端时（旧拓扑）额外支持：同一 IP 连续失败达到 `security.auth_fail_limit`（默认 5）次后进入冷却 `auth_fail_cooldown_seconds`（默认 60 秒），期间返回 HTTP 429 + `Retry-After`；顺序：路径（404）→ 冷却（429）→ IP 白名单（403）→ 并发上限（503）→ 鉴权（401）。
+- 模组作为服务端时（默认拓扑）只做路径 404 与 Bearer 401（记录 `link.auth_failed` 审计），不做按 IP 冷却；公网暴露时必须使用 TLS（或显式接受明文风险）并保持 token ≥ 32 字符。
 
 ### 1.2 单连接约束
 
 - 同一时刻只服务一个节点会话。
-- 相同 `node_id` 重连：旧连接被顶替（关闭码 4001），旧连接上未完成的请求立即以“未连接”失败。
-- 不同 `node_id` 在已有活动会话时连接：返回 `-32006`（busy）并关闭（1013）。
+- 默认拓扑（模组监听）：新连接直接顶替旧连接（关闭码 4001，模组记 `link.replaced`），旧连接上未完成的请求立即以“未连接”失败。
+- 旧拓扑（插件监听）：相同 `node_id` 重连顶替旧连接（4001）；不同 `node_id` 在已有活动会话时连接返回 `-32006`（busy）并关闭（1013）。
 
 ---
 
@@ -86,7 +87,7 @@
 
 ## 4. 握手与能力协商
 
-连接建立后，模组必须发送的第一条消息是 `hello` 请求：
+连接建立后，模组必须发送的第一条消息是 `hello` 请求（与谁是 WS 服务端无关：默认拓扑下模组在 upgrade 完成后立即发 `hello`；旧拓扑下模组拨通后立即发 `hello`）：
 
 ```json
 {
@@ -298,16 +299,20 @@
 
 ---
 
-## 9. 跨机部署（v0.3）
+## 9. 跨机部署（v0.3，双方向）
 
-两种拓扑：
+两种链路方向，由模组 `link.mode` 与插件 `link.mode` 成对选择（两者必须相反）：
 
-- **拓扑 A（推荐）**：插件只监听 `127.0.0.1`，前面放 Caddy / Nginx 做 TLS 终止与反代（`wss://` 公网入口 → `ws://127.0.0.1:18765/mcagent`）。插件侧无需配置证书。
-- **拓扑 B**：插件直接绑定非回环地址并开启 `link.tls.enabled=true`（`cert_file` / `key_file`），模组连 `wss://`。非回环绑定且未启用 TLS 时，除非显式设置 `security.unsafe_allow_plaintext_remote=true`，否则拒绝启动；非回环绑定时 token 至少 32 字符。
-
-客户端（模组）TLS 配置：`link.ca_cert_path`（自签 CA 时使用）；`link.insecure_skip_verify=true` 仅允许配合 `link.unsafe_allow_insecure_tls=true` 用于测试，启动时告警。
-
-重连：指数退避 + 抖动，上限 `reconnect_max_seconds`（默认 30 秒）；重连后重新 `hello`。
+- **默认：模组监听、插件拨入**（模组 `mode=server` / 插件 `mode=client`，Adapter 方向）
+  - 模组 `link.listen_host` / `link.listen_port` / `link.path` 决定监听地址；面板服需要额外分配一个 TCP 端口。
+  - 非回环监听且未启用 TLS 时，除非显式设置 `link.unsafe_allow_plaintext_remote=true`，否则模组拒绝启动；非回环监听时 token 至少 32 字符。
+  - 模组 TLS：`link.tls.enabled=true` + `link.tls.keystore_path`（PKCS12/JKS）+ `keystore_password`，证书 SAN 必须与插件 `link.host` 一致。
+  - 插件侧：`link.host`/`link.port` 指向模组；`link.tls.enabled=true` + `link.tls.ca_cert_path`（自签证书 PEM）；非回环目标且未启用 TLS 时，必须显式 `security.unsafe_allow_plaintext_remote=true`，token ≥ 32 字符；`security.allowed_ips` 在 client 模式不生效。
+  - 重连由插件负责：指数退避 + 抖动，上限 `link.reconnect_max_seconds`（默认 30 秒）；重连后重新 `hello`。
+- **旧拓扑：插件监听、模组拨出**（插件 `mode=server` / 模组 `mode=client`）
+  - 插件只监听 `127.0.0.1` + Caddy/Nginx 反代（拓扑 A），或插件直接绑定非回环并开启 `link.tls.enabled=true`（`cert_file` / `key_file`，拓扑 B）。
+  - 模组 `link.url` 指向插件；TLS 配置 `link.ca_cert_path`（自签 CA）；`link.insecure_skip_verify=true` 仅允许配合 `link.unsafe_allow_insecure_tls=true` 用于测试，启动时告警。
+  - 重连由模组负责：指数退避 + 抖动，上限 `reconnect_max_seconds`（默认 30 秒）；重连后重新 `hello`。
 
 ---
 
