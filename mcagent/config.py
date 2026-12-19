@@ -26,12 +26,15 @@ class ConfigError(ValueError):
 @dataclass
 class TlsConfig:
     enabled: bool = False
-    cert_file: str = ""
-    key_file: str = ""
+    cert_file: str = ""      # server 模式：证书链 PEM
+    key_file: str = ""       # server 模式：私钥 PEM
+    ca_cert_path: str = ""   # client 模式：自定义 CA PEM（自签证书时用）
 
 
 @dataclass
 class LinkConfig:
+    # client：插件主动连模组（默认，适合面板服）；server：模组连插件（旧拓扑）
+    mode: str = "client"
     host: str = "127.0.0.1"
     port: int = 18765
     path: str = "/mcagent"
@@ -39,6 +42,8 @@ class LinkConfig:
     token_env: str = TOKEN_ENV_DEFAULT
     heartbeat_seconds: int = 10
     request_timeout_seconds: int = 10
+    connect_timeout_seconds: int = 10
+    reconnect_max_seconds: int = 30
     max_frame_bytes: int = 262144
 
 
@@ -222,6 +227,7 @@ def load_config(raw: Mapping[str, Any] | None, env: Mapping[str, str] | None = N
 
     cfg = Config(
         link=LinkConfig(
+            mode=str(link_raw.get("mode") or "client").strip().lower(),
             host=str(link_raw.get("host") or "127.0.0.1").strip(),
             port=_as_int(link_raw.get("port"), 18765, "link.port"),
             path=str(link_raw.get("path") or "/mcagent").strip(),
@@ -229,12 +235,19 @@ def load_config(raw: Mapping[str, Any] | None, env: Mapping[str, str] | None = N
             token_env=token_env,
             heartbeat_seconds=_as_int(link_raw.get("heartbeat_seconds"), 10, "link.heartbeat_seconds"),
             request_timeout_seconds=_as_int(link_raw.get("request_timeout_seconds"), 10, "link.request_timeout_seconds"),
+            connect_timeout_seconds=_as_int(
+                link_raw.get("connect_timeout_seconds"), 10, "link.connect_timeout_seconds"
+            ),
+            reconnect_max_seconds=_as_int(
+                link_raw.get("reconnect_max_seconds"), 30, "link.reconnect_max_seconds"
+            ),
             max_frame_bytes=_as_int(link_raw.get("max_frame_bytes"), 262144, "link.max_frame_bytes"),
         ),
         tls=TlsConfig(
             enabled=_as_bool(tls_raw.get("enabled"), False),
             cert_file=str(tls_raw.get("cert_file") or "").strip(),
             key_file=str(tls_raw.get("key_file") or "").strip(),
+            ca_cert_path=str(tls_raw.get("ca_cert_path") or "").strip(),
         ),
         security=SecurityConfig(
             allowed_ips=_as_str_list(security_raw.get("allowed_ips"), "security.allowed_ips"),
@@ -346,6 +359,8 @@ def _parse_admins(value: Any) -> list[AdminConfig]:
 
 def validate_config(cfg: Config) -> None:
     link = cfg.link
+    if link.mode not in {"client", "server"}:
+        raise ConfigError("link.mode 只能是 client（插件连模组）或 server（模组连插件）")
     if not (0 <= link.port <= 65535):
         raise ConfigError("link.port 必须在 0–65535 之间（0 = 由系统分配，仅测试用）")
     if not link.path.startswith("/"):
@@ -356,18 +371,22 @@ def validate_config(cfg: Config) -> None:
         raise ConfigError("link.heartbeat_seconds 必须在 1–300 之间")
     if not (1 <= link.request_timeout_seconds <= 120):
         raise ConfigError("link.request_timeout_seconds 必须在 1–120 之间")
+    if not (1 <= link.connect_timeout_seconds <= 120):
+        raise ConfigError("link.connect_timeout_seconds 必须在 1–120 之间")
+    if not (1 <= link.reconnect_max_seconds <= 300):
+        raise ConfigError("link.reconnect_max_seconds 必须在 1–300 之间")
 
-    if cfg.tls.enabled and (not cfg.tls.cert_file or not cfg.tls.key_file):
-        raise ConfigError("link.tls.enabled=true 时必须同时配置 cert_file 与 key_file")
+    if link.mode == "server" and cfg.tls.enabled and (not cfg.tls.cert_file or not cfg.tls.key_file):
+        raise ConfigError("server 模式下 link.tls.enabled=true 时必须同时配置 cert_file 与 key_file")
 
     if not cfg.is_loopback():
         if not cfg.security.unsafe_allow_plaintext_remote and not cfg.tls.enabled:
             raise ConfigError(
-                "跨机部署必须启用 TLS（link.tls.enabled=true，或放在 Caddy/Nginx 反代后面并绑定 127.0.0.1）。"
+                "跨机连接必须启用 TLS（link.tls.enabled=true；server 模式可放在 Caddy/Nginx 反代后面并绑定 127.0.0.1）。"
                 "如确需明文远程，请显式设置 security.unsafe_allow_plaintext_remote=true。"
             )
         if len(link.token) < 32:
-            raise ConfigError("非回环绑定时 link.token 至少 32 个字符（或用环境变量 MCAGENT_TOKEN）")
+            raise ConfigError("非回环地址时 link.token 至少 32 个字符（或用环境变量 MCAGENT_TOKEN）")
 
     if not (10 <= cfg.approval.ttl_seconds <= 300):
         raise ConfigError("approval.ttl_seconds 必须在 10–300 之间")

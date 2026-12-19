@@ -1,20 +1,34 @@
 {
   "link": {
-    "description": "模组连接（WebSocket 服务端）",
+    "description": "模组连接（默认 client：插件主动连接模组 WS 服务端）",
     "type": "object",
-    "hint": "插件作为 WS 服务端等待 Fabric 模组连接。默认只绑 127.0.0.1；跨机部署请启用 TLS 或放在 Caddy/Nginx 反代后面并保持绑定 127.0.0.1。",
+    "hint": "默认 link.mode=client：插件作为 WS 客户端，主动连接安装在 MC 服务器（如 Minekuai 面板服）上的模组；面板服只需多分配一个端口给模组监听。旧拓扑（插件监听、模组拨入）可设 link.mode=server。",
     "items": {
+      "mode": {
+        "description": "连接模式",
+        "type": "string",
+        "default": "client",
+        "options": [
+          "client",
+          "server"
+        ],
+        "labels": [
+          "client：插件主动连模组（推荐，面板服）",
+          "server：模组连插件（旧拓扑）"
+        ],
+        "hint": "client 时 host/port/path 是模组 WS 服务端的地址（面板服分配的端口，不是 20466 游戏端口）；server 时是插件监听地址。"
+      },
       "host": {
-        "description": "监听地址",
+        "description": "模组地址 / 监听地址",
         "type": "string",
         "default": "127.0.0.1",
-        "hint": "同机部署保持 127.0.0.1。绑定非回环地址时必须启用 TLS 且 token 至少 32 字符（否则拒绝启动）。"
+        "hint": "client 模式：MC 服务器上模组的 WS 地址（如 k1.minekuai.com）；server 模式：监听地址（跨机反代时保持 127.0.0.1，原生 TLS 用 0.0.0.0）。"
       },
       "port": {
-        "description": "监听端口",
+        "description": "端口",
         "type": "int",
         "default": 18765,
-        "hint": "默认 18765，避开 MineAstr / AstrBotAdapter 常用的 8765。"
+        "hint": "client 模式：面板服分配给模组 WS 服务端的端口（不是 20466）；server 模式：插件监听端口。"
       },
       "path": {
         "description": "WebSocket 路径",
@@ -46,6 +60,18 @@
         "default": 10,
         "hint": "插件发往模组的单次请求超时；写操作超时后结果为“未知”，不会自动重试。"
       },
+      "connect_timeout_seconds": {
+        "description": "连接超时（秒）",
+        "type": "int",
+        "default": 10,
+        "hint": "client 模式连接模组 WS 服务端的超时。"
+      },
+      "reconnect_max_seconds": {
+        "description": "重连退避上限（秒）",
+        "type": "int",
+        "default": 30,
+        "hint": "client 模式断线后指数退避重连的最大间隔。"
+      },
       "max_frame_bytes": {
         "description": "单帧上限（字节）",
         "type": "int",
@@ -53,27 +79,33 @@
         "hint": "默认 256 KiB；超限帧在解析 JSON 前就被拒绝。"
       },
       "tls": {
-        "description": "TLS（跨机推荐）",
+        "description": "TLS",
         "type": "object",
-        "hint": "启用后使用 wss://。拓扑 A（Caddy/Nginx 反代）时插件保持 127.0.0.1 且无需开启此项。",
+        "hint": "client 模式：enabled=true 表示用 wss:// 连模组；server 模式：enabled=true 表示插件原生 TLS（需 cert_file/key_file）。",
         "items": {
           "enabled": {
             "description": "启用 TLS",
             "type": "bool",
             "default": false,
-            "hint": "开启后必须同时填写证书与私钥路径。"
+            "hint": "client 模式：连模组用 wss://；server 模式：插件作为服务端启用 TLS。"
           },
           "cert_file": {
             "description": "证书文件（PEM）",
             "type": "string",
             "default": "",
-            "hint": "服务器证书链文件路径。"
+            "hint": "仅 server 模式：服务器证书链 PEM 路径。"
           },
           "key_file": {
             "description": "私钥文件（PEM）",
             "type": "string",
             "default": "",
-            "hint": "服务器私钥文件路径；注意文件权限。"
+            "hint": "仅 server 模式：服务器私钥 PEM 路径。"
+          },
+          "ca_cert_path": {
+            "description": "CA 证书（client 模式，可选）",
+            "type": "string",
+            "default": "",
+            "hint": "client 模式用自签/私有 CA 证书的 wss:// 时填 CA PEM 路径；用公共证书留空。"
           }
         }
       }
