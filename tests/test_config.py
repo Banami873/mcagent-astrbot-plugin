@@ -135,3 +135,32 @@ def test_conf_schema_defaults_load():
     assert cfg.adapters.ops == ["QQ_NapCat"]
     assert cfg.bridge.mapping == []
     assert cfg.admins == []
+
+
+def test_link_mode_default_client_and_validation():
+    cfg = load_config(make_raw(), env={})
+    assert cfg.link.mode == "client"
+    assert cfg.link.connect_timeout_seconds == 10
+    assert cfg.link.reconnect_max_seconds == 30
+
+    raw = make_raw()
+    raw["link"]["mode"] = "weird"
+    with pytest.raises(ConfigError, match="link.mode"):
+        load_config(raw, env={})
+
+    # client 模式用 wss 不需要 cert_file/key_file
+    raw = make_raw(link={"host": "k1.minekuai.com", "port": 20467, "path": "/mcagent", "token": TOKEN,
+                         "tls": {"enabled": True, "ca_cert_path": "ca.pem"}})
+    cfg = load_config(raw, env={})
+    assert cfg.link.mode == "client" and cfg.tls.enabled and not cfg.is_loopback()
+
+    # client 模式明文远程需要显式危险开关
+    raw = make_raw(link={"host": "k1.minekuai.com", "port": 20467, "path": "/mcagent", "token": TOKEN})
+    with pytest.raises(ConfigError, match="TLS"):
+        load_config(raw, env={})
+
+    # server 模式启用 TLS 必须给证书
+    raw = make_raw(link={"mode": "server", "host": "0.0.0.0", "port": 18765, "path": "/mcagent",
+                         "token": TOKEN, "tls": {"enabled": True}})
+    with pytest.raises(ConfigError, match="cert_file"):
+        load_config(raw, env={})
