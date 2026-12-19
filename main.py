@@ -385,11 +385,44 @@ class MCAgentPlugin(Star):
             self.audit.write({"kind": "mc.event", "event": event, "data": data})
 
     # ------------------------------------------------------------------ identity helpers
+    @staticmethod
+    def _candidate_user_ids(event: AstrMessageEvent) -> list[str]:
+        """Collect stable user-id candidates for an event.
+
+        ``astrbot_plugin_unified_id`` may rewrite ``sender.user_id`` to a unified
+        uid (kept as ``raw_sender`` in the ``unified_id`` extra); for private
+        chats the UMO session id is the raw openid. Trying every candidate keeps
+        admin/mapping lookups working regardless of which plugins are active.
+        Order: raw_sender (most stable) -> sender_id -> private UMO session -> uid.
+        """
+        candidates: list[str] = []
+
+        def add(value: Any) -> None:
+            text = str(value or "").strip()
+            if text and text not in candidates:
+                candidates.append(text)
+
+        extra: Any = None
+        try:
+            extra = event.get_extra("unified_id")
+        except Exception:  # noqa: BLE001
+            extra = None
+        if isinstance(extra, dict):
+            add(extra.get("raw_sender"))
+        add(event.get_sender_id())
+        umo = str(getattr(event, "unified_msg_origin", "") or "")
+        parts = umo.split(":")
+        if len(parts) >= 3 and parts[1] == "FriendMessage":
+            add(parts[-1])
+        if isinstance(extra, dict):
+            add(extra.get("uid"))
+        return candidates
+
     def _resolve_actor(self, event: AstrMessageEvent) -> Actor:
         assert self.identity is not None
-        return self.identity.resolve(
+        return self.identity.resolve_any(
             event.get_platform_id(),
-            str(event.get_sender_id() or ""),
+            self._candidate_user_ids(event),
             event.get_sender_name() or "",
         )
 
@@ -581,7 +614,9 @@ class MCAgentPlugin(Star):
                 return
             user_id = str(event.get_sender_id() or "")
             nickname = event.get_sender_name() or ""
-            actor = self.identity.resolve(adapter_id, user_id, nickname)
+            candidates = self._candidate_user_ids(event)
+            actor = self.identity.resolve_any(adapter_id, candidates, nickname)
+            canonical_user_id = actor.user_id or user_id
 
             if event.is_private_chat():
                 if actor.role != "admin":
@@ -592,7 +627,13 @@ class MCAgentPlugin(Star):
                     replies.append(await self._handle_admin_command(actor, text, adapter_id))
                     return
                 assert self.approval is not None
-                result = self.approval.verify_reply(adapter_id, user_id, text, actor.name)
+                # pending.admin_identity is the admin's configured ops identity; use it
+                # for verification even if unified_id rewrote the event's sender id.
+                verify_uid = canonical_user_id
+                ops_identity = self.identity.ops_identity(actor.name)
+                if ops_identity is not None and ops_identity[0] == adapter_id:
+                    verify_uid = ops_identity[1]
+                result = self.approval.verify_reply(adapter_id, verify_uid, text, actor.name)
                 if self.audit is not None and result.kind != "no_pending":
                     self.audit.write(
                         {
@@ -622,7 +663,7 @@ class MCAgentPlugin(Star):
             async def _reply(message: str) -> None:
                 replies.append(message)
 
-            await self.bridge.on_qq_group_message(adapter_id, user_id, nickname, text, reply=_reply)
+            await self.bridge.on_qq_group_message(adapter_id, canonical_user_id, nickname, text, reply=_reply)
         except Exception:  # noqa: BLE001
             logger.exception("[mcagent] ops 消息处理出错")
         finally:

@@ -109,14 +109,34 @@ class IdentityService:
 
     # ------------------------------------------------------------------ queries
     def resolve(self, adapter_id: str, user_id: str, nickname: str = "") -> Actor:
-        key = (adapter_id, user_id)
-        admin = self._admins_by_identity.get(key)
-        if admin is not None:
-            return Actor(adapter_id, user_id, "admin", admin.name, admin.mc_name)
-        mc_name = self._mapping.get(key, "")
-        if mc_name:
-            return Actor(adapter_id, user_id, "member", nickname, mc_name)
-        return Actor(adapter_id, user_id, "unmapped", nickname, "")
+        return self.resolve_any(adapter_id, [user_id], nickname)
+
+    def resolve_any(
+        self, adapter_id: str, user_ids: list[str] | tuple[str, ...], nickname: str = ""
+    ) -> Actor:
+        """Resolve the first matching candidate id (admin wins over member).
+
+        AstrBot plugins such as ``astrbot_plugin_unified_id`` rewrite
+        ``sender.user_id`` to a unified uid while the original openid stays in
+        the UMO / event extra, so callers pass every known candidate id. The
+        returned actor carries the id that actually matched; unmapped actors
+        carry the first (most stable) candidate.
+        """
+        candidates: list[str] = []
+        for raw in user_ids:
+            uid = str(raw or "").strip()
+            if uid and uid not in candidates:
+                candidates.append(uid)
+        for uid in candidates:
+            admin = self._admins_by_identity.get((adapter_id, uid))
+            if admin is not None:
+                return Actor(adapter_id, uid, "admin", admin.name, admin.mc_name)
+        for uid in candidates:
+            mc_name = self._mapping.get((adapter_id, uid), "")
+            if mc_name:
+                return Actor(adapter_id, uid, "member", nickname, mc_name)
+        primary = candidates[0] if candidates else ""
+        return Actor(adapter_id, primary, "unmapped", nickname, "")
 
     def ops_identity(self, admin_name: str) -> tuple[str, str] | None:
         admin = self._admins_by_name.get(admin_name)

@@ -50,3 +50,22 @@ def test_two_adapter_identities_are_distinct_entries(tmp_path):
     svc.map_user("ops-1", "openid-x-ops", "Carol")
     svc.map_user("llm-1", "openid-x-llm", "Carol")
     assert len(svc.mapping_list()) == 3  # Alex + 2 Carol entries
+
+
+def test_resolve_any_matches_rewritten_sender_id_candidates():
+    """unified_id may rewrite sender.user_id to a uid while the raw openid is a
+    separate candidate (raw_sender / private UMO session)."""
+    svc = make_service()
+    # raw openid first, rewritten uid second -> admin still matches by raw id
+    actor = svc.resolve_any("llm-1", ["llm-openid-owner", "owner-uid"], "群主")
+    assert actor.role == "admin" and actor.name == "owner"
+    assert actor.user_id == "llm-openid-owner"
+    # rewritten uid first, raw openid second -> admin matches by uid
+    actor = svc.resolve_any("llm-1", ["owner-uid", "llm-openid-owner"], "群主")
+    assert actor.role == "admin" and actor.user_id == "llm-openid-owner"
+    # member mapping also resolves via any candidate
+    member = svc.resolve_any("ops-1", ["alex-uid", "ops-openid-alex"], "Alex")
+    assert member.role == "member" and member.mc_name == "Alex" and member.user_id == "ops-openid-alex"
+    # no candidate matches -> unmapped keeps the first candidate as canonical id
+    stranger = svc.resolve_any("llm-1", ["uid-stranger", "raw-openid-stranger"], "路人")
+    assert stranger.role == "unmapped" and stranger.user_id == "uid-stranger"
