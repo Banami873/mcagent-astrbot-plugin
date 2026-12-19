@@ -13,6 +13,7 @@ Messages from adapters that are in neither list are ignored (fail-closed).
 """
 
 import asyncio
+import logging
 import os
 import re
 import time
@@ -56,6 +57,44 @@ _OP_GROUP_SEND_TIMEOUT = 10.0
 # guaranteed to be reachable from the filter, so the active ops adapter ids live
 # in a module-level set updated on every plugin __init__.
 _OPS_ADAPTER_IDS: set[str] = set()
+
+_LINK_LOG_BRIDGE_NAME = "mcagent-link-bridge"
+
+
+class _LinkLogBridge(logging.Handler):
+    """Forward the framework-agnostic ``mcagent.link`` logger into AstrBot's logger.
+
+    ``mcagent.link`` uses the stdlib logging module (so core modules stay
+    importable without AstrBot); AstrBot only attaches its log sink to its own
+    loggers, so without this bridge connect/disconnect/reconnect warnings never
+    show up in ``astrbot.log``.
+    """
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            message = f"[mcagent] {record.getMessage()}"
+            if record.exc_info:
+                message = f"{message}\n{logging.Formatter().formatException(record.exc_info)}"
+            if record.levelno >= logging.ERROR:
+                logger.error(message)
+            elif record.levelno >= logging.WARNING:
+                logger.warning(message)
+            else:
+                logger.info(message)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _install_link_log_bridge() -> None:
+    link_logger = logging.getLogger("mcagent.link")
+    if any(getattr(handler, "name", "") == _LINK_LOG_BRIDGE_NAME for handler in link_logger.handlers):
+        return
+    handler = _LinkLogBridge()
+    handler.name = _LINK_LOG_BRIDGE_NAME
+    handler.setLevel(logging.INFO)
+    link_logger.addHandler(handler)
+    link_logger.setLevel(logging.INFO)
+    link_logger.propagate = False
 
 
 class OpsTrafficFilter(CustomFilter):
@@ -217,6 +256,7 @@ class MCAgentPlugin(Star):
         if self.cfg is None or self.link is None:
             logger.error(f"[mcagent] 跳过启动：{self.broken or '配置无效'}")
             return
+        _install_link_log_bridge()
         if self.audit is not None:
             try:
                 self.audit.cleanup()
