@@ -18,6 +18,17 @@ SELF_ROLE_LINE = (
 )
 
 
+EMBODIMENT_LINES = (
+    "- 你在 Minecraft 里的化身由 MCC 操控：可用 mc_character_status / mc_character_inventory 看自己的"
+    "坐标、血量、背包；mc_character_say 在 MC 公屏说话；mc_character_go 走到玩家或坐标；"
+    "mc_character_follow 跟随玩家；mc_character_stop 叫停。",
+    "- 角色移动（go/follow）是后台任务：工具立刻返回任务号，到达/失败/超时会另发 [MC Agent] 角色任务 通知；"
+    "一次只能做一个角色任务，已有任务未结束时再发新任务会被拒绝。",
+    "- 叫停限制：MCC 桥接目前不支持取消已经在进行的寻路，叫停只保证不再发起新动作，角色可能把当前这段路走完；"
+    "向玩家说明时不要声称已经立刻停住。",
+)
+
+
 def build_llm_context(
     *,
     is_private: bool,
@@ -28,6 +39,7 @@ def build_llm_context(
     actor_role: str = "",
     owner_name: str = "",
     approval_enabled: bool = True,
+    embodiment_enabled: bool = False,
 ) -> str:
     who = (actor_name or sender_name or "").strip() or "对方"
     owner = (owner_name or "").strip()
@@ -67,4 +79,6 @@ def build_llm_context(
             )
 
     lines.append(SELF_ROLE_LINE)
+    if embodiment_enabled:
+        lines.extend(EMBODIMENT_LINES)
     return "\n".join(lines)

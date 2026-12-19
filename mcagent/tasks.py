@@ -167,6 +167,11 @@ class TaskManager:
             )
         return TaskResult(False, False, task, "核对结果只能是 already_done 或 not_done")
 
+    def fail(self, task_id: str, reason: str) -> TaskResult:
+        """Mark a not-yet-finished task as failed with a human-readable reason."""
+
+        return self._update(task_id, ("pending", "running", "paused"), status="failed", reason=reason)
+
     def complete(self, task_id: str, *, completed: int, remaining: int) -> TaskResult:
         task = self.get(task_id)
         if task is None:

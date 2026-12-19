@@ -93,3 +93,24 @@ def test_reject_missing_skill_and_stop_from_pending(tmp_path):
     submit(mgr, "t3", "walk")
     assert mgr.stop("t3").ok
     st.close()
+
+
+def test_fail_from_pending_running_or_paused_only(tmp_path):
+    mgr, st = make(tmp_path)
+    submit(mgr, "t1", "walk")
+    assert mgr.fail("t1", "拒绝原因").ok
+    assert mgr.get("t1")["status"] == "failed" and mgr.get("t1")["reason"] == "拒绝原因"
+    # 已结束的任务不能再改
+    assert not mgr.fail("t1", "再次").ok
+    assert not mgr.stop("t1").ok
+    # 运行中可标失败；unknown_result 不能直接标失败（必须先核对）
+    submit(mgr, "t2", "walk")
+    assert mgr.start("t2", skill_version="walk@1").ok
+    assert mgr.fail("t2", "寻路失败").ok
+    assert mgr.get("t2")["status"] == "failed"
+    submit(mgr, "t3", "walk")
+    assert mgr.start("t3", skill_version="walk@1").ok
+    assert mgr.mark_step("t3", "intent", intent_emitted=True).ok
+    assert mgr.mark_unknown("t3", "超时").ok
+    assert not mgr.fail("t3", "x").ok
+    st.close()
