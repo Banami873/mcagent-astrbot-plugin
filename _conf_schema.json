@@ -305,13 +305,13 @@
         "description": "预留：知识库",
         "type": "bool",
         "default": false,
-        "hint": "M5 功能，P0 未实现。"
+        "hint": "阶段 5 接入；当前先以 knowledge.py 单元测试覆盖，运行开关保持关闭。"
       },
       "embodiment": {
-        "description": "预留：假人执行器",
+        "description": "角色控制（L1，MCC 桥接）",
         "type": "bool",
         "default": false,
-        "hint": "M6 功能，P0 未实现。"
+        "hint": "启用后 mono 可感知并操控自己在 MC 中的角色（状态/背包/说话/前往/跟随/叫停），需要本机运行 MCC 与 mcc-remote-bridge 并配置 player_client.base_url。关闭时角色工具一律返回未启用。"
       },
       "privacy": {
         "description": "逐项隐私授权（A 版）",
@@ -414,6 +414,55 @@
         "type": "string",
         "default": "Asia/Shanghai",
         "hint": "目前仅支持 Asia/Shanghai。"
+      }
+    }
+  },
+  "player_client": {
+    "description": "角色控制桥接（MCC remote bridge，L1）",
+    "type": "object",
+    "hint": "只允许本机回环地址的 HTTP 桥接（默认 http://127.0.0.1:8765）。仅调用 status/inventory/chat/nav 白名单路由，绝不调用 /command 或 /host。",
+    "items": {
+      "base_url": {
+        "description": "MCC 桥接地址",
+        "type": "string",
+        "default": "",
+        "hint": "例如 http://127.0.0.1:8765；只允许 127.0.0.1/localhost/::1 的 http 地址，其它地址会被拒绝加载。"
+      },
+      "timeout_seconds": {
+        "description": "普通请求超时（秒）",
+        "type": "float",
+        "default": 5.0,
+        "hint": "status/inventory/chat 等单次请求超时。"
+      },
+      "nav_timeout_seconds": {
+        "description": "寻路请求超时（秒）",
+        "type": "float",
+        "default": 65.0,
+        "hint": "单次 /nav 等待上限；超时后不会重发，改为核对位置，未到则标记结果未知。"
+      },
+      "max_move_distance": {
+        "description": "单次移动最大距离（格）",
+        "type": "float",
+        "default": 256.0,
+        "hint": "指令目标与当前位置距离超过该值直接拒绝。"
+      },
+      "follow_interval_seconds": {
+        "description": "跟随轮询间隔（秒）",
+        "type": "float",
+        "default": 2.0,
+        "hint": "跟随玩家时两次读数/重新寻路的最小间隔。"
+      },
+      "follow_distance": {
+        "description": "跟随保持距离（格）",
+        "type": "float",
+        "default": 3.0,
+        "hint": "距目标不超过该距离视为跟上了，不再发起寻路。"
+      },
+      "follow_timeout_seconds": {
+        "description": "跟随最长时长（秒）",
+        "type": "float",
+        "default": 120.0,
+        "hint": "超过该时长自动结束跟随并汇报。"
       }
     }
   },

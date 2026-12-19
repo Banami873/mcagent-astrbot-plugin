@@ -90,6 +90,19 @@ class LimitsConfig:
 
 
 @dataclass
+class PlayerClientConfig:
+    """MCC remote bridge endpoint for mono's in-game character (L1 / U06)."""
+
+    base_url: str = ""  # 本机 MCC 桥接，例如 http://127.0.0.1:8765；只允许回环 http
+    timeout_seconds: float = 5.0
+    nav_timeout_seconds: float = 65.0  # 单次 /nav 等待上限（桥接会等到到达或失败）
+    max_move_distance: float = 256.0  # 单次指令允许的最大直线距离（格）
+    follow_interval_seconds: float = 2.0
+    follow_distance: float = 3.0  # 距目标不超过该距离视为“跟上了”
+    follow_timeout_seconds: float = 120.0
+
+
+@dataclass
 class FeaturesConfig:
     bridge: bool = True
     tools: bool = True
@@ -145,6 +158,7 @@ class Config:
     owner_name: str = ""
     audit: AuditConfig = field(default_factory=AuditConfig)
     budget: BudgetConfig = field(default_factory=BudgetConfig)
+    player_client: PlayerClientConfig = field(default_factory=PlayerClientConfig)
     command_table_path: str = ""
     data_dir: str = ""
 
@@ -234,6 +248,7 @@ def load_config(raw: Mapping[str, Any] | None, env: Mapping[str, str] | None = N
     bridge_raw = dict(raw.get("bridge") or {})
     audit_raw = dict(raw.get("audit") or {})
     budget_raw = dict(raw.get("budget") or {})
+    player_raw = dict(raw.get("player_client") or {})
 
     token_env = str(link_raw.get("token_env") or TOKEN_ENV_DEFAULT).strip() or TOKEN_ENV_DEFAULT
     token = str(link_raw.get("token") or "").strip() or str(env.get(token_env, "") or "").strip()
@@ -327,6 +342,23 @@ def load_config(raw: Mapping[str, Any] | None, env: Mapping[str, str] | None = N
                 budget_raw.get("daily_autonomous_tokens"), 500000, "budget.daily_autonomous_tokens"
             ),
             timezone=str(budget_raw.get("timezone") or "Asia/Shanghai").strip() or "Asia/Shanghai",
+        ),
+        player_client=PlayerClientConfig(
+            base_url=str(player_raw.get("base_url") or "").strip(),
+            timeout_seconds=_as_float(player_raw.get("timeout_seconds"), 5.0, "player_client.timeout_seconds"),
+            nav_timeout_seconds=_as_float(
+                player_raw.get("nav_timeout_seconds"), 65.0, "player_client.nav_timeout_seconds"
+            ),
+            max_move_distance=_as_float(
+                player_raw.get("max_move_distance"), 256.0, "player_client.max_move_distance"
+            ),
+            follow_interval_seconds=_as_float(
+                player_raw.get("follow_interval_seconds"), 2.0, "player_client.follow_interval_seconds"
+            ),
+            follow_distance=_as_float(player_raw.get("follow_distance"), 3.0, "player_client.follow_distance"),
+            follow_timeout_seconds=_as_float(
+                player_raw.get("follow_timeout_seconds"), 120.0, "player_client.follow_timeout_seconds"
+            ),
         ),
         command_table_path=str(raw.get("command_table_path") or "").strip(),
         data_dir=str(raw.get("data_dir") or "").strip(),
@@ -440,3 +472,29 @@ def validate_config(cfg: Config) -> None:
         raise ConfigError("security.max_connections 至少 1")
     if cfg.security.auth_fail_limit < 1 or cfg.security.auth_fail_cooldown_seconds < 1:
         raise ConfigError("认证退避参数必须大于 0")
+
+    # 角色控制（MCC 桥接）：只允许本机回环 http 地址，避免把角色控制接口暴露到网络。
+    if cfg.player_client.base_url:
+        from .player_client import normalize_base_url
+
+        try:
+            cfg.player_client.base_url = normalize_base_url(cfg.player_client.base_url)
+        except ValueError as exc:
+            raise ConfigError(str(exc)) from exc
+    if cfg.features.embodiment and not cfg.player_client.base_url:
+        raise ConfigError(
+            "features.embodiment=true 时必须配置 player_client.base_url（本机 MCC 桥接，如 http://127.0.0.1:8765）"
+        )
+    pc = cfg.player_client
+    if not (0.5 <= pc.timeout_seconds <= 60):
+        raise ConfigError("player_client.timeout_seconds 必须在 0.5–60 之间")
+    if not (5 <= pc.nav_timeout_seconds <= 600):
+        raise ConfigError("player_client.nav_timeout_seconds 必须在 5–600 之间")
+    if not (1 <= pc.max_move_distance <= 4096):
+        raise ConfigError("player_client.max_move_distance 必须在 1–4096 之间")
+    if not (0.5 <= pc.follow_interval_seconds <= 60):
+        raise ConfigError("player_client.follow_interval_seconds 必须在 0.5–60 之间")
+    if not (1 <= pc.follow_distance <= 16):
+        raise ConfigError("player_client.follow_distance 必须在 1–16 之间")
+    if not (5 <= pc.follow_timeout_seconds <= 3600):
+        raise ConfigError("player_client.follow_timeout_seconds 必须在 5–3600 之间")
