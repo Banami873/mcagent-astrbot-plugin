@@ -2,9 +2,14 @@
 
 The verification code never enters LLM context: it is generated here, sent via
 the ops adapter private chat, hashed at rest, consumed atomically, and only the
-request id / hash appear in audit logs. When a :class:`StateStore` is supplied,
-requests, decisions and execution claims are persisted; restarting invalidates
-pending/undecided requests and marks interrupted executions as unknown.
+request id / hash appear in audit logs.
+
+``admin_name`` is always the configured owner (the sole approver). Everyone
+else is recorded as ``requester`` (or ``proxy`` when delegated) and can never
+approve a request. When a :class:`StateStore` is supplied, SQLite is the
+authority for requests, decisions, attempts and execution claims; restarting
+invalidates pending/undecided requests and marks interrupted executions as
+unknown. Without a StateStore the manager behaves as an ephemeral test double.
 """
 
 from __future__ import annotations
@@ -43,7 +48,7 @@ def hash_code(code: str) -> str:
 @dataclass
 class Pending:
     request_id: str
-    admin_name: str
+    admin_name: str  # sole approver (configured owner)
     admin_identity: tuple[str, str]  # (ops adapter_id, user_id)
     server_id: str
     command: str
@@ -59,11 +64,16 @@ class Pending:
     requester: str = ""
     proxy: str = ""
 
+    @property
+    def approver(self) -> str:
+        return self.admin_name
+
     def public_view(self) -> dict:
         return {
             "request_id": self.request_id,
-            "admin_name": self.admin_name,
+            "approver": self.admin_name,
             "requester": self.requester,
+            "proxy": self.proxy,
             "server_id": self.server_id,
             "command": self.command,
             "tier": self.tier,
@@ -173,32 +183,49 @@ class ApprovalManager:
         with self.state.transaction() as conn:
             conn.execute(f"UPDATE approval SET {cols} WHERE request_id=?", (*fields.values(), request_id))
 
+    @staticmethod
+    def _pending_from_row(row: dict) -> Pending:
+        return Pending(
+            request_id=row["request_id"],
+            admin_name=row["admin_name"],
+            admin_identity=(row.get("admin_adapter", ""), row.get("admin_user", "")),
+            server_id=row["server_id"],
+            command=row["command"],
+            command_hash=row["command_hash"],
+            tier=row["tier"],
+            code_hash=row["code_hash"],
+            created_at=float(row["created_at"]),
+            expires_at=float(row["expires_at"]),
+            attempts=int(row.get("attempts", 0) or 0),
+            state=row["state"],
+            channel=row.get("channel", "qq_private"),
+            target_hash=row.get("target_hash", ""),
+            requester=row.get("requester", ""),
+            proxy=row.get("proxy", ""),
+        )
+
     def _transition(self, pending: Pending, new_state: str, decided_channel: str = "", decided_at: float | None = None) -> bool:
         """Atomically move pending -> final state; only the first caller wins."""
 
+        decided_at = self.clock() if decided_at is None else decided_at
         if self.state is not None:
             with self.state.transaction() as conn:
                 cur = conn.execute(
                     "UPDATE approval SET state=?, decided_channel=?, decided_at=? "
                     "WHERE request_id=? AND state='pending'",
-                    (new_state, decided_channel, self.clock() if decided_at is None else decided_at, pending.request_id),
+                    (new_state, decided_channel, decided_at, pending.request_id),
                 )
                 won = cur.rowcount == 1
         else:
             won = pending.state == "pending"
         if won:
             pending.state = new_state
-            self._relax(pending)
             rec = self._records.get(pending.request_id)
             if rec is not None:
                 rec["state"] = new_state
                 rec["decided_channel"] = decided_channel
+                rec["decided_at"] = decided_at
         return won
-
-    @staticmethod
-    def _relax(pending: Pending) -> None:
-        if pending.attempts < 0:  # pragma: no cover - placeholder for clarity
-            pending.attempts = 0
 
     def get(self, request_id: str) -> dict | None:
         if self.state is not None:
@@ -257,13 +284,20 @@ class ApprovalManager:
                 "proxy": proxy,
                 "server_id": server_id,
                 "command": command,
+                "command_hash": pending.command_hash,
                 "tier": tier,
+                "target_hash": target_hash,
+                "code_hash": pending.code_hash,
                 "created_at": now,
                 "expires_at": pending.expires_at,
                 "state": "pending",
                 "channel": pending.channel,
                 "decided_channel": "",
+                "decided_at": None,
+                "attempts": 0,
                 "execution_state": "none",
+                "execution_key": "",
+                "result_summary": "",
             }
             self._persist_new(pending)
             return pending, code
@@ -274,6 +308,20 @@ class ApprovalManager:
                 self._transition(pending, state)
 
     def pending_for_admin(self, admin_name: str) -> Pending | None:
+        if self.state is not None:
+            rows = self.state.query(
+                "SELECT * FROM approval WHERE admin_name=? AND state='pending' "
+                "ORDER BY created_at DESC LIMIT 1",
+                (admin_name,),
+            )
+            if not rows:
+                return None
+            row = dict(rows[0])
+            pending = self._pending.get(row["request_id"])
+            if pending is None:
+                pending = self._pending_from_row(row)
+                self._pending[pending.request_id] = pending
+            return pending
         rid = self._by_admin.get(admin_name)
         return self._pending.get(rid) if rid else None
 
@@ -308,6 +356,10 @@ class ApprovalManager:
             expected = pending.code_hash
             if not hmac.compare_digest(hash_code(normalized), expected):
                 pending.attempts += 1
+                self._persist_fields(pending.request_id, attempts=pending.attempts)
+                rec = self._records.get(pending.request_id)
+                if rec is not None:
+                    rec["attempts"] = pending.attempts
                 if pending.attempts >= self.config.max_attempts:
                     self._transition(pending, "canceled")
                     return ReplyResult("invalidated", "验证码错误次数过多，审批已作废")
@@ -325,17 +377,26 @@ class ApprovalManager:
         with self._lock:
             pending = self._pending.get(request_id)
             if pending is None:
-                rec = self._records.get(request_id)
-                if rec is None and self.state is not None:
-                    rows = self.state.query("SELECT request_id FROM approval WHERE request_id=?", (request_id,))
-                    if rows:
-                        return ReplyResult("already_processed", "该申请已失效")
-                return ReplyResult("no_pending", "没有该申请")
+                rec = self.get(request_id)
+                if rec is None:
+                    return ReplyResult("no_pending", "没有该申请")
+                state = rec.get("state", "")
+                if state == "pending":
+                    pending = self._pending_from_row(rec)
+                    self._pending[request_id] = pending
+                elif state in {"approved", "consumed", "rejected"}:
+                    return ReplyResult("already_processed", "该申请已处理")
+                elif state == "invalidated":
+                    return ReplyResult("invalidated", "该申请已失效（重启后旧待批作废）")
+                else:
+                    return ReplyResult("expired", "该申请已失效")
             if not actor_name or actor_name != pending.admin_name:
                 return ReplyResult("not_admin", "只有服主本人可以审批")
             if pending.state != "pending":
                 if pending.state in {"approved", "consumed", "rejected"}:
                     return ReplyResult("already_processed", "该申请已处理")
+                if pending.state == "invalidated":
+                    return ReplyResult("invalidated", "该申请已失效")
                 return ReplyResult("expired", "该申请已失效")
             if self.clock() >= pending.expires_at:
                 self._transition(pending, "expired")

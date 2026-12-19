@@ -373,7 +373,7 @@
     "description": "唯一审批人（服主）",
     "type": "string",
     "default": "",
-    "hint": "填写 admins 中服主条目的 name（例如 Banami873）。配置后所有 T2 审批只归该服主：QQ 验证码只私聊发给服主，MC 内 /mc approve 只认服主本人。留空则保留旧行为（由发起人自己审批）。"
+    "hint": "填写 admins 中服主条目的 name（例如 Banami873）。所有需要审批的操作只归该服主：QQ 验证码只私聊发给服主，MC 内 /mc approve 只认服主本人；其他管理员只能作为申请人。留空时审批能力按 fail-closed 拒绝，不会退回由发起人自己审批。"
   },
   "admins": {
     "description": "管理员列表（JSON 数组）",

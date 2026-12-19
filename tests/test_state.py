@@ -97,6 +97,48 @@ def test_upgrades_unversioned_schema_to_current_version(tmp_path):
         store.close()
 
 
+def test_upgrade_v5_approval_adds_attempts_column(tmp_path):
+    path = tmp_path / "mono-a.sqlite3"
+    conn = sqlite3.connect(str(path))
+    conn.executescript(
+        """
+        CREATE TABLE approval (
+            request_id TEXT PRIMARY KEY,
+            admin_name TEXT NOT NULL,
+            admin_adapter TEXT NOT NULL,
+            admin_user TEXT NOT NULL,
+            requester TEXT NOT NULL DEFAULT '',
+            proxy TEXT NOT NULL DEFAULT '',
+            server_id TEXT NOT NULL,
+            command TEXT NOT NULL,
+            command_hash TEXT NOT NULL,
+            tier TEXT NOT NULL,
+            target_hash TEXT NOT NULL DEFAULT '',
+            code_hash TEXT NOT NULL,
+            created_at REAL NOT NULL,
+            expires_at REAL NOT NULL,
+            state TEXT NOT NULL,
+            channel TEXT NOT NULL,
+            decided_channel TEXT NOT NULL DEFAULT '',
+            decided_at REAL,
+            execution_state TEXT NOT NULL DEFAULT 'none',
+            execution_key TEXT NOT NULL DEFAULT '',
+            result_summary TEXT NOT NULL DEFAULT ''
+        );
+        PRAGMA user_version = 5;
+        """
+    )
+    conn.commit()
+    conn.close()
+    store = StateStore(path)
+    try:
+        cols = {row["name"] for row in store.query("PRAGMA table_info(approval)")}
+        assert "attempts" in cols
+        assert store.query("PRAGMA user_version")[0][0] == SCHEMA_VERSION
+    finally:
+        store.close()
+
+
 def test_newer_schema_version_is_rejected(tmp_path):
     path = tmp_path / "mono-a.sqlite3"
     conn = sqlite3.connect(str(path))

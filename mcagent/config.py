@@ -445,6 +445,11 @@ def validate_config(cfg: Config) -> None:
         if len(link.token) < 32:
             raise ConfigError("非回环地址时 link.token 至少 32 个字符（或用环境变量 MCAGENT_TOKEN）")
 
+    if cfg.owner_name:
+        names = {admin.name for admin in cfg.admins if admin.name}
+        if cfg.owner_name not in names:
+            raise ConfigError("owner_name 必须是 admins 中某一条目的 name（唯一审批人配置无效）")
+
     if not (10 <= cfg.approval.ttl_seconds <= 300):
         raise ConfigError("approval.ttl_seconds 必须在 10–300 之间")
     if not (8 <= cfg.approval.code_length <= 12):

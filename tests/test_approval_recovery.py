@@ -67,6 +67,32 @@ def test_expired_request_cannot_be_approved_or_claimed(tmp_path):
     st.close()
 
 
+def test_wrong_code_attempts_persisted_in_state(tmp_path):
+    mgr, st, _ = make(tmp_path)
+    pending, _ = mgr.create("owner", OPS, "mc-main", "ban Bob", tier="T2")
+    assert mgr.verify_reply("ops-1", "ops-openid-owner", "00000000", "owner").kind == "wrong_code"
+    assert mgr.verify_reply("ops-1", "ops-openid-owner", "00000000", "owner").kind == "wrong_code"
+    assert mgr.get(pending.request_id)["attempts"] == 2
+    st.close()
+    st2 = StateStore(tmp_path / "mono-a.sqlite3")
+    mgr2, st2, _ = make(tmp_path, state=st2, clock=None)
+    rec = mgr2.get(pending.request_id)
+    assert rec["attempts"] == 2 and rec["state"] == "invalidated"
+    st2.close()
+
+
+def test_decide_mc_after_restart_reports_invalidated(tmp_path):
+    mgr, st, clock = make(tmp_path)
+    pending, _ = mgr.create("owner", OPS, "mc-main", "ban Bob", tier="T2")
+    st.close()
+    st2 = StateStore(tmp_path / "mono-a.sqlite3")
+    mgr2, st2, _ = make(tmp_path, state=st2, clock=clock)
+    res = mgr2.decide_mc(pending.request_id, "approve", "owner")
+    assert res.kind == "invalidated" and res.pending is None
+    assert mgr2.claim_execution(pending.request_id) is False
+    st2.close()
+
+
 def test_restart_invalidates_pending_and_blocks_old_request(tmp_path):
     mgr, st, clock = make(tmp_path)
     pending, _ = mgr.create("owner", OPS, "mc-main", "ban Bob", tier="T2")

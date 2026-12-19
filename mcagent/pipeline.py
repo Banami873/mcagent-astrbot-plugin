@@ -52,7 +52,9 @@ class PolicyEngine:
         self.small_ai = small_ai
         self.audit = audit
 
-    async def evaluate(self, actor: Actor, raw_command: str, server_id: str) -> Decision:
+    async def evaluate(
+        self, actor: Actor, raw_command: str, server_id: str, *, proxy: str = ""
+    ) -> Decision:
         trace_id = uuid.uuid4().hex
         base = {"trace_id": trace_id, "actor": actor.to_dict(), "server_id": server_id}
 
@@ -104,36 +106,45 @@ class PolicyEngine:
             if verdict.verdict == "deny":
                 return finish("deny", f"小 AI 拒绝：{verdict.reason}", "T1", cls, ai=ai_info)
             if verdict.verdict == "need_approval":
-                return self._need_approval(actor, cls, server_id, base, "小 AI 要求审批", ai_info, finish)
+                return self._need_approval(actor, cls, server_id, base, "小 AI 要求审批", ai_info, finish, proxy)
             action = self.config.approval.ai_unavailable_action
             if action == "need_approval":
                 return self._need_approval(
-                    actor, cls, server_id, base, f"小 AI 不可用（{verdict.reason}）→ 转审批", ai_info, finish
+                    actor, cls, server_id, base, f"小 AI 不可用（{verdict.reason}）→ 转审批", ai_info, finish, proxy
                 )
             return finish("deny", f"小 AI 不可用（{verdict.reason}）→ 拒绝", "T1", cls, ai=ai_info)
 
         if cls.tier == "T2":
-            return self._need_approval(actor, cls, server_id, base, "T2 命令需要管理员审批", {}, finish)
+            return self._need_approval(actor, cls, server_id, base, "T2 命令需要管理员审批", {}, finish, proxy)
 
         return finish("deny", "未知等级", cls.tier, cls)
 
-    def _need_approval(self, actor, cls, server_id, base, reason, ai_info, finish) -> Decision:
+    def _need_approval(
+        self, actor, cls, server_id, base, reason, ai_info, finish, proxy: str = ""
+    ) -> Decision:
         if not self.config.features.approval:
             return finish("deny", "审批功能已关闭", cls.tier, cls, ai=ai_info)
-        # 配置了 owner_name 时，唯一审批人是服主，发起人只记入 requester；
-        # 未配置时保留旧行为（由申请人自己的 ops 身份审批），兼容既有部署与测试。
-        owner_name = (self.config.owner_name or "").strip()
-        approver_name = owner_name or actor.name
-        requester = actor.name if owner_name else ""
-        ops_identity = self.identity.ops_identity(approver_name)
-        if ops_identity is None and not owner_name:
+        # 唯一审批人固定为配置的服主；发起人只记录在 requester/proxy，不再保留
+        # “管理员自己发起、自己审批”的旧路径。未配置服主时一律 fail-closed。
+        approver_name = (self.config.owner_name or "").strip()
+        if not approver_name:
             return finish(
                 "deny",
-                "管理员尚未绑定 ops 适配器身份，无法私聊发送验证码（fail-closed）",
+                "未配置唯一审批人 owner_name，审批请求被拒绝（fail-closed）",
                 cls.tier,
                 cls,
                 ai=ai_info,
             )
+        if not any(admin.name == approver_name for admin in self.config.admins):
+            return finish(
+                "deny",
+                f"审批人 {approver_name} 不在管理员配置中，审批请求被拒绝（fail-closed）",
+                cls.tier,
+                cls,
+                ai=ai_info,
+            )
+        requester = actor.name or actor.user_id
+        ops_identity = self.identity.ops_identity(approver_name)
         pending, code = self.approval.create(
             admin_name=approver_name,
             # 服主未绑定 QQ 身份时只走 MC 内审批通道，身份留空使 QQ 通道投递失败。
@@ -142,6 +153,7 @@ class PolicyEngine:
             command=cls.canonical,
             tier=cls.tier or "T2",
             requester=requester,
+            proxy=proxy,
         )
         self.audit.write(
             {
@@ -153,6 +165,7 @@ class PolicyEngine:
                 "expires_in": self.config.approval.ttl_seconds,
                 "approver": approver_name,
                 "requester": requester,
+                "proxy": proxy,
             }
         )
         return finish("need_approval", reason, cls.tier, cls, pending, code, ai_info)

@@ -13,7 +13,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 _MIGRATIONS: dict[int, list[str]] = {
     1: [
@@ -145,6 +145,9 @@ _MIGRATIONS: dict[int, list[str]] = {
             updated_at REAL NOT NULL
         )
         """,
+    ],
+    6: [
+        "ALTER TABLE approval ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0",
     ],
 }
 

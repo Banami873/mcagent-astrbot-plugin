@@ -22,7 +22,9 @@ class FakeAI:
 
 
 def build(tmp_path, ai=None, **raw_overrides):
-    cfg = load_config(make_raw(**raw_overrides), env={})
+    raw = make_raw(owner_name="owner")
+    raw.update(raw_overrides)
+    cfg = load_config(raw, env={})
     policy = CommandPolicy.load(POLICY_PATH)
     approval = ApprovalManager(cfg.approval, clock=lambda: 1000.0, code_factory=lambda n: "ABCD1234")
     identity = IdentityService(cfg, data_dir=tmp_path)
@@ -96,19 +98,27 @@ async def test_t2_creates_pending_for_ops_identity(tmp_path):
     assert d.pending.state == "pending"
 
 
-async def test_t2_denied_when_admin_has_no_ops_identity(tmp_path):
-    raw = make_raw(
-        admins=[
-            {
-                "name": "owner",
-                "mc_name": "Steve",
-                "identities": [{"adapter_id": "llm-1", "user_id": "llm-openid-owner"}],
-            }
-        ]
-    )
-    _, identity, engine, _ = build(tmp_path, **raw)
-    d = await engine.evaluate(identity.resolve("llm-1", "llm-openid-owner"), "op Steve", "mc-main")
-    assert d.action == "deny" and "ops" in d.reason
+async def test_t2_denied_when_owner_not_configured(tmp_path):
+    """旧的自批路径已删除：owner_name 留空时所有需审批的命令都 fail-closed。"""
+
+    raw = make_raw(owner_name="")
+    cfg, identity, engine, _ = build(tmp_path, **raw)
+    assert cfg.owner_name == ""
+    admin = identity.resolve("llm-1", "llm-openid-owner")
+    d = await engine.evaluate(admin, "op Steve", "mc-main")
+    assert d.action == "deny" and "owner_name" in d.reason
+    assert d.pending is None
+    d2 = await engine.evaluate(admin, "give @s bread 16", "mc-main")  # T1 grey -> need approval
+    assert d2.action == "deny" and "owner_name" in d2.reason
+
+
+async def test_requester_and_proxy_recorded_separately_from_approver(tmp_path):
+    _, identity, engine, _ = build(tmp_path, **_two_admins_raw())
+    mod = identity.resolve("llm-1", "llm-openid-mod")
+    d = await engine.evaluate(mod, "op Steve", "mc-main", proxy="mono")
+    assert d.action == "need_approval" and d.pending is not None
+    assert d.pending.admin_name == "owner" and d.pending.approver == "owner"
+    assert d.pending.requester == "Mod" and d.pending.proxy == "mono"
 
 
 async def test_t3_and_unknown_denied(tmp_path):

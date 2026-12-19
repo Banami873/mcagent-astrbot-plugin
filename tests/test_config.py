@@ -118,6 +118,11 @@ def test_owner_name_loaded():
     assert load_config(make_raw(), env={}).owner_name == ""
 
 
+def test_owner_name_must_be_configured_admin():
+    with pytest.raises(ConfigError, match="owner_name"):
+        load_config(make_raw(owner_name="ghost"), env={})
+
+
 def test_conf_schema_defaults_load():
     import json
     from pathlib import Path
