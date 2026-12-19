@@ -247,6 +247,12 @@ class McagentBodyClient(_LoopbackClient):
         )
         return await self._request("POST", "/swim", payload, timeout=http_timeout)
 
+    async def shield(self, hold_ms: int = 1200, offhand: bool = False) -> dict[str, Any]:
+        payload: dict[str, Any] = {"hold_ms": int(hold_ms)}
+        if offhand:
+            payload["offhand"] = True
+        return await self._request("POST", "/shield", payload, timeout=max(self.timeout_seconds, int(hold_ms) / 1000.0 + 5.0))
+
     async def stop(self, request_id: str | None = None) -> dict[str, Any]:
         payload: dict[str, Any] = {}
         if request_id:

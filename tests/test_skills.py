@@ -74,6 +74,7 @@ class FakeClient:
         }
         self.turn_result = {"looked_at": {"x": 1, "y": 2, "z": 3}, "yaw_deg": 45}
         self.swim_result = {"result": "arrived", "distance": 0.8}
+        self.shield_result = {"shield": "shield", "blocking": True, "hold_ms": 1200, "observed_ms": 1200}
         self.equip_exc = None
 
     async def status(self):
@@ -113,6 +114,12 @@ class FakeClient:
         if isinstance(self.swim_result, Exception):
             raise self.swim_result
         return self.swim_result
+
+    async def shield(self, hold_ms=1200, offhand=False):
+        self.calls.append(("shield", hold_ms, offhand))
+        if isinstance(self.shield_result, Exception):
+            raise self.shield_result
+        return self.shield_result
 
     async def equip(self, item, destination="hand"):
         self.calls.append(("equip", item, destination))
@@ -513,3 +520,17 @@ def test_swim_reports_arrival_timeout_and_errors(env):
     assert "游泳失败" in run(env.skills.swim(6, 111, 12))
     env.client.swim_result = {"result": "arrived", "distance": 0.8}
     assert "坐标无效" in run(env.skills.swim("x", 1, 1))
+
+
+def test_shield_holds_at_least_one_second_and_reports(env):
+    out = run(env.skills.shield(1200))
+    assert "已举盾格挡" in out
+    assert env.client.calls[-1] == ("shield", 1200, False)
+    # 低于 1 秒的请求被抬到 1 秒
+    run(env.skills.shield(100))
+    assert env.client.calls[-1] == ("shield", 1000, False)
+    env.client.shield_result = {"shield": "shield", "blocking": True, "observed_ms": 400}
+    assert "未达到 1 秒" in run(env.skills.shield(1200))
+    env.client.shield_result = PlayerClientError("no_shield")
+    assert "举盾失败" in run(env.skills.shield(1200))
+    assert "整数" in run(env.skills.shield("abc"))

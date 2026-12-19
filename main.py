@@ -1235,6 +1235,24 @@ class MCAgentPlugin(Star):
             return "角色控制未启用"
         return _clean(await self.skills.swim(x, y, z, timeout_ms=timeout_ms or None))
 
+    @filter.llm_tool(name="mc_character_shield")
+    async def mc_character_shield(
+        self,
+        event: AstrMessageEvent,
+        hold_ms: int = 1200,
+    ) -> str:
+        """让角色举起主手盾牌格挡一段时间后放下（默认 1200 毫秒，至少 1000 毫秒）。
+
+        Args:
+            hold_ms(number): 格挡持续毫秒，最少 1000
+        """
+        actor, err = self._authorize_tool(event)
+        if actor is None:
+            return err
+        if self.skills is None:
+            return "角色控制未启用"
+        return _clean(await self.skills.shield(hold_ms))
+
     @filter.llm_tool(name="mc_character_inventory")
     async def mc_character_inventory(self, event: AstrMessageEvent) -> str:
         """查看你自己在游戏里的角色背包：物品与数量、主手物品、装备槽（头/胸/腿/脚/副手）、饥饿与生命。"""

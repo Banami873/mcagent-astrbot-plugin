@@ -36,6 +36,7 @@ SKILL_VERSIONS = {
     "stop": "character.stop@1",
     "turn": "character.turn@1",
     "swim": "character.swim@1",
+    "shield": "character.shield@1",
     "inventory": "character.inventory@1",
     "sort_inventory": "character.inventory.sort@1",
     "equip": "character.equip@1",
@@ -467,6 +468,23 @@ class CharacterSkills:
         block_name = block.get("name") if isinstance(block, dict) else "方块"
         self._audit({"kind": "character.interact", "target": key, "block": block_name})
         return f"已操作 {block_name}（位置 {key}）"
+
+    async def shield(self, hold_ms: int = 1200, offhand: bool = False) -> str:
+        """G07 举盾格挡：手持盾牌举起 hold_ms 毫秒（至少 1 秒）后释放。"""
+        try:
+            hold = int(hold_ms)
+        except (TypeError, ValueError):
+            return "拒绝：格挡时长必须是整数毫秒"
+        hold = max(1000, min(30000, hold))
+        try:
+            result = await self.client.shield(hold, offhand=bool(offhand))
+        except PlayerClientError as exc:
+            return f"举盾失败：{exc}"
+        observed = result.get("observed_ms") if isinstance(result, dict) else None
+        self._audit({"kind": "character.shield", "hold_ms": hold, "observed_ms": observed})
+        if observed is not None and int(observed) < 1000:
+            return f"举盾了 {observed} 毫秒，未达到 1 秒格挡，请核对主手是否为盾牌"
+        return f"已举盾格挡约 {hold} 毫秒并放下"
 
     # ------------------------------------------------------------------ follow / flee
     async def follow(
