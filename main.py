@@ -23,6 +23,7 @@ from typing import Any
 
 from astrbot.api.all import AstrBotConfig, Context, Star, logger, register
 from astrbot.api.event import AstrMessageEvent, filter
+from astrbot.api.provider import ProviderRequest
 from astrbot.api.message_components import Plain
 from astrbot.core.message.message_event_result import MessageChain
 from astrbot.core.platform.message_session import MessageSession
@@ -35,6 +36,7 @@ from .mcagent.audit import AuditLog
 from .mcagent.bridge import Bridge, sanitize_text
 from .mcagent.channels import DualApprovalChannel, MCPrivateApprovalChannel, QQPrivateApprovalChannel
 from .mcagent.config import Config, ConfigError, load_config
+from .mcagent.context import build_llm_context
 from .mcagent.identity import Actor, IdentityService
 from .mcagent.ingress import (
     TrafficRouter,
@@ -885,6 +887,33 @@ class MCAgentPlugin(Star):
         event.stop_event()
         yield event.plain_result(reply)
 
+    # ------------------------------------------------------------------ session context for the model
+    @filter.on_llm_request()
+    async def on_llm_request(self, event: AstrMessageEvent, req: ProviderRequest) -> None:
+        """在请求 LLM 前追加当前会话事实：私聊/群聊、对方是谁、审批验证码是否就在本会话、MC 角色归属。"""
+        try:
+            if self.cfg is None or self.router is None or self.identity is None:
+                return
+            adapter_id = event.get_platform_id()
+            if not self.router.is_llm(adapter_id):
+                return
+            actor = self._resolve_actor(event)
+            sender_name = str(event.get_sender_name() or "")
+            actor_name = actor.name if actor.role == "admin" and actor.name else (actor.name or sender_name)
+            note = build_llm_context(
+                is_private=bool(event.is_private_chat()),
+                group_id=str(event.get_group_id() or ""),
+                adapter_id=str(adapter_id or ""),
+                sender_name=sender_name,
+                actor_name=actor_name,
+                actor_role=actor.role,
+                owner_name=self.cfg.owner_name,
+                approval_enabled=bool(self.cfg.features.approval),
+            )
+            req.system_prompt = (req.system_prompt or "") + "\n\n" + note
+        except Exception:  # noqa: BLE001
+            logger.exception("[mcagent] 注入会话上下文失败")
+
     # ------------------------------------------------------------------ LLM tools
     @filter.llm_tool(name="mc_status")
     async def mc_status(self, event: AstrMessageEvent) -> str:
@@ -1000,9 +1029,23 @@ class MCAgentPlugin(Star):
                         "admin": pending.admin_name,
                     }
                 )
+            same_chat = bool(
+                event.is_private_chat()
+                and pending.admin_identity
+                and str(event.get_platform_id() or "") == pending.admin_identity[0]
+                and actor.name == pending.admin_name
+            )
+            ttl = self.cfg.approval.ttl_seconds
+            if same_chat:
+                return (
+                    f"需要服主审批（请求 {pending.request_id}）：验证码已作为【MC Agent 审批】系统消息"
+                    f"发到当前这个私聊对话里（就在你和 {pending.admin_name} 之间），{ttl} 秒内有效。"
+                    "对方就是审批人本人，请直接让对方回复本对话里的 8 位验证码即可；"
+                    "不要说“已发到管理员QQ私聊”“去查私聊/找管理员”，也不要索要、猜测或展示验证码。"
+                )
             return (
-                f"需要管理员审批（请求 {pending.request_id}）：验证码已发送到管理员 QQ 私聊，"
-                f"{self.cfg.approval.ttl_seconds} 秒内有效。请告知用户等待管理员确认；"
-                "不要向用户索要、猜测或展示验证码。"
+                f"需要管理员审批（请求 {pending.request_id}）：验证码已私聊发给服主 {pending.admin_name}"
+                f"（不在当前会话中），{ttl} 秒内有效。请告知对方命令已提交、需要等服主确认；"
+                "不要向任何人索要、猜测或展示验证码。"
             )
         return f"拒绝：未知决策 {decision.action}"

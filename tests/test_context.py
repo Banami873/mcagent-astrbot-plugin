@@ -1,0 +1,61 @@
+from mcagent.context import build_llm_context
+
+
+def test_private_chat_with_owner_says_code_arrives_here():
+    note = build_llm_context(
+        is_private=True,
+        adapter_id="default_1905738266",
+        sender_name="Banami873",
+        actor_name="Banami873",
+        actor_role="admin",
+        owner_name="Banami873",
+        approval_enabled=True,
+    )
+    assert "私聊，只有你和 Banami873 两个人" in note
+    assert "对方 Banami873 就是服主 Banami873" in note
+    assert "直接发在这个私聊对话里" in note
+    assert "对方就是审批人本人" in note
+    assert "is_bot=true" in note and "不是假人" in note
+
+
+def test_group_chat_says_code_goes_elsewhere():
+    note = build_llm_context(
+        is_private=False,
+        group_id="123456",
+        sender_name="Alice",
+        actor_name="Alice",
+        actor_role="member",
+        owner_name="Banami873",
+        approval_enabled=True,
+    )
+    assert "群聊（群号 123456）" in note
+    assert "审批验证码只会私聊发给服主 Banami873" in note
+    assert "不会发到当前这个会话里" in note
+    assert "直接发在这个私聊对话里" not in note
+
+
+def test_private_chat_with_non_owner_does_not_claim_owner_is_here():
+    note = build_llm_context(
+        is_private=True,
+        sender_name="Alice",
+        actor_name="Alice",
+        actor_role="member",
+        owner_name="Banami873",
+        approval_enabled=True,
+    )
+    assert "私聊，只有你和 Alice 两个人" in note
+    assert "对方 Alice 就是服主" not in note
+    assert "要等服主 Banami873 确认" in note
+
+
+def test_approval_disabled_omits_approval_lines():
+    note = build_llm_context(
+        is_private=True,
+        sender_name="Banami873",
+        actor_name="Banami873",
+        actor_role="admin",
+        owner_name="Banami873",
+        approval_enabled=False,
+    )
+    assert "审批" not in note
+    assert "is_bot=true" in note
