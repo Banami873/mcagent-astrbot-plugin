@@ -226,7 +226,7 @@ def test_body_client_uses_only_whitelist_routes_and_payloads():
         # 白名单只含已实现路由（Phase 2 + L1 首批 inventory/equip/toss/eat/interact + follow/flee）；
         # 不冒称 /nav、/command、/host、截图等尚未实现的能力可用
         public = {name for name in dir(McagentBodyClient) if not name.startswith("_")}
-        assert public == {"health", "status", "chat", "move", "stop", "turn", "swim", "shield", "inventory", "sort_inventory", "equip", "toss", "eat", "interact", "follow", "flee"}
+        assert public == {"health", "status", "chat", "move", "stop", "turn", "swim", "shield", "walk_through_door", "inventory", "sort_inventory", "equip", "toss", "eat", "interact", "follow", "flee"}
     finally:
         srv.close()
 
@@ -280,6 +280,7 @@ def test_body_l1_client_routes_and_payloads():
         asyncio.run(client.interact(1.2, 64, -3))
         assert asyncio.run(client.swim(3.0, 64.0, 1.0))["path"] == "/swim"
         assert asyncio.run(client.shield(1500))["path"] == "/shield"
+        assert asyncio.run(client.walk_through_door(16, 111, 0, 18.0, 111, 0.5))["path"] == "/walk_through_door"
         assert srv.calls[0] == ("POST", "/turn", {"x": 1.0, "y": 64.0, "z": -3.0})
         assert srv.calls[1] == ("GET", "/inventory", None)
         assert srv.calls[2] == ("POST", "/sort", {})
@@ -291,6 +292,7 @@ def test_body_l1_client_routes_and_payloads():
         assert srv.calls[8] == ("POST", "/interact", {"x": 1.2, "y": 64.0, "z": -3.0})
         assert srv.calls[9] == ("POST", "/swim", {"x": 3.0, "y": 64.0, "z": 1.0, "range": 1, "timeout_ms": 20000})
         assert srv.calls[10] == ("POST", "/shield", {"hold_ms": 1500})
+        assert srv.calls[11] == ("POST", "/walk_through_door", {"x": 16, "y": 111, "z": 0, "to_x": 18.0, "to_y": 111.0, "to_z": 0.5, "timeout_ms": 4000})
     finally:
         srv.close()
 

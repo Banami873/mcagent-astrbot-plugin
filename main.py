@@ -1253,6 +1253,32 @@ class MCAgentPlugin(Star):
             return "角色控制未启用"
         return _clean(await self.skills.shield(hold_ms))
 
+    @filter.llm_tool(name="mc_character_commission_to_place")
+    async def mc_character_commission_to_place(
+        self,
+        event: AstrMessageEvent,
+        place: str = "",
+    ) -> str:
+        """去已登记的公开地点等人：自动绕障碍、开沿途授权木门、到达后在原地停留，完成后在游戏公屏和当前 QQ 会话各报告一次（程序执行与核对，不要重复调用）。
+
+        Args:
+            place(string): 已登记地点名称，例如 松林站
+        """
+        actor, err = self._authorize_tool(event)
+        if actor is None:
+            return err
+        if self.skills is None:
+            return "角色控制未启用"
+        requester = str(actor.user_id or event.get_sender_id() or "")
+        result = await self.skills.commission_to_place(place, requester=requester)
+        if result.get("notify_qq") and not result.get("duplicate"):
+            umo = getattr(event, "unified_msg_origin", "") or ""
+            if umo:
+                await self._notify_origin(umo, str(result.get("qq_text") or ""))
+        if self.audit is not None:
+            self.audit.write({"kind": "character.commission.tool", "place": str(place), "notify_qq": bool(result.get("notify_qq"))})
+        return _clean(str(result.get("message") or ""))
+
     @filter.llm_tool(name="mc_character_inventory")
     async def mc_character_inventory(self, event: AstrMessageEvent) -> str:
         """查看你自己在游戏里的角色背包：物品与数量、主手物品、装备槽（头/胸/腿/脚/副手）、饥饿与生命。"""

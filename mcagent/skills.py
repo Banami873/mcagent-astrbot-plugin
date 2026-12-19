@@ -14,6 +14,7 @@ are added only after the sidecar implements and smoke-verifies each route.
 from __future__ import annotations
 
 import asyncio
+import math
 import re
 import time
 import uuid
@@ -37,6 +38,7 @@ SKILL_VERSIONS = {
     "turn": "character.turn@1",
     "swim": "character.swim@1",
     "shield": "character.shield@1",
+    "commission": "character.commission@1",
     "inventory": "character.inventory@1",
     "sort_inventory": "character.inventory.sort@1",
     "equip": "character.equip@1",
@@ -665,6 +667,154 @@ class CharacterSkills:
         if outcome == "timeout":
             return "游泳超时，未能到达，请用角色状态核对位置"
         return f"游泳未到达：{outcome or '未知'}"
+
+    async def commission_to_place(
+        self,
+        place: Any,
+        *,
+        requester: str = "",
+        task_id: str | None = None,
+        timeout_ms: int | None = None,
+    ) -> dict[str, Any]:
+        """G12 综合委托：去已登记的公开地点，绕墙/开授权门/到达核对/停留，游戏内说一次。"""
+        name = str(place or "").strip()
+        places = list(getattr(getattr(self.config, "player_client", None), "places", []) or [])
+        found = next((p for p in places if str(p.get("name")) == name), None)
+        if found is None:
+            available = "、".join(str(p.get("name")) for p in places) or "无"
+            return {
+                "ok": False, "arrived": False, "duplicate": False, "notify_qq": False,
+                "message": f"未登记地点 {name or '(空)'}；已登记：{available}",
+            }
+        tx, ty, tz = float(found["x"]), float(found["y"]), float(found["z"])
+        radius = max(1, int(found.get("range", 2)))
+        stay = max(0.0, float(found.get("stay_seconds", 10.0)))
+        doors = [list(d) for d in (found.get("open_doors") or [])]
+        tid = str(task_id or f"char-commission-{uuid.uuid4().hex[:8]}").strip()
+        goal = f"commission_place({name})"
+        existing = self.tasks.get(tid)
+        if existing is not None:
+            if existing["goal"] != goal:
+                return {"ok": False, "arrived": False, "duplicate": False, "notify_qq": False,
+                        "message": "拒绝：同号不同目标"}
+            if existing["status"] != "pending":
+                return {"ok": True, "arrived": False, "duplicate": True, "notify_qq": False,
+                        "message": f"任务 {tid} 已存在（状态 {existing['status']}），不重复执行、不重复汇报"}
+        else:
+            status = await self._read_status()
+            if status is None or connection_state(status) != "connected":
+                return {"ok": False, "arrived": False, "duplicate": False, "notify_qq": False,
+                        "message": "角色当前不在线，未创建任务"}
+            if status.get("dead") is True:
+                return {"ok": False, "arrived": False, "duplicate": False, "notify_qq": False,
+                        "message": "角色已死亡、尚未复活完成；复活并核对位置与背包前不接受新任务"}
+            pos = self_position(status)
+            pc = self.config.player_client
+            max_distance = float(getattr(pc, "max_move_distance", 256.0))
+            if pos is not None and distance(pos, (tx, ty, tz)) > max_distance:
+                return {"ok": False, "arrived": False, "duplicate": False, "notify_qq": False,
+                        "message": f"拒绝：目标距离超过上限 {max_distance:g} 格"}
+            submitted = self.tasks.submit(
+                task_id=tid,
+                source="user",
+                requester=requester or "unknown",
+                goal=goal,
+                action_scope="move",
+                quantity=1,
+            )
+            if not submitted.ok:
+                return {"ok": False, "arrived": False, "duplicate": False, "notify_qq": False,
+                        "message": f"拒绝：{submitted.message}"}
+        started = self.tasks.start(tid, skill_version=SKILL_VERSIONS["commission"])
+        if not started.ok:
+            return {"ok": False, "arrived": False, "duplicate": False, "notify_qq": False,
+                    "message": f"拒绝：{started.message}"}
+        self.tasks.mark_step(tid, "intent:commission")
+        pc = self.config.player_client
+        wait_ms = int(timeout_ms) if timeout_ms is not None else int(
+            float(getattr(pc, "nav_timeout_seconds", 65.0)) * 1000
+        )
+        self._audit({"kind": "character.commission.started", "task_id": tid, "place": name,
+                     "target": [tx, ty, tz], "open_doors": doors})
+        anchor = pos if pos is not None else (tx - 1.0, ty, tz)
+        try:
+            for idx, d in enumerate(doors):
+                dx, dy, dz = int(d[0]), int(d[1]), int(d[2])
+                # 以门方块中心为基准算门前/门后落点，避免贴墙走被门框卡住。
+                cx, cz = dx + 0.5, dz + 0.5
+                vx, vz = tx - anchor[0], tz - anchor[2]
+                length = math.hypot(vx, vz) or 1.0
+                ux, uz = vx / length, vz / length
+                appx, appz = cx - ux * 1.9, cz - uz * 1.9
+                ex, ez = cx + ux * 1.9, cz + uz * 1.9
+                approach = await self.client.move(
+                    appx, float(dy), appz, range_radius=1, timeout_ms=wait_ms,
+                    request_id=f"{tid}-a{idx}",
+                )
+                a_out = str(approach.get("result") or "") if isinstance(approach, dict) else ""
+                if a_out != "arrived":
+                    self.tasks.fail(tid, f"door_approach_{a_out or 'unknown'}")
+                    return {"ok": False, "arrived": False, "duplicate": False, "notify_qq": False,
+                            "message": f"前往{name}时没能走到授权门 ({dx},{dy},{dz}) 前（{a_out or '未知'}），未汇报到达"}
+                through = await self.client.walk_through_door(
+                    dx, dy, dz, ex, float(dy), ez, timeout_ms=4000, request_id=f"{tid}-d{idx}"
+                )
+                if not (isinstance(through, dict) and through.get("passed")):
+                    why = str(through.get("result") or "unknown") if isinstance(through, dict) else "unknown"
+                    self.tasks.fail(tid, f"door_{why}")
+                    return {"ok": False, "arrived": False, "duplicate": False, "notify_qq": False,
+                            "message": f"前往{name}时没能通过授权门 ({dx},{dy},{dz})：{why}，未汇报到达"}
+                anchor = (ex, float(dy), ez)
+            result = await self.client.move(
+                tx, ty, tz, range_radius=radius, timeout_ms=wait_ms, request_id=tid,
+            )
+        except PlayerClientTimeout:
+            self._audit({"kind": "character.commission.unknown", "task_id": tid, "reason": "timeout"})
+            return {"ok": False, "arrived": False, "duplicate": False, "notify_qq": False,
+                    "message": f"前往{name}途中超时，结果未知，请先用角色状态核对位置，未汇报到达"}
+        except PlayerClientError as exc:
+            self.tasks.fail(tid, str(exc))
+            self._audit({"kind": "character.commission.failed", "task_id": tid, "reason": str(exc)})
+            return {"ok": False, "arrived": False, "duplicate": False, "notify_qq": False,
+                    "message": f"前往{name}失败：{exc}"}
+        outcome = str(result.get("result") or "") if isinstance(result, dict) else ""
+        if outcome != "arrived":
+            self.tasks.fail(tid, f"move_{outcome or 'unknown'}")
+            return {"ok": False, "arrived": False, "duplicate": False, "notify_qq": False,
+                    "message": f"没能到达{name}（{outcome or '未知'}），未汇报到达"}
+        began = self._monotonic()
+        stayed = 0.0
+        left = False
+        while stay > 0 and self._monotonic() - began < stay:
+            await self._sleep(0.5)
+            cur = await self._read_status()
+            pos = self_position(cur) if cur else None
+            if pos is None or distance(pos, (tx, ty, tz)) > radius + 1.5:
+                left = True
+                break
+            stayed = self._monotonic() - began
+        if left:
+            self.tasks.fail(tid, "left_place")
+            return {"ok": False, "arrived": False, "duplicate": False, "notify_qq": False,
+                    "message": f"到达{name}后未停留够 {stay:g} 秒就离开了，未汇报到达"}
+        # 到达确认后才发言，且只在这里说一次。
+        said = True
+        try:
+            await self.client.chat(f"我到{name}了，在这里等。", request_id=tid)
+        except PlayerClientError:
+            said = False
+        self.tasks.complete(tid, completed=1, remaining=0)
+        self._audit({"kind": "character.commission.arrived", "task_id": tid, "place": name,
+                     "stayed_seconds": round(stayed, 2), "said": said})
+        return {
+            "ok": True, "arrived": True, "duplicate": False, "notify_qq": True,
+            "place": name, "task_id": tid, "stayed_seconds": round(stayed, 2), "said": said,
+            "qq_text": f"我到{name}了，已经在这里等。",
+            "message": (
+                f"已到达{name}并停留 {stayed:.0f} 秒，已在游戏公屏说了一次"
+                if said else f"已到达{name}并停留 {stayed:.0f} 秒，但游戏公屏发言失败"
+            ),
+        }
 
     def stop(self, task_id: str | None = None) -> str:
         task = self.tasks.get(task_id) if task_id else self.tasks.active_task()

@@ -104,6 +104,8 @@ class PlayerClientConfig:
     # G07：允许方块交互（门/按钮/拉杆）的坐标白名单，元素形如 "x,y,z"（整数方块坐标）。
     # 留空 = 全部拒绝（fail-closed）：未授权拉杆不因邻近而误触。
     interact_targets: tuple[str, ...] = ()
+    # G12：已登记的公开地点（name/x/y/z/range/stay_seconds/open_doors）。
+    places: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
@@ -367,6 +369,7 @@ def load_config(raw: Mapping[str, Any] | None, env: Mapping[str, str] | None = N
                 player_raw.get("follow_timeout_seconds"), 120.0, "player_client.follow_timeout_seconds"
             ),
             interact_targets=_parse_interact_targets(player_raw.get("interact_targets")),
+            places=_parse_places(player_raw.get("places")),
         ),
         command_table_path=str(raw.get("command_table_path") or "").strip(),
         data_dir=str(raw.get("data_dir") or "").strip(),
@@ -541,3 +544,61 @@ def validate_config(cfg: Config) -> None:
         raise ConfigError("player_client.follow_distance 必须在 1–16 之间")
     if not (5 <= pc.follow_timeout_seconds <= 3600):
         raise ConfigError("player_client.follow_timeout_seconds 必须在 5–3600 之间")
+
+
+def _parse_places(value: Any) -> list[dict[str, Any]]:
+    """Parse G12 registered public places: list of name/coords/range/stay/open_doors."""
+
+    if value is None:
+        return []
+    if not isinstance(value, (list, tuple)):
+        raise ConfigError("player_client.places 必须是地点对象列表")
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in value:
+        if not isinstance(item, dict):
+            raise ConfigError("player_client.places 的每一项必须是对象")
+        name = str(item.get("name") or "").strip()
+        if not name:
+            raise ConfigError("player_client.places 每项必须有 name")
+        if name in seen:
+            raise ConfigError(f"player_client.places 地点重名：{name!r}")
+        seen.add(name)
+        try:
+            x = float(item["x"])
+            y = float(item["y"])
+            z = float(item["z"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ConfigError(f"player_client.places 地点 {name!r} 坐标无效") from exc
+        try:
+            radius = max(1, int(item.get("range", 2)))
+            stay = max(0.0, float(item.get("stay_seconds", 10.0)))
+        except (TypeError, ValueError) as exc:
+            raise ConfigError(f"player_client.places 地点 {name!r} 的 range/stay_seconds 无效") from exc
+        raw_doors = item.get("open_doors") or []
+        if not isinstance(raw_doors, (list, tuple)):
+            raise ConfigError(f"player_client.places 地点 {name!r} 的 open_doors 必须是坐标列表")
+        doors: list[list[int]] = []
+        for d in raw_doors:
+            if isinstance(d, str):
+                parts = [q.strip() for q in d.split(",")]
+            elif isinstance(d, (list, tuple)):
+                parts = list(d)
+            else:
+                raise ConfigError(f"player_client.places 地点 {name!r} 的 open_doors 坐标无效")
+            if len(parts) != 3:
+                raise ConfigError(f"player_client.places 地点 {name!r} 的 open_doors 坐标格式应为 x,y,z")
+            try:
+                doors.append([int(float(q)) for q in parts])
+            except (TypeError, ValueError) as exc:
+                raise ConfigError(f"player_client.places 地点 {name!r} 的 open_doors 坐标无效") from exc
+        out.append({
+            "name": name,
+            "x": x,
+            "y": y,
+            "z": z,
+            "range": radius,
+            "stay_seconds": stay,
+            "open_doors": doors,
+        })
+    return out

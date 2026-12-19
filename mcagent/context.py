@@ -78,7 +78,7 @@ def build_llm_context(
             "mc_character_inventory 看背包与装备；mc_character_sort_inventory 整理背包合并散叠；mc_character_equip 切换主手/穿戴护甲；"
             "mc_character_toss 按明确要求丢弃指定数量物品；mc_character_eat 吃随身食物；"
             "mc_character_interact 操作已授权白名单内的门/按钮/拉杆，未授权会被拒绝；mc_character_shield 举盾格挡（按住再放下，由程序计时）；"
-            "mc_character_follow 跟随指定在线玩家；mc_character_flee 有危险时立即远离；"
+            "mc_character_commission_to_place 去已登记的公开地点（绕障、开授权门、到达后停留，完成后在游戏和 QQ 各报一次，不要重复调用）；mc_character_follow 跟随指定在线玩家；mc_character_flee 有危险时立即远离；"
             "mc_character_stop 立即叫停当前移动/跟随。"
             "一次只能一个改变世界的任务；会等待的任务超时后不要重发（结果未知时也一样），"
             "先用 mc_character_status 核对；做不到或缺少条件时如实说明。"

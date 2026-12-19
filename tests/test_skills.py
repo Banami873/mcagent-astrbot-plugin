@@ -75,6 +75,7 @@ class FakeClient:
         self.turn_result = {"looked_at": {"x": 1, "y": 2, "z": 3}, "yaw_deg": 45}
         self.swim_result = {"result": "arrived", "distance": 0.8}
         self.shield_result = {"shield": "shield", "blocking": True, "hold_ms": 1200, "observed_ms": 1200}
+        self.walk_door_result = {"result": "passed", "passed": True, "door_open": True}
         self.equip_exc = None
 
     async def status(self):
@@ -108,6 +109,12 @@ class FakeClient:
         if isinstance(self.turn_result, Exception):
             raise self.turn_result
         return self.turn_result
+
+    async def walk_through_door(self, x, y, z, to_x, to_y, to_z, **kwargs):
+        self.calls.append(("walk_through_door", x, y, z, to_x, to_y, to_z, kwargs))
+        if isinstance(self.walk_door_result, Exception):
+            raise self.walk_door_result
+        return self.walk_door_result
 
     async def swim(self, x, y, z, **kwargs):
         self.calls.append(("swim", x, y, z, kwargs))
@@ -534,3 +541,85 @@ def test_shield_holds_at_least_one_second_and_reports(env):
     env.client.shield_result = PlayerClientError("no_shield")
     assert "举盾失败" in run(env.skills.shield(1200))
     assert "整数" in run(env.skills.shield("abc"))
+
+
+def _clocked_env(tmp_path, places, statuses, move_result=None):
+    st = StateStore(tmp_path / "commission.sqlite3")
+    clock = {"t": 0.0}
+
+    def mono():
+        return clock["t"]
+
+    async def sleep(seconds):
+        clock["t"] += seconds
+        await asyncio.sleep(0)
+
+    mgr = TaskManager(st, clock=lambda: 1000.0, stop_hook=lambda tid: None)
+    client = FakeClient(status=list(statuses))
+    if move_result is not None:
+        client.move_result = move_result
+    audit = FakeAudit()
+    cfg = make_cfg(places=places)
+    skills = CharacterSkills(client, mgr, config=cfg, audit=audit, sleep=sleep, monotonic=mono)
+    return SimpleNamespace(skills=skills, client=client, mgr=mgr, st=st, audit=audit, clock=clock)
+
+
+STATION = {
+    "name": "松林站", "x": 32.0, "y": 111.0, "z": 0.0,
+    "range": 2, "stay_seconds": 10.0, "open_doors": [[30, 111, 0]],
+}
+
+
+def test_commission_to_place_moves_opens_door_stays_chats_once_and_is_idempotent(tmp_path):
+    statuses = [connected_status(0, 111, 0)] + [connected_status(32, 111, 0)] * 40
+    env = _clocked_env(
+        tmp_path, [STATION], statuses,
+        move_result={"result": "arrived", "elapsed_ms": 1200, "doors_opened": ["30,111,0"]},
+    )
+    res = run(env.skills.commission_to_place("松林站", requester="alice", task_id="t-g12"))
+    assert res["ok"] is True and res["arrived"] is True and res["notify_qq"] is True
+    assert res["stayed_seconds"] >= 10.0
+    assert "松林站" in res["qq_text"]
+    moves = [c for c in env.client.calls if c[0] == "move"]
+    assert len(moves) == 2, "先到门前、再过门后到终点"
+    assert abs(moves[0][1] - 28.6) < 0.05 and moves[0][2] == 111.0 and abs(moves[0][3] - 0.5) < 0.05
+    assert moves[-1][1:4] == (32.0, 111.0, 0.0)
+    assert moves[-1][4]["range_radius"] == 2
+    door_calls = [c for c in env.client.calls if c[0] == "walk_through_door"]
+    assert len(door_calls) == 1
+    assert door_calls[0][1:4] == (30, 111, 0)
+    assert abs(door_calls[0][4] - 32.4) < 0.05 and door_calls[0][5] == 111.0 and abs(door_calls[0][6] - 0.5) < 0.05
+    chats = [c for c in env.client.calls if c[0] == "chat"]
+    assert len(chats) == 1 and "松林站" in chats[0][1]
+
+    # 同号重复提交：不重复移动、不重复发言、不再报 QQ
+    again = run(env.skills.commission_to_place("松林站", requester="alice", task_id="t-g12"))
+    assert again["duplicate"] is True and again["notify_qq"] is False
+    assert len([c for c in env.client.calls if c[0] == "move"]) == 2
+    assert len([c for c in env.client.calls if c[0] == "walk_through_door"]) == 1
+    assert len([c for c in env.client.calls if c[0] == "chat"]) == 1
+    env.st.close()
+
+
+def test_commission_unregistered_place_and_failed_move_never_report(tmp_path):
+    statuses = [connected_status(0, 111, 0)] * 5
+    env = _clocked_env(tmp_path, [STATION], statuses)
+    miss = run(env.skills.commission_to_place("不存在站"))
+    assert miss["ok"] is False and miss["notify_qq"] is False
+    assert "未登记" in miss["message"] and "松林站" in miss["message"]
+
+    env2 = _clocked_env(tmp_path / "x", [STATION], [connected_status(0, 111, 0)] * 5,
+                        move_result={"result": "no_path", "elapsed_ms": 300})
+    bad = run(env2.skills.commission_to_place("松林站", task_id="t-bad"))
+    assert bad["ok"] is False and bad["arrived"] is False and bad["notify_qq"] is False
+    assert len([c for c in env2.client.calls if c[0] == "chat"]) == 0
+    assert "未汇报到达" in bad["message"]
+
+
+def test_commission_leaving_before_stay_ends_is_not_reported(tmp_path):
+    statuses = [connected_status(0, 111, 0), connected_status(32, 111, 0), connected_status(0, 111, 0)]
+    env = _clocked_env(tmp_path, [STATION], statuses)
+    res = run(env.skills.commission_to_place("松林站", task_id="t-left"))
+    assert res["arrived"] is False and res["notify_qq"] is False
+    assert len([c for c in env.client.calls if c[0] == "chat"]) == 0
+    assert "未停留" in res["message"]

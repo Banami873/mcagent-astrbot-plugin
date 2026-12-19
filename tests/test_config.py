@@ -177,3 +177,26 @@ def test_link_mode_default_client_and_validation():
                          "token": TOKEN, "tls": {"enabled": True}})
     with pytest.raises(ConfigError, match="cert_file"):
         load_config(raw, env={})
+
+
+def test_places_parse_registered_public_places():
+    from mcagent.config import _parse_places
+    from mcagent.config import ConfigError
+    import pytest
+
+    parsed = _parse_places([
+        {"name": "松林站", "x": 32, "y": 111, "z": 0, "open_doors": [[30, 111, 0], "31,111,0"]},
+    ])
+    assert parsed == [{
+        "name": "松林站", "x": 32.0, "y": 111.0, "z": 0.0,
+        "range": 2, "stay_seconds": 10.0, "open_doors": [[30, 111, 0], [31, 111, 0]],
+    }]
+    assert _parse_places(None) == []
+    with pytest.raises(ConfigError):
+        _parse_places([{"name": "", "x": 1, "y": 2, "z": 3}])
+    with pytest.raises(ConfigError):
+        _parse_places([{"name": "a", "x": 1, "y": 2, "z": 3}, {"name": "a", "x": 4, "y": 5, "z": 6}])
+    with pytest.raises(ConfigError):
+        _parse_places([{"name": "b", "x": "bad", "y": 2, "z": 3}])
+    with pytest.raises(ConfigError):
+        _parse_places([{"name": "c", "x": 1, "y": 2, "z": 3, "open_doors": [[1, 2]]}])

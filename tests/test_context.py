@@ -80,6 +80,7 @@ def test_embodiment_note_only_when_enabled():
         "mc_character_eat",
         "mc_character_interact",
         "mc_character_shield",
+        "mc_character_commission_to_place",
         "mc_character_follow",
         "mc_character_flee",
         "mc_character_stop",

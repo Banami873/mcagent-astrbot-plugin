@@ -221,6 +221,32 @@ class McagentBodyClient(_LoopbackClient):
     async def turn(self, x: float, y: float, z: float) -> dict[str, Any]:
         return await self._request("POST", "/turn", {"x": float(x), "y": float(y), "z": float(z)})
 
+    async def walk_through_door(
+        self,
+        x: float,
+        y: float,
+        z: float,
+        to_x: float,
+        to_y: float,
+        to_z: float,
+        *,
+        timeout_ms: int = 4000,
+        request_id: str | None = None,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        """Open one authorized door block and walk straight through it to ``(to_x,to_y,to_z)``."""
+        payload: dict[str, Any] = {
+            "x": int(float(x)), "y": int(float(y)), "z": int(float(z)),
+            "to_x": float(to_x), "to_y": float(to_y), "to_z": float(to_z),
+            "timeout_ms": int(timeout_ms),
+        }
+        if request_id:
+            payload["request_id"] = str(request_id)
+        http_timeout = float(timeout) if timeout is not None else max(
+            self.timeout_seconds, int(timeout_ms) / 1000.0 + 5.0
+        )
+        return await self._request("POST", "/walk_through_door", payload, timeout=http_timeout)
+
     async def swim(
         self,
         x: float,
