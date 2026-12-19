@@ -14,7 +14,6 @@
         "description": "监听端口",
         "type": "int",
         "default": 18765,
-        "slider": {"min": 0, "max": 65535, "step": 1},
         "hint": "默认 18765，避开 MineAstr / AstrBotAdapter 常用的 8765。"
       },
       "path": {
@@ -39,21 +38,18 @@
         "description": "心跳间隔（秒）",
         "type": "int",
         "default": 10,
-        "slider": {"min": 1, "max": 300, "step": 1},
         "hint": "WS ping 间隔；连续 3 次无响应判死。"
       },
       "request_timeout_seconds": {
         "description": "请求超时（秒）",
         "type": "int",
         "default": 10,
-        "slider": {"min": 1, "max": 120, "step": 1},
         "hint": "插件发往模组的单次请求超时；写操作超时后结果为“未知”，不会自动重试。"
       },
       "max_frame_bytes": {
         "description": "单帧上限（字节）",
         "type": "int",
         "default": 262144,
-        "slider": {"min": 1024, "max": 1048576, "step": 1024},
         "hint": "默认 256 KiB；超限帧在解析 JSON 前就被拒绝。"
       },
       "tls": {
@@ -97,21 +93,18 @@
         "description": "最大并发连接数",
         "type": "int",
         "default": 8,
-        "slider": {"min": 1, "max": 64, "step": 1},
         "hint": "超过后新连接返回 503。"
       },
       "auth_fail_limit": {
         "description": "认证失败次数上限",
         "type": "int",
         "default": 5,
-        "slider": {"min": 1, "max": 50, "step": 1},
         "hint": "同一 IP 连续失败达到该次数后进入冷却。"
       },
       "auth_fail_cooldown_seconds": {
         "description": "认证失败冷却（秒）",
         "type": "int",
         "default": 60,
-        "slider": {"min": 1, "max": 3600, "step": 1},
         "hint": "冷却期间该 IP 的请求返回 429。"
       },
       "unsafe_allow_plaintext_remote": {
@@ -130,13 +123,17 @@
       "llm": {
         "description": "LLM 适配器 ID 列表",
         "type": "list",
-        "default": ["default"],
+        "default": [
+          "default"
+        ],
         "hint": "走正常对话管线、可调用本插件工具的适配器实例 ID（AstrBot 平台管理里看到的实例 ID）。"
       },
       "ops": {
         "description": "ops 适配器 ID 列表",
         "type": "list",
-        "default": ["QQ_NapCat"],
+        "default": [
+          "QQ_NapCat"
+        ],
         "hint": "只处理审批码、桥接、管理指令的适配器实例 ID。与 llm 不能重叠。"
       },
       "unknown_adapter": {
@@ -155,21 +152,18 @@
         "description": "审批有效期（秒）",
         "type": "int",
         "default": 60,
-        "slider": {"min": 10, "max": 300, "step": 5},
         "hint": "超时自动作废。"
       },
       "code_length": {
         "description": "验证码长度",
         "type": "int",
         "default": 8,
-        "slider": {"min": 8, "max": 12, "step": 1},
         "hint": "Crockford Base32 字符集（去掉 I/L/O/U）。"
       },
       "max_attempts": {
         "description": "最多错误尝试次数",
         "type": "int",
         "default": 3,
-        "slider": {"min": 1, "max": 10, "step": 1},
         "hint": "超过后审批作废。"
       },
       "one_pending_per_admin": {
@@ -213,7 +207,6 @@
         "description": "超时（秒）",
         "type": "int",
         "default": 5,
-        "slider": {"min": 1, "max": 60, "step": 1},
         "hint": "超时按不可用处理。"
       }
     }
@@ -226,7 +219,6 @@
         "description": "聊天最大长度",
         "type": "int",
         "default": 256,
-        "slider": {"min": 16, "max": 2000, "step": 1},
         "hint": "超长截断。"
       },
       "qq_to_mc_rate": {
@@ -245,14 +237,12 @@
         "description": "事件队列上限",
         "type": "int",
         "default": 1000,
-        "slider": {"min": 10, "max": 10000, "step": 10},
         "hint": "预留背压参数。"
       },
       "max_inflight_requests": {
         "description": "并发请求上限",
         "type": "int",
         "default": 8,
-        "slider": {"min": 1, "max": 64, "step": 1},
         "hint": "预留背压参数。"
       }
     }
@@ -349,7 +339,6 @@
         "description": "保留天数",
         "type": "int",
         "default": 30,
-        "slider": {"min": 1, "max": 365, "step": 1},
         "hint": "超过天数的审计文件在启动时清理。"
       }
     }
