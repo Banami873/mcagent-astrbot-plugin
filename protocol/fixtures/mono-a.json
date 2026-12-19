@@ -15,6 +15,13 @@
       "raw": "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"event\":\"privacy.grant\",\"event_id\":12,\"ts\":1790000000000,\"data\":{\"adapter_id\":\"ops-1\",\"user_id\":\"ops-openid-alex\",\"item_ref\":\"alex:depart_time\",\"audience_kind\":\"qq_group\",\"audience_id\":\"group-1\"}}}",
       "kind": "event",
       "private": true
+    },
+    {
+      "name": "admin.request",
+      "capability": "admin.request@1",
+      "raw": "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"event\":\"admin.request\",\"event_id\":13,\"ts\":1790000000000,\"data\":{\"request_id\":\"a1b2c3d4e5f6\",\"actor\":\"Mod\",\"role\":\"admin\",\"tier\":\"T2\",\"command\":\"kick Steve\",\"created_at\":1790000000000}}}",
+      "kind": "event",
+      "private": true
     }
   ],
   "requests": [

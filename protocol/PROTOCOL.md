@@ -342,6 +342,7 @@
 | `privacy.grant` | 模组 → 插件（私有事件） | `privacy.grant@1` | MC 内逐项授权的私有事件，`data: {adapter_id, user_id, item_ref, audience_kind, audience_id}`；不得复用公屏广播。 |
 | `approval.prompt` | 插件 → 模组 | `approval.mc@1` | 仅向服主私发审批提示：`params: {request_id, text}`；请求号与 QQ 端相同。 |
 | `approval.reply` | 模组 → 插件（私有事件） | `approval.mc@1` | 服主在 MC 内批准/拒绝：`data: {request_id, decision, actor}`；发令角色由服务端提供，插件核验后进入同一审批记录。 |
+| `admin.request` | 模组 → 插件（私有事件） | `admin.request@1` | 被 `PlayerCommandGate` 在生效前拦截的真人直输敏感命令（其他管理员或 mono）：`data: {request_id, actor, role, tier, command, created_at}`；原执行已取消，批准后由插件以 `command.exec` 单次执行，不重放原输入。 |
 
 通用规则：
 
