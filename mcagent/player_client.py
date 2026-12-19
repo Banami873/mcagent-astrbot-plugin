@@ -192,6 +192,7 @@ class McagentBodyClient(_LoopbackClient):
         timeout_ms: int = 20000,
         request_id: str | None = None,
         timeout: float | None = None,
+        sneak: bool = False,
     ) -> dict[str, Any]:
         """Ask the sidecar to path-find to ``(x, y, z)``.
 
@@ -210,10 +211,41 @@ class McagentBodyClient(_LoopbackClient):
         }
         if request_id:
             payload["request_id"] = str(request_id)
+        if sneak:
+            payload["sneak"] = True
         http_timeout = float(timeout) if timeout is not None else max(
             self.timeout_seconds, int(timeout_ms) / 1000.0 + 5.0
         )
         return await self._request("POST", "/move", payload, timeout=http_timeout)
+
+    async def turn(self, x: float, y: float, z: float) -> dict[str, Any]:
+        return await self._request("POST", "/turn", {"x": float(x), "y": float(y), "z": float(z)})
+
+    async def swim(
+        self,
+        x: float,
+        y: float,
+        z: float,
+        *,
+        range_radius: int = 1,
+        timeout_ms: int = 20000,
+        request_id: str | None = None,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        """Ask the sidecar to swim to ``(x, y, z)`` with deterministic controls."""
+        payload: dict[str, Any] = {
+            "x": float(x),
+            "y": float(y),
+            "z": float(z),
+            "range": int(range_radius),
+            "timeout_ms": int(timeout_ms),
+        }
+        if request_id:
+            payload["request_id"] = str(request_id)
+        http_timeout = float(timeout) if timeout is not None else max(
+            self.timeout_seconds, int(timeout_ms) / 1000.0 + 5.0
+        )
+        return await self._request("POST", "/swim", payload, timeout=http_timeout)
 
     async def stop(self, request_id: str | None = None) -> dict[str, Any]:
         payload: dict[str, Any] = {}

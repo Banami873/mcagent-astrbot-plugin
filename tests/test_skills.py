@@ -72,6 +72,8 @@ class FakeClient:
                 "total_count": 70,
             },
         }
+        self.turn_result = {"looked_at": {"x": 1, "y": 2, "z": 3}, "yaw_deg": 45}
+        self.swim_result = {"result": "arrived", "distance": 0.8}
         self.equip_exc = None
 
     async def status(self):
@@ -99,6 +101,18 @@ class FakeClient:
         if isinstance(self.sort_result, Exception):
             raise self.sort_result
         return self.sort_result
+
+    async def turn(self, x, y, z):
+        self.calls.append(("turn", x, y, z))
+        if isinstance(self.turn_result, Exception):
+            raise self.turn_result
+        return self.turn_result
+
+    async def swim(self, x, y, z, **kwargs):
+        self.calls.append(("swim", x, y, z, kwargs))
+        if isinstance(self.swim_result, Exception):
+            raise self.swim_result
+        return self.swim_result
 
     async def equip(self, item, destination="hand"):
         self.calls.append(("equip", item, destination))
@@ -467,3 +481,35 @@ def test_interact_allowed_only_for_whitelisted_coords(tmp_path):
     assert "不在授权交互白名单" in denied
     assert len(client.calls) == 1
     st.close()
+
+
+def test_turn_reports_yaw_and_validates(env):
+    env.client.turn_result = {"looked_at": {"x": 5, "y": 111, "z": 5}, "yaw_deg": -90}
+    out = run(env.skills.turn(5, 111, 5))
+    assert "已转向" in out and "-90" in out
+    assert env.client.calls[-1] == ("turn", 5.0, 111.0, 5.0)
+    assert "坐标无效" in run(env.skills.turn("x", 1, 1))
+    env.client.turn_result = PlayerClientError("not_connected")
+    assert "转向失败" in run(env.skills.turn(1, 1, 1))
+
+
+def test_go_sneak_flag_is_passed_to_backend(env):
+    out = run(env.skills.go(1, 111, 1, sneak=True))
+    assert "已到达" in out
+    move_call = [c for c in env.client.calls if c[0] == "move"][-1]
+    assert move_call[4]["sneak"] is True
+
+
+def test_swim_reports_arrival_timeout_and_errors(env):
+    out = run(env.skills.swim(6, 111, 12))
+    assert "已游到" in out and "0.8" in out
+    call = env.client.calls[-1]
+    assert call[0] == "swim" and call[1:4] == (6.0, 111.0, 12.0)
+    env.client.swim_result = {"result": "timeout", "distance": 3.0}
+    assert "超时" in run(env.skills.swim(6, 111, 12))
+    env.client.swim_result = PlayerClientTimeout("slow")
+    assert "结果未知" in run(env.skills.swim(6, 111, 12))
+    env.client.swim_result = PlayerClientError("not_connected")
+    assert "游泳失败" in run(env.skills.swim(6, 111, 12))
+    env.client.swim_result = {"result": "arrived", "distance": 0.8}
+    assert "坐标无效" in run(env.skills.swim("x", 1, 1))

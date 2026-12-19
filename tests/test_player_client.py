@@ -226,7 +226,7 @@ def test_body_client_uses_only_whitelist_routes_and_payloads():
         # 白名单只含已实现路由（Phase 2 + L1 首批 inventory/equip/toss/eat/interact + follow/flee）；
         # 不冒称 /nav、/command、/host、截图等尚未实现的能力可用
         public = {name for name in dir(McagentBodyClient) if not name.startswith("_")}
-        assert public == {"health", "status", "chat", "move", "stop", "inventory", "sort_inventory", "equip", "toss", "eat", "interact", "follow", "flee"}
+        assert public == {"health", "status", "chat", "move", "stop", "turn", "swim", "inventory", "sort_inventory", "equip", "toss", "eat", "interact", "follow", "flee"}
     finally:
         srv.close()
 
@@ -269,6 +269,7 @@ def test_body_l1_client_routes_and_payloads():
     srv = _Server(handler)
     try:
         client = McagentBodyClient(f"http://127.0.0.1:{srv.port}")
+        assert asyncio.run(client.turn(1.0, 64.0, -3.0))["path"] == "/turn"
         assert asyncio.run(client.inventory())["path"] == "/inventory"
         assert asyncio.run(client.sort_inventory())["path"] == "/sort"
         asyncio.run(client.equip("iron_pickaxe", "hand"))
@@ -277,14 +278,17 @@ def test_body_l1_client_routes_and_payloads():
         asyncio.run(client.eat("bread"))
         asyncio.run(client.eat())
         asyncio.run(client.interact(1.2, 64, -3))
-        assert srv.calls[0] == ("GET", "/inventory", None)
-        assert srv.calls[1] == ("POST", "/sort", {})
-        assert srv.calls[2] == ("POST", "/equip", {"item": "iron_pickaxe", "destination": "hand"})
-        assert srv.calls[4] == ("POST", "/toss", {"item": "cobblestone", "count": 2})
-        assert srv.calls[5] == ("POST", "/eat", {"item": "bread"})
-        assert srv.calls[6] == ("POST", "/eat", {})
-        assert srv.calls[7] == ("POST", "/interact", {"x": 1.2, "y": 64.0, "z": -3.0})
-        assert srv.calls[3] == ("POST", "/equip", {"item": "iron_helmet", "destination": "head"})
+        assert asyncio.run(client.swim(3.0, 64.0, 1.0))["path"] == "/swim"
+        assert srv.calls[0] == ("POST", "/turn", {"x": 1.0, "y": 64.0, "z": -3.0})
+        assert srv.calls[1] == ("GET", "/inventory", None)
+        assert srv.calls[2] == ("POST", "/sort", {})
+        assert srv.calls[3] == ("POST", "/equip", {"item": "iron_pickaxe", "destination": "hand"})
+        assert srv.calls[4] == ("POST", "/equip", {"item": "iron_helmet", "destination": "head"})
+        assert srv.calls[5] == ("POST", "/toss", {"item": "cobblestone", "count": 2})
+        assert srv.calls[6] == ("POST", "/eat", {"item": "bread"})
+        assert srv.calls[7] == ("POST", "/eat", {})
+        assert srv.calls[8] == ("POST", "/interact", {"x": 1.2, "y": 64.0, "z": -3.0})
+        assert srv.calls[9] == ("POST", "/swim", {"x": 3.0, "y": 64.0, "z": 1.0, "range": 1, "timeout_ms": 20000})
     finally:
         srv.close()
 

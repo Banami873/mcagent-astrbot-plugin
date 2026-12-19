@@ -34,6 +34,8 @@ SKILL_VERSIONS = {
     "say": "character.say@1",
     "move": "character.move@1",
     "stop": "character.stop@1",
+    "turn": "character.turn@1",
+    "swim": "character.swim@1",
     "inventory": "character.inventory@1",
     "sort_inventory": "character.inventory.sort@1",
     "equip": "character.equip@1",
@@ -258,6 +260,7 @@ class CharacterSkills:
         range_radius: int = 1,
         task_id: str | None = None,
         timeout_ms: int | None = None,
+        sneak: bool = False,
     ) -> str:
         try:
             tx, ty, tz = float(x), float(y), float(z)
@@ -265,7 +268,7 @@ class CharacterSkills:
             return "拒绝：坐标无效"
         radius = max(1, int(range_radius or 1))
         tid = str(task_id or f"char-go-{uuid.uuid4().hex[:8]}").strip()
-        goal = f"move_to({tx:g},{ty:g},{tz:g},range={radius})"
+        goal = f"move_to({tx:g},{ty:g},{tz:g},range={radius}{',sneak' if sneak else ''})"
         existing = self.tasks.get(tid)
         if existing is not None:
             if existing["goal"] != goal:
@@ -303,9 +306,11 @@ class CharacterSkills:
         wait_ms = int(timeout_ms) if timeout_ms is not None else int(
             float(getattr(pc, "nav_timeout_seconds", 65.0)) * 1000
         )
-        self._audit({"kind": "character.move.started", "task_id": tid, "target": [tx, ty, tz], "range": radius})
+        self._audit({"kind": "character.move.started", "task_id": tid, "target": [tx, ty, tz], "range": radius, "sneak": bool(sneak)})
         try:
-            result = await self.client.move(tx, ty, tz, range_radius=radius, timeout_ms=wait_ms, request_id=tid)
+            result = await self.client.move(
+                tx, ty, tz, range_radius=radius, timeout_ms=wait_ms, request_id=tid, sneak=bool(sneak)
+            )
         except PlayerClientTimeout:
             self._audit({"kind": "character.move.unknown", "task_id": tid, "reason": "timeout"})
             return await self._timeout_result(tid, (tx, ty, tz), radius)
@@ -579,6 +584,69 @@ class CharacterSkills:
         if outcome == "hazard":
             return "避险途中危险监测再次触发，已立即停下"
         return f"已向远离危险方向移动，但未到达目标位置（{outcome or '未知'}）"
+
+    async def turn(self, x: float, y: float, z: float) -> str:
+        """G06 转向：让角色真实转向并看向指定点；只改朝向，不移动。"""
+        try:
+            tx, ty, tz = float(x), float(y), float(z)
+        except (TypeError, ValueError):
+            return "拒绝：坐标无效"
+        try:
+            result = await self.client.turn(tx, ty, tz)
+        except PlayerClientTimeout:
+            return "转向超时，朝向未知，请用角色状态核对"
+        except PlayerClientError as exc:
+            return f"转向失败：{exc}"
+        yaw = result.get("yaw_deg") if isinstance(result, dict) else None
+        self._audit({"kind": "character.turn", "target": [tx, ty, tz], "yaw_deg": yaw})
+        if yaw is not None:
+            return f"已转向 ({tx:g},{ty:g},{tz:g})，当前朝向角 {yaw}°"
+        return f"已转向 ({tx:g},{ty:g},{tz:g})"
+
+    async def swim(
+        self,
+        x: float,
+        y: float,
+        z: float,
+        *,
+        range_radius: int = 1,
+        task_id: str | None = None,
+        timeout_ms: int | None = None,
+    ) -> str:
+        """G06 游泳：脚本确定性游到目标点附近（不挖、不放、不传送）。"""
+        try:
+            tx, ty, tz = float(x), float(y), float(z)
+        except (TypeError, ValueError):
+            return "拒绝：坐标无效"
+        radius = max(1, int(range_radius or 1))
+        tid = str(task_id or f"char-swim-{uuid.uuid4().hex[:8]}").strip()
+        pc = self.config.player_client
+        wait_ms = int(timeout_ms) if timeout_ms is not None else int(
+            float(getattr(pc, "nav_timeout_seconds", 65.0)) * 1000
+        )
+        self._audit({"kind": "character.swim.started", "task_id": tid, "target": [tx, ty, tz], "range": radius})
+        try:
+            result = await self.client.swim(
+                tx, ty, tz, range_radius=radius, timeout_ms=wait_ms, request_id=tid
+            )
+        except PlayerClientTimeout:
+            self._audit({"kind": "character.swim.unknown", "task_id": tid, "reason": "timeout"})
+            return "游泳超时，结果未知，请用角色状态核对位置后再决定是否重试"
+        except PlayerClientError as exc:
+            self._audit({"kind": "character.swim.failed", "task_id": tid, "reason": str(exc)})
+            return f"游泳失败：{exc}"
+        outcome = str(result.get("result") or "") if isinstance(result, dict) else ""
+        if outcome == "arrived":
+            self._audit({"kind": "character.swim.arrived", "task_id": tid})
+            dist = result.get("distance") if isinstance(result, dict) else None
+            if dist is not None:
+                return f"已游到 ({tx:g},{ty:g},{tz:g}) 附近（距离 {dist} 格）"
+            return f"已游到 ({tx:g},{ty:g},{tz:g}) 附近"
+        if outcome == "stopped":
+            return "游泳已停止"
+        if outcome == "timeout":
+            return "游泳超时，未能到达，请用角色状态核对位置"
+        return f"游泳未到达：{outcome or '未知'}"
 
     def stop(self, task_id: str | None = None) -> str:
         task = self.tasks.get(task_id) if task_id else self.tasks.active_task()

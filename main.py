@@ -1167,17 +1167,19 @@ class MCAgentPlugin(Star):
         y: float = 0.0,
         z: float = 0.0,
         range_radius: int = 1,
+        sneak: bool = False,
     ) -> str:
         """让你自己在游戏里的角色走到指定坐标附近（自动寻路，绕障，不挖不放不传送）。
 
         一次只能一个改变世界的任务；调用会等到到达、失败或超时。超时后不要重发，
-        先用 mc_character_status 核对位置。
+        先用 mc_character_status 核对位置。需要潜行过去时设 sneak=true。
 
         Args:
             x(number): 目标 X 坐标
             y(number): 目标 Y 坐标
             z(number): 目标 Z 坐标
             range_radius(number): 允许的到达半径（格，默认 1）
+            sneak(boolean): 是否全程潜行（默认否）
         """
         actor, err = self._authorize_tool(event)
         if actor is None:
@@ -1186,8 +1188,52 @@ class MCAgentPlugin(Star):
             return "角色控制未启用"
         requester = str(actor.user_id or event.get_sender_id() or "")
         return _clean(
-            await self.skills.go(x, y, z, requester=requester, range_radius=int(range_radius or 1))
+            await self.skills.go(
+                x, y, z, requester=requester, range_radius=int(range_radius or 1), sneak=bool(sneak)
+            )
         )
+
+    @filter.llm_tool(name="mc_character_turn")
+    async def mc_character_turn(
+        self, event: AstrMessageEvent, x: float = 0.0, y: float = 0.0, z: float = 0.0
+    ) -> str:
+        """让角色原地转向并看向指定坐标点（只改变朝向，不移动角色）。
+
+        Args:
+            x(number): 目标点 X 坐标
+            y(number): 目标点 Y 坐标
+            z(number): 目标点 Z 坐标
+        """
+        actor, err = self._authorize_tool(event)
+        if actor is None:
+            return err
+        if self.skills is None:
+            return "角色控制未启用"
+        return _clean(await self.skills.turn(x, y, z))
+
+    @filter.llm_tool(name="mc_character_swim")
+    async def mc_character_swim(
+        self,
+        event: AstrMessageEvent,
+        x: float = 0.0,
+        y: float = 0.0,
+        z: float = 0.0,
+        timeout_ms: int = 0,
+    ) -> str:
+        """让角色以确定性脚本游过水面，到达指定坐标附近（不挖不放不传送）。
+
+        Args:
+            x(number): 目标 X 坐标
+            y(number): 目标 Y 坐标
+            z(number): 目标 Z 坐标
+            timeout_ms(number): 可选超时毫秒，0 表示默认
+        """
+        actor, err = self._authorize_tool(event)
+        if actor is None:
+            return err
+        if self.skills is None:
+            return "角色控制未启用"
+        return _clean(await self.skills.swim(x, y, z, timeout_ms=timeout_ms or None))
 
     @filter.llm_tool(name="mc_character_inventory")
     async def mc_character_inventory(self, event: AstrMessageEvent) -> str:

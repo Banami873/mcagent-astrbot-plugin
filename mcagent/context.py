@@ -74,7 +74,7 @@ def build_llm_context(
             "动作由程序执行和核对，你只负责决定做什么并如实转述结果。"
             "mc_character_status 看是否在线/坐标/生命/饥饿/是否在移动；"
             "mc_character_say 用角色身份在游戏公屏发言；"
-            "mc_character_go 走到坐标附近（自动寻路绕障，不挖不放不传送）；"
+            "mc_character_go 走到坐标附近（自动寻路绕障，不挖不放不传送，可设 sneak 潜行）；mc_character_turn 原地转向看向某点；mc_character_swim 游过水面到坐标附近（脚本闭环控制，不挖不放）；"
             "mc_character_inventory 看背包与装备；mc_character_sort_inventory 整理背包合并散叠；mc_character_equip 切换主手/穿戴护甲；"
             "mc_character_toss 按明确要求丢弃指定数量物品；mc_character_eat 吃随身食物；"
             "mc_character_interact 操作已授权白名单内的门/按钮/拉杆，未授权会被拒绝；"
