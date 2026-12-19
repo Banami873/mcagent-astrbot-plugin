@@ -1,0 +1,181 @@
+"""Single player-task state machine (G01 / G08 / G12).
+
+Only one world-changing task may be active at a time (no hidden queue).
+Repeated submissions with the same task id are idempotent; the same id with a
+different goal is rejected. Stopped tasks never auto-resume. A write action
+whose receipt is lost becomes ``unknown_result`` and can only be resolved by
+verification, never by re-sending blindly.
+"""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass
+from typing import Any, Callable
+
+ACTIVE_STATUSES = ("pending", "running", "paused", "unknown_result")
+FINAL_STATUSES = ("completed", "stopped", "rejected", "missing_skill", "failed")
+
+
+@dataclass(frozen=True)
+class TaskResult:
+    ok: bool
+    created: bool
+    task: dict[str, Any] | None
+    message: str = ""
+
+
+class TaskManager:
+    def __init__(self, state, clock: Callable[[], float] = time.time):
+        self.state = state
+        self.clock = clock
+
+    # ------------------------------------------------------------------ queries
+    def get(self, task_id: str) -> dict[str, Any] | None:
+        rows = self.state.query("SELECT * FROM task WHERE task_id=?", (task_id,))
+        return dict(rows[0]) if rows else None
+
+    def list_tasks(self) -> list[dict[str, Any]]:
+        return [dict(r) for r in self.state.query("SELECT * FROM task ORDER BY created_at, task_id")]
+
+    def active_task(self) -> dict[str, Any] | None:
+        rows = self.state.query(
+            "SELECT * FROM task WHERE status IN ('pending','running','paused','unknown_result') LIMIT 1"
+        )
+        return dict(rows[0]) if rows else None
+
+    # ------------------------------------------------------------------ mutations
+    def submit(
+        self,
+        *,
+        task_id: str,
+        source: str,
+        requester: str,
+        goal: str,
+        world: str = "",
+        dimension: str = "",
+        action_scope: str = "",
+        quantity: int = 1,
+        evidence_ref: str = "",
+    ) -> TaskResult:
+        tid = str(task_id or "").strip()
+        text_goal = str(goal or "").strip()
+        if not tid or not text_goal:
+            return TaskResult(False, False, None, "缺少任务号或目标")
+        if source not in {"user", "autonomous"}:
+            return TaskResult(False, False, None, "来源必须是 user 或 autonomous")
+        existing = self.get(tid)
+        if existing is not None:
+            if existing["goal"] != text_goal:
+                return TaskResult(False, False, existing, "同号不同目标，拒绝")
+            return TaskResult(True, False, existing, "已存在相同任务")
+        if self.active_task() is not None:
+            return TaskResult(False, False, None, "正在执行其他任务")
+        now = self.clock()
+        with self.state.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO task(task_id, source, requester, world, dimension, goal, action_scope,
+                                 quantity, status, remaining_count, evidence_ref, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?)
+                """,
+                (tid, source, requester, world, dimension, text_goal, action_scope,
+                 int(quantity), int(quantity), evidence_ref, now, now),
+            )
+        return TaskResult(True, True, self.get(tid), "已创建")
+
+    def _update(self, task_id: str, only_from: tuple[str, ...], **fields) -> TaskResult:
+        task = self.get(task_id)
+        if task is None:
+            return TaskResult(False, False, None, "任务不存在")
+        if task["status"] not in only_from:
+            return TaskResult(False, False, task, f"当前状态 {task['status']} 不允许该操作")
+        if "status" in fields and fields["status"] in ACTIVE_STATUSES and fields["status"] != "running":
+            pass
+        fields["updated_at"] = self.clock()
+        cols = ", ".join(f"{k}=?" for k in fields)
+        with self.state.transaction() as conn:
+            cur = conn.execute(
+                f"UPDATE task SET {cols} WHERE task_id=? AND status=?",
+                (*fields.values(), task_id, task["status"]),
+            )
+            if cur.rowcount != 1:
+                return TaskResult(False, False, self.get(task_id), "状态已变化")
+        return TaskResult(True, False, self.get(task_id), "")
+
+    def start(self, task_id: str, *, skill_version: str) -> TaskResult:
+        task = self.get(task_id)
+        if task is None:
+            return TaskResult(False, False, None, "任务不存在")
+        if task["status"] != "pending":
+            return TaskResult(False, False, task, f"任务状态 {task['status']} 不能开始")
+        other = self.active_task()
+        if other is not None and other["task_id"] != task_id:
+            return TaskResult(False, False, task, "正在执行其他任务")
+        return self._update(task_id, ("pending",), status="running", skill_version=skill_version)
+
+    def reject(self, task_id: str, reason: str) -> TaskResult:
+        return self._update(task_id, ("pending",), status="rejected", reason=reason)
+
+    def missing_skill(self, task_id: str, needed: str) -> TaskResult:
+        return self._update(task_id, ("pending",), status="missing_skill", reason=f"缺少技能：{needed}")
+
+    def pause(self, task_id: str, reason: str) -> TaskResult:
+        return self._update(task_id, ("running",), status="paused", reason=reason)
+
+    def resume(self, task_id: str, *, allowed: bool) -> TaskResult:
+        task = self.get(task_id)
+        if task is None:
+            return TaskResult(False, False, None, "任务不存在")
+        if task["status"] != "paused":
+            return TaskResult(False, False, task, "只有暂停的任务可以继续")
+        if not allowed:
+            return TaskResult(False, False, task, "复核未通过，保持暂停")
+        return self._update(task_id, ("paused",), status="running", reason="")
+
+    def stop(self, task_id: str) -> TaskResult:
+        return self._update(task_id, ACTIVE_STATUSES, status="stopped", stop_requested=1)
+
+    def mark_step(self, task_id: str, step: str, *, intent_emitted: bool = False) -> TaskResult:
+        fields: dict[str, Any] = {"last_verified_step": step}
+        if intent_emitted:
+            fields["intent_emitted"] = 1
+        return self._update(task_id, ("running",), **fields)
+
+    def mark_unknown(self, task_id: str, reason: str) -> TaskResult:
+        task = self.get(task_id)
+        if task is None:
+            return TaskResult(False, False, None, "任务不存在")
+        if task["status"] != "running" or not int(task.get("intent_emitted") or 0):
+            return TaskResult(False, False, task, "只有已发出写动作意图的任务才能标记结果未知")
+        return self._update(task_id, ("running",), status="unknown_result", reason=reason)
+
+    def resolve_unknown(self, task_id: str, *, verified: str) -> TaskResult:
+        task = self.get(task_id)
+        if task is None:
+            return TaskResult(False, False, None, "任务不存在")
+        if task["status"] != "unknown_result":
+            return TaskResult(False, False, task, "任务不处于结果未知状态")
+        if verified == "already_done":
+            return self._update(
+                task_id, ("unknown_result",), status="completed",
+                completed_count=task["quantity"], remaining_count=0, reason="核对确认已完成",
+            )
+        if verified == "not_done":
+            return self._update(
+                task_id, ("unknown_result",), status="paused", reason="核对确认未完成，需重新复核"
+            )
+        return TaskResult(False, False, task, "核对结果只能是 already_done 或 not_done")
+
+    def complete(self, task_id: str, *, completed: int, remaining: int) -> TaskResult:
+        task = self.get(task_id)
+        if task is None:
+            return TaskResult(False, False, None, "任务不存在")
+        if task["status"] == "unknown_result":
+            return TaskResult(False, False, task, "结果未知的任务必须先核对")
+        if completed < 0 or remaining < 0:
+            return TaskResult(False, False, task, "数量不能为负")
+        return self._update(
+            task_id, ("running",), status="completed",
+            completed_count=int(completed), remaining_count=int(remaining),
+        )
