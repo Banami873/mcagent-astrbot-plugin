@@ -110,6 +110,12 @@ def test_admins_json_string_supported():
     assert cfg.admins[0].identities == [{"adapter_id": "ops-1", "user_id": "u1"}]
 
 
+def test_owner_name_loaded():
+    cfg = load_config(make_raw(owner_name="owner"), env={})
+    assert cfg.owner_name == "owner"
+    assert load_config(make_raw(), env={}).owner_name == ""
+
+
 def test_conf_schema_defaults_load():
     import json
     from pathlib import Path

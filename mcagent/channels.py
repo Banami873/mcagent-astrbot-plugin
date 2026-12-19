@@ -22,10 +22,15 @@ class QQPrivateApprovalChannel:
 
     async def deliver(self, pending: Pending, code: str) -> bool:
         adapter_id, user_id = pending.admin_identity
+        if not adapter_id or not user_id:
+            # 服主未绑定 ops QQ 身份：QQ 通道不可用，交给 MC 内审批通道
+            return False
         ttl = max(1, int(pending.expires_at - pending.created_at))
+        requester = f"申请人：{pending.requester}\n" if pending.requester else ""
         text = (
             "【MC Agent 审批】\n"
             f"请求：{pending.command}\n"
+            f"{requester}"
             f"验证码：{format_code(code)}\n"
             f"{ttl} 秒内回复本验证码确认；回复其他内容或超时都会作废。\n"
             "请勿把验证码转发给任何人。"
@@ -46,8 +51,9 @@ class MCPrivateApprovalChannel:
 
     async def deliver(self, pending: Pending, code: str) -> bool:
         ttl = max(1, int(pending.expires_at - pending.created_at))
+        requester = f"（申请人 {pending.requester}）" if pending.requester else ""
         text = (
-            f"【MC Agent 审批】申请 {pending.request_id}：{pending.command}；"
+            f"【MC Agent 审批】申请 {pending.request_id}：{pending.command}{requester}；"
             f"对象/参数 hash {pending.target_hash[:12] or '-'}；{ttl} 秒内有效。"
             "服主可用 /mc approve <申请号> 或 /mc reject <申请号> 处理。"
         )

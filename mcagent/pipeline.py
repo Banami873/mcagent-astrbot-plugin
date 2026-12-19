@@ -120,8 +120,13 @@ class PolicyEngine:
     def _need_approval(self, actor, cls, server_id, base, reason, ai_info, finish) -> Decision:
         if not self.config.features.approval:
             return finish("deny", "审批功能已关闭", cls.tier, cls, ai=ai_info)
-        ops_identity = self.identity.ops_identity(actor.name)
-        if ops_identity is None:
+        # 配置了 owner_name 时，唯一审批人是服主，发起人只记入 requester；
+        # 未配置时保留旧行为（由申请人自己的 ops 身份审批），兼容既有部署与测试。
+        owner_name = (self.config.owner_name or "").strip()
+        approver_name = owner_name or actor.name
+        requester = actor.name if owner_name else ""
+        ops_identity = self.identity.ops_identity(approver_name)
+        if ops_identity is None and not owner_name:
             return finish(
                 "deny",
                 "管理员尚未绑定 ops 适配器身份，无法私聊发送验证码（fail-closed）",
@@ -130,11 +135,13 @@ class PolicyEngine:
                 ai=ai_info,
             )
         pending, code = self.approval.create(
-            admin_name=actor.name,
-            ops_identity=ops_identity,
+            admin_name=approver_name,
+            # 服主未绑定 QQ 身份时只走 MC 内审批通道，身份留空使 QQ 通道投递失败。
+            ops_identity=ops_identity or ("", ""),
             server_id=server_id,
             command=cls.canonical,
             tier=cls.tier or "T2",
+            requester=requester,
         )
         self.audit.write(
             {
@@ -144,6 +151,8 @@ class PolicyEngine:
                 "tier": cls.tier,
                 "command": cls.canonical,
                 "expires_in": self.config.approval.ttl_seconds,
+                "approver": approver_name,
+                "requester": requester,
             }
         )
         return finish("need_approval", reason, cls.tier, cls, pending, code, ai_info)

@@ -141,6 +141,8 @@ class Config:
     features: FeaturesConfig = field(default_factory=FeaturesConfig)
     bridge: BridgeConfig = field(default_factory=BridgeConfig)
     admins: list[AdminConfig] = field(default_factory=list)
+    # 唯一审批人（服主）：填入 admins 中服主条目的 name；配置后所有 T2 审批只归该服主。
+    owner_name: str = ""
     audit: AuditConfig = field(default_factory=AuditConfig)
     budget: BudgetConfig = field(default_factory=BudgetConfig)
     command_table_path: str = ""
@@ -328,6 +330,7 @@ def load_config(raw: Mapping[str, Any] | None, env: Mapping[str, str] | None = N
         ),
         command_table_path=str(raw.get("command_table_path") or "").strip(),
         data_dir=str(raw.get("data_dir") or "").strip(),
+        owner_name=str(raw.get("owner_name") or "").strip(),
     )
 
     cfg.admins = _parse_admins(raw.get("admins"))

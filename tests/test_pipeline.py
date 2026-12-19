@@ -132,3 +132,89 @@ async def test_audit_contains_no_code_or_token(tmp_path):
     lines = [json.loads(line) for line in content.splitlines()]
     assert any(line.get("kind") == "policy.decision" and line.get("decision") == "need_approval" for line in lines)
     assert any(line.get("kind") == "approval.created" for line in lines)
+
+
+def _two_admins_raw(**overrides):
+    return make_raw(
+        admins=[
+            {
+                "name": "owner",
+                "mc_name": "Steve",
+                "identities": [
+                    {"adapter_id": "llm-1", "user_id": "llm-openid-owner"},
+                    {"adapter_id": "ops-1", "user_id": "ops-openid-owner"},
+                ],
+            },
+            {
+                "name": "Mod",
+                "mc_name": "Mod",
+                "identities": [
+                    {"adapter_id": "llm-1", "user_id": "llm-openid-mod"},
+                    {"adapter_id": "ops-1", "user_id": "ops-openid-mod"},
+                ],
+            },
+        ],
+        owner_name="owner",
+        **overrides,
+    )
+
+
+async def test_owner_is_the_only_approver_for_other_admins(tmp_path):
+    _, identity, engine, _ = build(tmp_path, **_two_admins_raw())
+    mod = identity.resolve("llm-1", "llm-openid-mod")
+    d = await engine.evaluate(mod, "/op Steve", "mc-main")
+    assert d.action == "need_approval" and d.pending is not None
+    assert mod.name == "Mod" and mod.role == "admin"
+    assert d.pending.admin_name == "owner"
+    assert d.pending.admin_identity == ("ops-1", "ops-openid-owner")
+    assert d.pending.requester == "Mod"
+
+
+async def test_owner_without_qq_identity_still_creates_pending_for_mc_channel(tmp_path):
+    raw = make_raw(
+        owner_name="owner",
+        admins=[
+            {
+                "name": "owner",
+                "mc_name": "Steve",
+                "identities": [{"adapter_id": "llm-1", "user_id": "llm-openid-owner"}],
+            },
+            {
+                "name": "Mod",
+                "mc_name": "Mod",
+                "identities": [{"adapter_id": "llm-1", "user_id": "llm-openid-mod"}],
+            },
+        ],
+    )
+    _, identity, engine, _ = build(tmp_path, **raw)
+    d = await engine.evaluate(identity.resolve("llm-1", "llm-openid-mod"), "op Steve", "mc-main")
+    assert d.action == "need_approval" and d.pending is not None
+    assert d.pending.admin_name == "owner"
+    assert d.pending.admin_identity == ("", "")
+    assert d.pending.requester == "Mod"
+
+
+async def test_requester_qq_reply_rejected_and_owner_reply_accepted(tmp_path):
+    _, identity, engine, _ = build(tmp_path, **_two_admins_raw())
+    d = await engine.evaluate(identity.resolve("llm-1", "llm-openid-mod"), "op Steve", "mc-main")
+    pending = d.pending
+    mgr = engine.approval
+
+    # 发起人 Mod 自己的 QQ 不能批
+    bad = mgr.verify_reply("ops-1", "ops-openid-mod", d.code, "Mod")
+    assert bad.kind in {"no_pending", "not_admin"}
+    assert mgr.decide_mc(pending.request_id, "approve", "Mod").kind == "not_admin"
+
+    # 服主 QQ 回复验证码可批
+    good = mgr.verify_reply("ops-1", "ops-openid-owner", d.code, "owner")
+    assert good.kind == "consumed" and good.pending is pending
+
+
+async def test_owner_can_approve_in_mc_and_other_cannot(tmp_path):
+    _, identity, engine, _ = build(tmp_path, **_two_admins_raw())
+    d1 = await engine.evaluate(identity.resolve("llm-1", "llm-openid-mod"), "op Steve", "mc-main")
+    assert engine.approval.decide_mc(d1.pending.request_id, "approve", "Mod").kind == "not_admin"
+    assert engine.approval.decide_mc(d1.pending.request_id, "approve", "owner").kind == "approved"
+
+    d2 = await engine.evaluate(identity.resolve("llm-1", "llm-openid-mod"), "kick Alex", "mc-main")
+    assert engine.approval.decide_mc(d2.pending.request_id, "reject", "owner").kind == "rejected"

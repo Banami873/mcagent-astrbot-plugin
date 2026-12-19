@@ -407,11 +407,14 @@ class MCAgentPlugin(Star):
         if self.link is None or self.cfg is None or not self.link.is_connected():
             return False
         try:
-            await self.link.request(
+            result = await self.link.request(
                 "approval.prompt",
                 {"request_id": pending.request_id, "text": text},
                 timeout=float(self.cfg.link.request_timeout_seconds),
             )
+            # 模组只把提示发给在线且已通过口令验证的服主；没人收到视为未送达。
+            if isinstance(result, dict) and int(result.get("delivered", 0)) <= 0:
+                return False
             return True
         except Exception:  # noqa: BLE001
             return False
@@ -507,7 +510,7 @@ class MCAgentPlugin(Star):
                     self.audit.write({"kind": "approval.delivery_failed", "request_id": pending.request_id, "origin": "mc_direct", "mod_request_id": request_id})
                 return
             if self.audit is not None:
-                self.audit.write({"kind": "approval.prompted", "request_id": pending.request_id, "origin": "mc_direct", "mod_request_id": request_id, "admin": pending.admin_name, "tier": pending.tier})
+                self.audit.write({"kind": "approval.prompted", "request_id": pending.request_id, "origin": "mc_direct", "mod_request_id": request_id, "admin": pending.admin_name, "requester": pending.requester, "tier": pending.tier})
         elif decision.action != "execute":
             if self.audit is not None:
                 self.audit.write({"kind": "admin.request.denied", "request_id": request_id, "actor": actor_name, "reason": decision.reason})

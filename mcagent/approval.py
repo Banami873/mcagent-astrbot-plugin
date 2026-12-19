@@ -63,6 +63,7 @@ class Pending:
         return {
             "request_id": self.request_id,
             "admin_name": self.admin_name,
+            "requester": self.requester,
             "server_id": self.server_id,
             "command": self.command,
             "tier": self.tier,
@@ -293,8 +294,8 @@ class ApprovalManager:
             pending = self.pending_for_admin(admin_name)
             if pending is None:
                 return ReplyResult("no_pending", "当前没有待审批的请求")
-            if pending.admin_identity != (adapter_id, user_id):
-                return ReplyResult("not_admin", "只能由发起审批的管理员本人在 ops 私聊确认")
+            if not pending.admin_identity[0] or pending.admin_identity != (adapter_id, user_id):
+                return ReplyResult("not_admin", "只能由服主本人在 ops 私聊确认")
             if pending.state != "pending":
                 if pending.state in {"approved", "consumed", "rejected"}:
                     return ReplyResult("already_processed", "该请求已处理")
