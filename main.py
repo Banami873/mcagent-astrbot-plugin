@@ -44,6 +44,7 @@ from .mcagent.ingress import (
     ops_private_route,
 )
 from .mcagent.privacy import Audience, ConsentStore
+from .mcagent.queries import format_player_for_llm, format_players_for_llm, format_status_for_llm
 from .mcagent.state import StateStore
 from .mcagent.link.outbound import OutboundLink
 from .mcagent.link.server import (
@@ -717,7 +718,7 @@ class MCAgentPlugin(Star):
                     name = str(p.get("name", ""))
                     flags = []
                     if p.get("is_bot"):
-                        flags.append("假人")
+                        flags.append("你的角色")
                     if p.get("ping") is not None:
                         flags.append(f"ping={p.get('ping')}")
                     lines.append(f"- {name}" + (f"（{'，'.join(flags)}）" if flags else ""))
@@ -887,7 +888,7 @@ class MCAgentPlugin(Star):
     # ------------------------------------------------------------------ LLM tools
     @filter.llm_tool(name="mc_status")
     async def mc_status(self, event: AstrMessageEvent) -> str:
-        """查询 Minecraft 服务器当前状态：是否连接、节点、版本、在线人数与运行时长。"""
+        """查询 Minecraft 服务器当前状态：是否连接、节点、版本、在线人数、运行时长，以及你自己在游戏中的角色名。"""
         actor, err = self._authorize_tool(event)
         if actor is None:
             return err
@@ -902,11 +903,11 @@ class MCAgentPlugin(Star):
             return f"查询失败：{_clean(exc.message, 200)}"
         except Exception as exc:  # noqa: BLE001
             return f"查询失败：{sanitize_text(str(exc), 120)}"
-        return _clean(str(result))
+        return _clean(format_status_for_llm(result))
 
     @filter.llm_tool(name="mc_players_list")
     async def mc_players_list(self, event: AstrMessageEvent) -> str:
-        """列出 Minecraft 服务器当前在线玩家（含是否为假人）。"""
+        """列出 Minecraft 服务器当前在线玩家，并标明哪个是你自己在游戏中的角色（is_bot=true 的是你自己，不是假人）。"""
         actor, err = self._authorize_tool(event)
         if actor is None:
             return err
@@ -921,11 +922,13 @@ class MCAgentPlugin(Star):
             return f"查询失败：{_clean(exc.message, 200)}"
         except Exception as exc:  # noqa: BLE001
             return f"查询失败：{sanitize_text(str(exc), 120)}"
-        return _clean(str(result))
+        return _clean(format_players_for_llm(result))
 
     @filter.llm_tool(name="mc_player_get")
     async def mc_player_get(self, event: AstrMessageEvent, player: str = "") -> str:
         """查询单个 Minecraft 玩家的血量、饥饿、模式、维度、坐标与背包摘要。
+
+        若返回的玩家 is_bot=true，它就是你自己在游戏中的角色（mono 的化身），不是假人。
 
         Args:
             player(string): 玩家名（MC 名）。普通成员只能查询自己绑定的玩家名。
@@ -951,7 +954,7 @@ class MCAgentPlugin(Star):
             return f"查询失败：{_clean(exc.message, 200)}"
         except Exception as exc:  # noqa: BLE001
             return f"查询失败：{sanitize_text(str(exc), 120)}"
-        return _clean(str(result))
+        return _clean(format_player_for_llm(result))
 
     @filter.llm_tool(name="mc_command_exec")
     async def mc_command_exec(self, event: AstrMessageEvent, command: str = "") -> str:

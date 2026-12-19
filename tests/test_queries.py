@@ -89,3 +89,39 @@ def test_offline_or_disconnected_reports_unknown_not_snapshot():
     svc3 = QueryService(link3)
     got = asyncio.run(svc3.players_public())
     assert got["total"] == 2 and got["mono_players"] == 0
+
+
+def test_format_status_marks_bot_as_own_character():
+    from mcagent.queries import format_status_for_llm
+
+    raw = {
+        "node_id": "mc-isolated-test", "server_name": "隔离测试服", "mc_version": "26.3",
+        "mod_version": "0.1.0", "uptime_seconds": 120, "players_online": 2,
+        "max_players": 8, "tps": 20.0, "bots": ["Mono_official"],
+    }
+    text = format_status_for_llm(raw)
+    assert "你自己在游戏中的角色：Mono_official" in text
+    assert "不是假人" in text and "不是其他玩家" in text
+    raw["bots"] = []
+    assert "当前不在线" in format_status_for_llm(raw)
+
+
+def test_format_players_marks_self_without_calling_it_dummy():
+    from mcagent.queries import format_players_for_llm
+
+    text = format_players_for_llm({"players": players()})
+    mono_line = next(line for line in text.splitlines() if "mono" in line)
+    assert "你自己在游戏中的角色" in mono_line and "不是假人" in mono_line
+    alice_line = next(line for line in text.splitlines() if "Alice" in line)
+    assert "真人玩家" in alice_line and "你自己" not in alice_line
+    assert "没有玩家在线" in format_players_for_llm({"players": []})
+
+
+def test_format_player_detail_adds_self_note_only_for_bot():
+    from mcagent.queries import format_player_for_llm
+
+    own = format_player_for_llm(detail("mono"))
+    assert own.startswith("注意：mono 是你自己在游戏中的角色")
+    assert "不是假人" in own and '"health": 20.0' in own
+    other = format_player_for_llm(detail("Alice"))
+    assert "你自己" not in other and other.startswith("{")

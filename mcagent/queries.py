@@ -7,9 +7,69 @@ data is reported as unknown, never filled from stale assumptions.
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 PUBLIC_PLAYER_FIELDS = ("name", "is_bot", "online")
+
+# 协议里的 is_bot 指 identity.mono_players 名单中的角色，也就是 mono 自己的游戏化身；
+# LLM 曾把 is_bot=true 误读成“别的假人”，所以工具输出必须明确说明这是“你自己”。
+SELF_ROLE_NOTE = "is_bot=true 的玩家就是你自己在游戏中的角色（mono 的化身），不是假人，也不是其他玩家"
+
+
+def format_status_for_llm(raw: Any) -> str:
+    if not isinstance(raw, dict):
+        return str(raw)
+    bots = [str(b) for b in (raw.get("bots") or [])]
+    lines = [
+        f"服务器：{raw.get('server_name', '')}（节点 {raw.get('node_id', '')}）",
+        f"版本：{raw.get('mc_version', '')}（模组 {raw.get('mod_version', '')}）",
+        f"在线：{raw.get('players_online', 0)}/{raw.get('max_players', 0)}"
+        f"｜TPS：{raw.get('tps')}｜运行：{raw.get('uptime_seconds', 0)} 秒",
+    ]
+    if bots:
+        lines.append(f"你自己在游戏中的角色：{'、'.join(bots)}（{SELF_ROLE_NOTE}）")
+    else:
+        lines.append("你自己在游戏中的角色：当前不在线")
+    return "\n".join(lines)
+
+
+def format_players_for_llm(raw: Any) -> str:
+    players = raw.get("players") if isinstance(raw, dict) else raw
+    if not isinstance(players, list):
+        return str(raw)
+    if not players:
+        return "当前没有玩家在线（包括你自己的角色也不在线）"
+    lines = ["在线玩家："]
+    for p in players:
+        if not isinstance(p, dict):
+            continue
+        name = str(p.get("name", ""))
+        tag = (
+            f"你自己在游戏中的角色（{SELF_ROLE_NOTE}）"
+            if p.get("is_bot")
+            else "真人玩家"
+        )
+        extra = []
+        if p.get("ping") is not None:
+            extra.append(f"ping={p.get('ping')}")
+        if p.get("dimension"):
+            extra.append(f"维度={p.get('dimension')}")
+        suffix = f"；{'，'.join(extra)}" if extra else ""
+        lines.append(f"- {name}：{tag}{suffix}")
+    if len(lines) == 1:
+        return "当前没有可识别的玩家"
+    return "\n".join(lines)
+
+
+def format_player_for_llm(raw: Any) -> str:
+    if not isinstance(raw, dict):
+        return str(raw)
+    text = json.dumps(raw, ensure_ascii=False)
+    if raw.get("is_bot"):
+        name = str(raw.get("name", ""))
+        return f"注意：{name} 是你自己在游戏中的角色（{SELF_ROLE_NOTE}）。\n{text}"
+    return text
 
 
 class QueryService:
