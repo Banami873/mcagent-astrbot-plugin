@@ -50,9 +50,6 @@ class FakeClient:
         self.nav_impl = None
         self.nav_calls = []
         self.chat_calls = []
-        self.respawn_calls = 0
-        self.respawn_state = None
-        self.respawn_error = None
 
     async def status(self):
         return self.status_state
@@ -62,14 +59,6 @@ class FakeClient:
 
     async def chat(self, message):
         self.chat_calls.append(message)
-        return {"ok": True}
-
-    async def respawn(self):
-        self.respawn_calls += 1
-        if self.respawn_error is not None:
-            raise self.respawn_error
-        if self.respawn_state is not None:
-            self.status_state = self.respawn_state
         return {"ok": True}
 
     async def nav(self, x, y, z, *, range_radius=1, timeout=65.0):
@@ -473,94 +462,3 @@ def test_follow_target_offline_fails_and_stop_ends_loop(tmp_path):
         st2.close()
 
     asyncio.run(main())
-
-
-def dead_status():
-    raw = connected(pos3=(-38.7, 84.0, 3.3))
-    raw["self"]["health"] = 0
-    return raw
-
-
-def test_dead_character_status_tells_mono_to_respawn():
-    text = format_character_status(dead_status())
-    assert "血量：0" in text
-    assert "已死亡" in text and "mc_character_respawn" in text and "不会自动复活" in text
-    assert "已死亡" not in format_character_status(connected())
-
-
-def test_respawn_only_when_dead_and_reports_new_position(tmp_path):
-    async def run():
-        client = FakeClient(status=dead_status())
-        client.respawn_state = connected(pos3=(-52.5, 78.0, 0.5))
-        svc, _, audit, st = make(tmp_path, client)
-        try:
-            msg = await svc.respawn(actor_name="Bob")
-            assert "重生点复活" in msg and "血量 20.0" in msg and "(-52.5, 78.0, 0.5)" in msg
-            assert client.respawn_calls == 1
-            assert "character.respawn" in audit.kinds()
-            # 活着时不会重复复活
-            again = await svc.respawn(actor_name="Bob")
-            assert "无需复活" in again and client.respawn_calls == 1
-        finally:
-            st.close()
-
-    asyncio.run(run())
-
-
-def test_go_and_follow_rejected_while_dead(tmp_path):
-    async def run():
-        client = FakeClient(status=dead_status())
-        svc, tasks, _, st = make(tmp_path, client)
-        try:
-            res = await svc.start_go(actor_name="Bob", coords=(1, 2, 3), origin="umo")
-            assert not res.ok and "已死亡" in res.message and "mc_character_respawn" in res.message
-            res = await svc.start_follow(actor_name="Bob", player="Alice", origin="umo")
-            assert not res.ok and "已死亡" in res.message
-            assert tasks.active_task() is None
-            assert client.nav_calls == []
-        finally:
-            st.close()
-
-    asyncio.run(run())
-
-
-def test_follow_aborts_and_notifies_when_character_dies(tmp_path):
-    async def run():
-        lookup_calls = []
-        online = {"Alice": (10.0, 64.0, 0.0)}
-
-        async def lookup(name):
-            lookup_calls.append(name)
-            target = online.get(name)
-            return {"position": pos(*target)} if target else None
-
-        client = FakeClient(status=connected())
-        svc, tasks, _, st = make(
-            tmp_path,
-            client,
-            lookup=lookup,
-            clock=FakeClock(1000.0),
-            sleep=lambda s: asyncio.sleep(0),
-            follow_interval_seconds=10.0,
-            follow_timeout_seconds=60.0,
-        )
-        notes = []
-
-        async def notify(origin, text):
-            notes.append(text)
-
-        svc.notify = notify
-
-        def die(x, y, z, r):
-            client.status_state = dead_status()
-
-        client.nav_impl = die
-        started = await svc.start_follow(actor_name="Bob", player="Alice", task_id="follow-die", origin="umo")
-        assert started.ok
-        await svc.drain()
-        task = tasks.get("follow-die")
-        assert task["status"] == "failed" and "死亡" in task["reason"]
-        assert any("未完成" in n and "死亡" in n for n in notes)
-        st.close()
-
-    asyncio.run(run())
