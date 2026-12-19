@@ -36,6 +36,7 @@ from .mcagent.channels import QQPrivateApprovalChannel
 from .mcagent.config import Config, ConfigError, load_config
 from .mcagent.identity import Actor, IdentityService
 from .mcagent.ingress import TrafficRouter
+from .mcagent.link.outbound import OutboundLink
 from .mcagent.link.server import (
     LinkNotConnected,
     LinkRemoteError,
@@ -105,7 +106,7 @@ class MCAgentPlugin(Star):
         self.raw_config: dict = dict(config or {})
         self.cfg: Config | None = None
         self.broken: str = ""
-        self.link: LinkServer | None = None
+        self.link: LinkServer | OutboundLink | None = None
         self.router: TrafficRouter | None = None
         self.identity: IdentityService | None = None
         self.approval: ApprovalManager | None = None
@@ -174,7 +175,10 @@ class MCAgentPlugin(Star):
             small_ai = UnavailableSmallAI()
             logger.warning("[mcagent] 未配置 small_ai.provider_id；T1 灰区命令按 ai_unavailable_action 处理")
 
-        self.link = LinkServer(cfg, on_event=self._on_mc_event)
+        if cfg.link.mode == "client":
+            self.link = OutboundLink(cfg, on_event=self._on_mc_event)
+        else:
+            self.link = LinkServer(cfg, on_event=self._on_mc_event)
         self.bridge = Bridge(
             cfg,
             self.identity,
@@ -193,8 +197,13 @@ class MCAgentPlugin(Star):
             logger.warning("[mcagent] bridge.ops_group_id 为空：ops 适配器上的任意群消息都会被当作桥接群")
         if cfg.security.unsafe_allow_plaintext_remote and not cfg.tls.enabled and not cfg.is_loopback():
             logger.warning("[mcagent] 已开启 unsafe_allow_plaintext_remote：跨机明文传输不受保护")
+        target = (
+            f"target={cfg.link.host}:{cfg.link.port}{cfg.link.path}"
+            if cfg.link.mode == "client"
+            else f"listen={cfg.link.host}:{cfg.link.port}{cfg.link.path}"
+        )
         logger.info(
-            f"[mcagent] 已加载配置：listen={cfg.link.host}:{cfg.link.port}{cfg.link.path} "
+            f"[mcagent] 已加载配置：mode={cfg.link.mode} {target} "
             f"tls={cfg.tls.enabled} llm={cfg.adapters.llm} ops={cfg.adapters.ops}"
         )
 
@@ -216,9 +225,16 @@ class MCAgentPlugin(Star):
         try:
             await self.link.start()
             self._started = True
-            logger.info(f"[mcagent] WS 服务已启动：{self.cfg.link.host}:{self.link.port}{self.cfg.link.path}")
+            if self.cfg.link.mode == "client":
+                logger.info(
+                    f"[mcagent] WS 客户端已启动，正在连接模组："
+                    f"{self.cfg.link.host}:{self.cfg.link.port}{self.cfg.link.path} "
+                    f"(tls={self.cfg.tls.enabled})"
+                )
+            else:
+                logger.info(f"[mcagent] WS 服务已启动：{self.cfg.link.host}:{self.link.port}{self.cfg.link.path}")
         except Exception as exc:  # noqa: BLE001
-            self.broken = f"WS 服务启动失败：{exc}"
+            self.broken = f"WS 链路启动失败：{exc}"
             logger.error(f"[mcagent] {self.broken}")
             return
         self._spawn(self._maintenance_loop())
@@ -231,7 +247,7 @@ class MCAgentPlugin(Star):
             try:
                 await self.link.stop()
             except Exception:  # noqa: BLE001
-                logger.exception("[mcagent] 关闭 WS 服务时出错")
+                logger.exception("[mcagent] 关闭 WS 链路时出错")
         self._started = False
 
     async def _maintenance_loop(self) -> None:
@@ -429,7 +445,7 @@ class MCAgentPlugin(Star):
             info = self.link.status()
             lines = [
                 f"连接：{'在线' if info.get('connected') else '未连接'}",
-                f"监听：{info.get('listening', '')}",
+                f"{'目标' if info.get('mode') == 'client' else '监听'}：{info.get('endpoint') or info.get('listening', '')}",
             ]
             if info.get("connected"):
                 lines.extend(
