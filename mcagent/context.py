@@ -28,6 +28,7 @@ def build_llm_context(
     actor_role: str = "",
     owner_name: str = "",
     approval_enabled: bool = True,
+    embodiment_enabled: bool = False,
 ) -> str:
     who = (actor_name or sender_name or "").strip() or "对方"
     owner = (owner_name or "").strip()
@@ -67,4 +68,19 @@ def build_llm_context(
             )
 
     lines.append(SELF_ROLE_LINE)
+    if embodiment_enabled:
+        lines.append(
+            "- 角色控制已启用（mc_character_* 工具）：这是你自己的 MC 角色（mono 的化身），"
+            "动作由程序执行和核对，你只负责决定做什么并如实转述结果。"
+            "mc_character_status 看是否在线/坐标/生命/饥饿/是否在移动；"
+            "mc_character_say 用角色身份在游戏公屏发言；"
+            "mc_character_go 走到坐标附近（自动寻路绕障，不挖不放不传送）；"
+            "mc_character_inventory 看背包与装备；mc_character_sort_inventory 整理背包合并散叠；mc_character_equip 切换主手/穿戴护甲；"
+            "mc_character_toss 按明确要求丢弃指定数量物品；mc_character_eat 吃随身食物；"
+            "mc_character_interact 操作已授权白名单内的门/按钮/拉杆，未授权会被拒绝；"
+            "mc_character_follow 跟随指定在线玩家；mc_character_flee 有危险时立即远离；"
+            "mc_character_stop 立即叫停当前移动/跟随。"
+            "一次只能一个改变世界的任务；会等待的任务超时后不要重发（结果未知时也一样），"
+            "先用 mc_character_status 核对；做不到或缺少条件时如实说明。"
+        )
     return "\n".join(lines)

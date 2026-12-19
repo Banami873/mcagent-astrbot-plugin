@@ -1,0 +1,469 @@
+"""Tests for mcagent.skills (glue over player_client + TaskManager)."""
+
+import asyncio
+import pathlib
+import tempfile
+from types import SimpleNamespace
+
+import pytest
+
+from mcagent.player_client import PlayerClientError, PlayerClientTimeout, PlayerClientUnavailable
+from mcagent.skills import CharacterSkills, SKILL_VERSIONS, clean_chat, format_status
+from mcagent.state import StateStore
+from mcagent.tasks import TaskManager
+
+
+def make_cfg(**pc):
+    base = dict(
+        max_move_distance=256.0,
+        nav_timeout_seconds=65.0,
+        timeout_seconds=5.0,
+        follow_interval_seconds=2.0,
+        follow_distance=3.0,
+        follow_timeout_seconds=120.0,
+        interact_targets=(),
+    )
+    base.update(pc)
+    return SimpleNamespace(player_client=SimpleNamespace(**base), limits=SimpleNamespace(chat_max_length=20))
+
+
+def connected_status(x=0.0, y=111.0, z=0.0, **extra):
+    data = {
+        "state": "connected",
+        "connected": True,
+        "self": {"x": x, "y": y, "z": z, "health": 20, "food": 20, "gamemode": "survival", "on_ground": True},
+        "players": ["Mono_official"],
+        "motion": None,
+    }
+    data.update(extra)
+    return data
+
+
+class FakeClient:
+    def __init__(self, status=None):
+        self._status = status if status is not None else connected_status()
+        self.calls = []
+        self.move_result = {"result": "arrived", "elapsed_ms": 1200}
+        self.move_exc = None
+        self.chat_exc = None
+        self.chat_result = {"accepted": True}
+        self.inventory_result = {
+            "items": [
+                {"slot": 36, "name": "cobblestone", "count": 70},
+                {"slot": 9, "name": "iron_pickaxe", "count": 1},
+            ],
+            "total_count": 71,
+            "held_item": None,
+            "held_slot": 0,
+            "equipment": {"head": None, "torso": None, "legs": None, "feet": None, "offhand": None},
+            "food": 14,
+            "health": 20,
+        }
+        self.toss_result = {"tossed": {"name": "cobblestone", "count": 2}, "inventory": {"items": [{"name": "cobblestone", "count": 68}]}}
+        self.eat_result = {"ate": {"name": "bread", "count": 1}, "food_before": 14, "food_after": 18}
+        self.interact_result = {"interacted": {"name": "lever", "x": 0, "y": 111, "z": 5}}
+        self.sort_result = {
+            "sorted": {"merges": 1, "clicks": 3},
+            "inventory": {
+                "items": [
+                    {"slot": 9, "name": "cobblestone", "count": 64},
+                    {"slot": 36, "name": "cobblestone", "count": 6},
+                ],
+                "total_count": 70,
+            },
+        }
+        self.equip_exc = None
+
+    async def status(self):
+        current = self._status
+        if isinstance(current, list):
+            current = current.pop(0) if len(current) > 1 else current[0]
+        if isinstance(current, Exception):
+            raise current
+        return current
+
+    async def chat(self, message, request_id=None):
+        self.calls.append(("chat", message, request_id))
+        if self.chat_exc is not None:
+            raise self.chat_exc
+        return self.chat_result
+
+    async def inventory(self):
+        self.calls.append(("inventory",))
+        if isinstance(self.inventory_result, Exception):
+            raise self.inventory_result
+        return self.inventory_result
+
+    async def sort_inventory(self):
+        self.calls.append(("sort_inventory",))
+        if isinstance(self.sort_result, Exception):
+            raise self.sort_result
+        return self.sort_result
+
+    async def equip(self, item, destination="hand"):
+        self.calls.append(("equip", item, destination))
+        if self.equip_exc is not None:
+            raise self.equip_exc
+        return {"equipped": {"name": item, "destination": destination}}
+
+    async def toss(self, item, count):
+        self.calls.append(("toss", item, count))
+        return self.toss_result
+
+    async def eat(self, item=None):
+        self.calls.append(("eat", item))
+        if isinstance(self.eat_result, Exception):
+            raise self.eat_result
+        return self.eat_result
+
+    async def interact(self, x, y, z):
+        self.calls.append(("interact", x, y, z))
+        return self.interact_result
+
+    async def move(self, x, y, z, **kw):
+        self.calls.append(("move", x, y, z, kw))
+        if self.move_exc is not None:
+            raise self.move_exc
+        return self.move_result
+
+
+class FakeAudit:
+    def __init__(self):
+        self.records = []
+
+    def write(self, record):
+        self.records.append(record)
+
+
+@pytest.fixture
+def env(tmp_path):
+    st = StateStore(tmp_path / "mono-a.sqlite3")
+    stop_calls = []
+
+    def stop_hook(task_id):
+        stop_calls.append(task_id)
+
+    mgr = TaskManager(st, clock=lambda: 1000.0, stop_hook=stop_hook)
+    client = FakeClient()
+    audit = FakeAudit()
+    skills = CharacterSkills(client, mgr, config=make_cfg(), audit=audit)
+    yield SimpleNamespace(skills=skills, client=client, mgr=mgr, st=st, stop_calls=stop_calls, audit=audit)
+    st.close()
+
+
+def run(coro):
+    return asyncio.run(coro)
+
+
+def test_clean_chat_strips_control_chars_and_clamps():
+    assert clean_chat("\x00你好\r\n世界\x7f", 20) == "你好  世界"
+    assert clean_chat("x" * 50, 20) == "x" * 20
+    assert clean_chat(None) == "   ".strip()
+    assert clean_chat("   ") == ""
+
+
+def test_format_status_reports_connection_position_and_motion():
+    text = format_status(connected_status(1.234, 111.0, -5.5))
+    assert "在线" in text
+    assert "(1.23, 111.00, -5.50)" in text
+    assert "生命 20" in text and "饥饿 20" in text
+    assert "没有进行中的移动" in text
+    exited = format_status({"state": "quit", "manual_exit": True, "self": None})
+    assert "手动退出" in exited
+    offline = format_status({"state": "disconnected", "disconnect_reason": "kicked:x", "self": None})
+    assert "已断线" in offline and "kicked:x" in offline
+
+
+def test_say_sanitizes_truncates_and_audits(env):
+    out = run(env.skills.say("hello\x00\nworld " + "z" * 40))
+    assert "已在游戏内发言" in out
+    sent = env.client.calls[0][1]
+    assert len(sent) == 20
+    assert "\x00" not in sent and "\n" not in sent
+    assert env.audit.records[-1]["kind"] == "character.say"
+
+
+def test_say_rejects_empty_and_reports_errors(env):
+    assert "为空" in run(env.skills.say("  \x00 "))
+    assert env.client.calls == []
+    env.client.chat_exc = PlayerClientTimeout("t")
+    assert "超时" in run(env.skills.say("hi"))
+    env.client.chat_exc = PlayerClientError("not_connected")
+    assert "发言失败" in run(env.skills.say("hi"))
+
+
+def test_go_happy_path_records_intent_and_completes(env):
+    out = run(env.skills.go(10, 111, 0, requester="qq:alex", task_id="char-go-1"))
+    assert "已到达" in out
+    task = env.mgr.get("char-go-1")
+    assert task["status"] == "completed"
+    assert task["skill_version"] == SKILL_VERSIONS["move"]
+    assert task["intent_emitted"] == 1
+    assert task["last_verified_step"] == "intent:move"
+    assert task["completed_count"] == 1 and task["remaining_count"] == 0
+    kind, x, y, z, kw = env.client.calls[0]
+    assert kind == "move" and (x, y, z) == (10.0, 111.0, 0.0)
+    assert kw["request_id"] == "char-go-1" and kw["timeout_ms"] == 65000
+
+
+def test_go_rejects_too_far_without_creating_task(env):
+    out = run(env.skills.go(1000, 111, 0, requester="qq:alex", task_id="t-far"))
+    assert "超过上限" in out
+    assert env.mgr.get("t-far") is None
+    assert env.client.calls == []
+
+
+def test_go_offline_rejects_without_creating_task(tmp_path):
+    st = StateStore(tmp_path / "s.sqlite3")
+    mgr = TaskManager(st)
+    client = FakeClient(status={"state": "disconnected", "self": None})
+    skills = CharacterSkills(client, mgr, config=make_cfg())
+    out = run(skills.go(1, 2, 3, task_id="t-off"))
+    assert "不在线" in out
+    assert mgr.get("t-off") is None
+    st.close()
+
+
+def test_only_one_world_changing_task_and_idempotent_task_id(env):
+    assert run(env.skills.go(5, 111, 0, task_id="t1")).startswith("已到达")
+    # same id, same goal: not re-executed
+    again = run(env.skills.go(5, 111, 0, task_id="t1"))
+    assert "不重复执行" in again
+    assert len([c for c in env.client.calls if c[0] == "move"]) == 1
+    # same id, different goal
+    diff = run(env.skills.go(6, 111, 0, task_id="t1"))
+    assert "同号不同目标" in diff
+
+
+def test_go_backend_rejection_fails_task_without_unknown(env):
+    env.client.move_exc = PlayerClientError("busy")
+    out = run(env.skills.go(5, 111, 0, task_id="t-busy"))
+    assert "移动失败" in out
+    assert env.mgr.get("t-busy")["status"] == "failed"
+
+
+def test_go_timeout_marks_unknown_then_verifies_without_resend(env):
+    env.client.move_exc = PlayerClientTimeout("slow")
+    env.client._status = connected_status(x=2.0, z=0.0)
+    out = run(env.skills.go(5, 111, 0, task_id="t-to", range_radius=2))
+    assert "结果未知" in out and "已到达" in out
+    task = env.mgr.get("t-to")
+    assert task["status"] == "completed"
+    moves = [c for c in env.client.calls if c[0] == "move"]
+    assert len(moves) == 1, "after timeout the move must never be re-sent"
+
+
+def test_go_timeout_far_away_pauses_and_never_resends(env):
+    env.client.move_exc = PlayerClientTimeout("slow")
+    env.client._status = connected_status(x=50.0, z=0.0)
+    out = run(env.skills.go(5, 111, 0, task_id="t-to2"))
+    assert "结果未知" in out and "暂停" in out
+    assert env.mgr.get("t-to2")["status"] == "paused"
+    assert len([c for c in env.client.calls if c[0] == "move"]) == 1
+
+
+def test_go_unavailable_after_intent_marks_unknown(env):
+    env.client.move_exc = PlayerClientUnavailable("down")
+    out = run(env.skills.go(5, 111, 0, task_id="t-down"))
+    assert "结果未知" in out
+    assert env.mgr.get("t-down")["status"] == "unknown_result"
+
+
+def test_go_timeout_when_status_unreadable_keeps_unknown(env):
+    env.client.move_exc = PlayerClientTimeout("slow")
+    env.client._status = [connected_status(), PlayerClientUnavailable("down")]
+    out = run(env.skills.go(5, 111, 0, task_id="t-unk"))
+    assert "结果未知" in out and "不重发" in out
+    assert env.mgr.get("t-unk")["status"] == "unknown_result"
+
+
+def test_go_stopped_by_backend_marks_task_stopped(env):
+    env.client.move_result = {"result": "stopped"}
+    out = run(env.skills.go(5, 111, 0, task_id="t-stop"))
+    assert "叫停" in out
+    assert env.mgr.get("t-stop")["status"] == "stopped"
+
+
+def test_stop_triggers_hook_once_and_reports(env):
+    env.client.move_result = {"result": "stopped"}
+    run(env.skills.go(5, 111, 0, task_id="t1"))
+    env.stop_calls.clear()
+    # task already stopped -> no duplicate signal
+    assert "无需叫停" in env.skills.stop("t1")
+    assert env.stop_calls == []
+    assert "没有进行中的任务" in env.skills.stop()
+
+
+def test_stop_active_task_calls_stop_hook(env):
+    env.mgr.submit(task_id="t-run", source="user", requester="qq:a", goal="move_to(1,2,3,range=1)")
+    env.mgr.start("t-run", skill_version=SKILL_VERSIONS["move"])
+    out = env.skills.stop()
+    assert "已叫停" in out
+    assert env.stop_calls == ["t-run"]
+    assert env.mgr.get("t-run")["status"] == "stopped"
+    assert "已是 stopped" in env.skills.stop("t-run")
+
+
+def test_stop_hook_failure_still_keeps_task_stopped(tmp_path):
+    st = StateStore(tmp_path / "s.sqlite3")
+
+    def boom(task_id):
+        raise RuntimeError("sidecar down")
+
+    mgr = TaskManager(st, stop_hook=boom)
+    mgr.submit(task_id="t1", source="user", requester="qq:a", goal="g")
+    mgr.start("t1", skill_version=SKILL_VERSIONS["move"])
+    skills = CharacterSkills(FakeClient(), mgr, config=make_cfg())
+    out = skills.stop("t1")
+    assert "已叫停" in out or "已标记" in out
+    assert mgr.get("t1")["status"] == "stopped"
+    st.close()
+
+
+def test_task_fail_transitions():
+    # direct test that unknown_result cannot be failed
+
+    with tempfile.TemporaryDirectory() as d:
+        store = StateStore(pathlib.Path(d) / "x.sqlite3")
+        mgr = TaskManager(store)
+        mgr.submit(task_id="a", source="user", requester="r", goal="g")
+        assert mgr.fail("a", "rejected").ok
+        assert mgr.get("a")["status"] == "failed"
+        mgr.submit(task_id="b", source="user", requester="r", goal="g")
+        mgr.start("b", skill_version="s")
+        mgr.mark_step("b", "intent", intent_emitted=True)
+        assert mgr.mark_unknown("b", "lost").ok
+        assert not mgr.fail("b", "x").ok
+        store.close()
+
+
+def test_go_no_path_fails_with_unreachable_explanation(env):
+    env.client.move_result = {"result": "no_path", "elapsed_ms": 300}
+    out = run(env.skills.go(20.5, 111, 5.5, task_id="t-np"))
+    assert "无法到达" in out and "没有可行路径" in out
+    assert env.mgr.get("t-np")["status"] == "failed"
+
+
+def test_go_stuck_pauses_and_explains(env):
+    env.client.move_result = {"result": "stuck", "replans": 2, "elapsed_ms": 15000}
+    out = run(env.skills.go(20.5, 125, 5.5, task_id="t-stuck"))
+    assert "卡住" in out and "已暂停" in out and "2 次" in out
+    task = env.mgr.get("t-stuck")
+    assert task["status"] == "paused"
+    assert "卡住" in task["reason"]
+
+
+def test_go_death_fails_task_and_mentions_respawn_check(env):
+    env.client.move_result = {"result": "died", "elapsed_ms": 5000}
+    out = run(env.skills.go(20.5, 111, 5.5, task_id="t-died"))
+    assert "角色死亡" in out and "复活" in out
+    assert env.mgr.get("t-died")["status"] == "failed"
+
+
+def test_go_rejected_while_dead(tmp_path):
+    st = StateStore(tmp_path / "s.sqlite3")
+    mgr = TaskManager(st)
+    client = FakeClient(status=connected_status(dead=True, death_count=1))
+    skills = CharacterSkills(client, mgr, config=make_cfg())
+    out = run(skills.go(5, 111, 0, task_id="t-dead"))
+    assert "已死亡" in out
+    assert mgr.get("t-dead") is None
+    assert client.calls == []
+    st.close()
+
+
+def test_format_status_reports_death_and_respawn():
+    text = format_status(connected_status(
+        dead=False,
+        death_count=2,
+        last_death={"x": 3, "y": 70, "z": 4},
+        last_respawn={"x": -48.5, "y": 86, "z": -8.5},
+    ))
+    assert "累计死亡 2 次" in text and "(3, 70, 4)" in text
+    assert "最近复活位置" in text and "(-48.5, 86, -8.5)" in text
+    dead_text = format_status(connected_status(dead=True, death_count=1, last_death={"x": 1, "y": 2, "z": 3}))
+    assert "已死亡" in dead_text
+
+
+def test_inventory_formats_items_equipment_and_food(env):
+    out = run(env.skills.inventory())
+    assert "背包共 71 件物品" in out
+    assert "cobblestone ×70" in out and "iron_pickaxe ×1" in out
+    assert "主手：无" in out and "装备：头 无" in out
+    assert "生命 20，饥饿 14" in out
+
+
+def test_inventory_error_is_reported(env):
+    env.client.inventory_result = PlayerClientError("not_connected")
+    assert "背包读取失败" in run(env.skills.inventory())
+
+
+def test_sort_inventory_merges_and_reports_or_noop(env):
+    out = run(env.skills.sort_inventory())
+    assert env.client.calls[-1] == ("sort_inventory",)
+    assert "合并 1 次" in out and "共 70 件" in out
+    assert "cobblestone ×64" in out and "cobblestone ×6" in out
+    env.client.sort_result = {"sorted": {"merges": 0, "clicks": 0}, "inventory": {"items": [], "total_count": 0}}
+    out2 = run(env.skills.sort_inventory())
+    assert "没有可合并" in out2
+    env.client.sort_result = PlayerClientError("not_connected")
+    assert "背包整理失败" in run(env.skills.sort_inventory())
+    env.client.sort_result = PlayerClientTimeout("timeout")
+    assert "超时" in run(env.skills.sort_inventory())
+
+
+def test_equip_hand_and_head_and_rejects_bad_destination(env):
+    assert "已把 iron_pickaxe 装备到主手" in run(env.skills.equip("iron_pickaxe", "hand"))
+    assert "已把 iron_helmet 装备到head" in run(env.skills.equip("iron_helmet", "head"))
+    assert env.client.calls[-1] == ("equip", "iron_helmet", "head")
+    assert "未知装备位置" in run(env.skills.equip("x", "tail"))
+    assert "未指定物品" in run(env.skills.equip(""))
+    env.client.equip_exc = PlayerClientError("item_not_found")
+    assert "装备失败" in run(env.skills.equip("diamond", "hand"))
+
+
+def test_toss_reports_remaining_and_validates_count(env):
+    out = run(env.skills.toss("cobblestone", 2))
+    assert "已丢弃 cobblestone ×2" in out and "背包剩余 68" in out
+    assert env.client.calls[-1] == ("toss", "cobblestone", 2)
+    assert "正整数" in run(env.skills.toss("cobblestone", 0))
+    assert "正整数" in run(env.skills.toss("cobblestone", "x"))
+    assert run(env.skills.toss("cobblestone", 0)) != ""
+    assert len([c for c in env.client.calls if c[0] == "toss"]) == 1
+
+
+def test_eat_reports_food_change_and_errors(env):
+    out = run(env.skills.eat())
+    assert "已吃下 bread" in out and "饥饿 14 → 18" in out
+    env.client.eat_result = PlayerClientError("no_food")
+    assert "进食失败" in run(env.skills.eat())
+
+
+def test_interact_denied_when_not_whitelisted(tmp_path):
+    st = StateStore(tmp_path / "s.sqlite3")
+    mgr = TaskManager(st)
+    client = FakeClient()
+    audit = FakeAudit()
+    skills = CharacterSkills(client, mgr, config=make_cfg(interact_targets=()), audit=audit)
+    out = run(skills.interact(0, 111, 5))
+    assert "不在授权交互白名单" in out
+    assert client.calls == []
+    assert audit.records[-1]["kind"] == "character.interact.denied"
+    st.close()
+
+
+def test_interact_allowed_only_for_whitelisted_coords(tmp_path):
+    st = StateStore(tmp_path / "s.sqlite3")
+    mgr = TaskManager(st)
+    client = FakeClient()
+    audit = FakeAudit()
+    skills = CharacterSkills(client, mgr, config=make_cfg(interact_targets=("0,111,5",)), audit=audit)
+    out = run(skills.interact(0.4, 111, 5))
+    assert "已操作 lever" in out and "位置 0,111,5" in out
+    assert client.calls[-1] == ("interact", 0, 111, 5)
+    assert audit.records[-1]["kind"] == "character.interact"
+    # neighbouring unauthorized lever is rejected, nothing sent
+    denied = run(skills.interact(1, 111, 5))
+    assert "不在授权交互白名单" in denied
+    assert len(client.calls) == 1
+    st.close()

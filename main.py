@@ -73,7 +73,10 @@ from .mcagent.link.server import (
     LinkTimeout,
 )
 from .mcagent.pipeline import PolicyEngine
+from .mcagent.player_client import create_player_client
 from .mcagent.rules import CommandPolicy
+from .mcagent.skills import CharacterSkills
+from .mcagent.tasks import TaskManager
 from .mcagent.small_ai import CallableSmallAI, UnavailableSmallAI
 
 PLUGIN_NAME = "astrbot_plugin_mcagent"
@@ -190,6 +193,10 @@ class MCAgentPlugin(Star):
         self.state: StateStore | None = None
         self.privacy: ConsentStore | None = None
         self.conversation: ConversationService | None = None
+        self.player_client = None
+        self.tasks: TaskManager | None = None
+        self.skills: CharacterSkills | None = None
+        self._last_stop_task: asyncio.Task | None = None
         self._mc_connected = False
         self._tasks: set[asyncio.Task] = set()
         self._started = False
@@ -236,7 +243,7 @@ class MCAgentPlugin(Star):
         audit_dir = Path(cfg.audit.dir) if cfg.audit.dir else data_dir / "audit"
         self.audit = AuditLog(audit_dir, enabled=cfg.audit.enabled, retention_days=cfg.audit.retention_days)
         self.identity = IdentityService(cfg, data_dir, unified_api=load_unified_api())
-        if cfg.features.privacy or cfg.features.approval:
+        if cfg.features.privacy or cfg.features.approval or cfg.features.embodiment:
             try:
                 self.state = StateStore(data_dir / "mono-a.sqlite3")
             except Exception as exc:  # noqa: BLE001
@@ -246,6 +253,16 @@ class MCAgentPlugin(Star):
             # 审批决定不能以内存字典当重启依据：状态库不可用时直接关闭审批能力。
             logger.error("[mcagent] 审批已开启但本地状态库不可用，审批能力关闭（fail-closed）")
             cfg.features.approval = False
+        if self.state is not None:
+            self.tasks = TaskManager(self.state, stop_hook=self._stop_character)
+        if cfg.features.embodiment and self.tasks is None:
+            logger.error("[mcagent] 角色控制已开启但本地状态库不可用，角色控制关闭（fail-closed）")
+            cfg.features.embodiment = False
+        if cfg.features.embodiment:
+            self.player_client = create_player_client(cfg.player_client)
+            self.skills = CharacterSkills(
+                self.player_client, self.tasks, config=cfg, audit=self.audit
+            )
         self.approval = ApprovalManager(cfg.approval, state=self.state)
         self.approval_channel = DualApprovalChannel(
             QQPrivateApprovalChannel(self._send_ops_private),
@@ -337,6 +354,30 @@ class MCAgentPlugin(Star):
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
         return task
+
+    def _stop_character(self, task_id: str) -> None:
+        """TaskManager.stop_hook: send the stop signal to the body immediately.
+
+        The task row is already persisted as ``stopped`` before this hook runs;
+        the signal is not queued behind any model request (ADR 0001 §2.3).  If
+        scheduling fails the error propagates so TaskManager reports it and the
+        caller can re-check ``/status`` instead of re-sending the action.
+        """
+
+        client = self.player_client
+        if client is None:
+            raise RuntimeError("角色执行后端未配置")
+        loop = asyncio.get_running_loop()
+        task = loop.create_task(self._send_character_stop(task_id))
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        self._last_stop_task = task
+
+    async def _send_character_stop(self, task_id: str) -> None:
+        try:
+            await self.player_client.stop(request_id=task_id)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[mcagent] 发送角色停止信号失败 task={task_id}: {exc}")
 
     async def initialize(self) -> None:
         if self.cfg is None or self.link is None:
@@ -988,6 +1029,7 @@ class MCAgentPlugin(Star):
                 actor_role=actor.role,
                 owner_name=self.cfg.owner_name,
                 approval_enabled=bool(self.cfg.features.approval),
+                embodiment_enabled=bool(self.skills is not None),
             )
             req.system_prompt = (req.system_prompt or "") + "\n\n" + note
             if self.conversation is not None:
@@ -1092,6 +1134,185 @@ class MCAgentPlugin(Star):
         except Exception as exc:  # noqa: BLE001
             return f"查询失败：{sanitize_text(str(exc), 120)}"
         return _clean(format_player_for_llm(result))
+
+    @filter.llm_tool(name="mc_character_status")
+    async def mc_character_status(self, event: AstrMessageEvent) -> str:
+        """查看你自己在游戏里的角色（mono 的化身）当前状态：是否在线、坐标、生命、饥饿、游戏模式、是否正在移动。"""
+        actor, err = self._authorize_tool(event)
+        if actor is None:
+            return err
+        if self.skills is None:
+            return "角色控制未启用"
+        return _clean(await self.skills.status())
+
+    @filter.llm_tool(name="mc_character_say")
+    async def mc_character_say(self, event: AstrMessageEvent, text: str = "") -> str:
+        """用你自己在游戏里的角色身份在 MC 公屏发言（真实玩家发言，不是系统广播）。
+
+        Args:
+            text(string): 要说的话（纯文本，去掉控制字符）。
+        """
+        actor, err = self._authorize_tool(event)
+        if actor is None:
+            return err
+        if self.skills is None:
+            return "角色控制未启用"
+        return _clean(await self.skills.say(text))
+
+    @filter.llm_tool(name="mc_character_go")
+    async def mc_character_go(
+        self,
+        event: AstrMessageEvent,
+        x: float = 0.0,
+        y: float = 0.0,
+        z: float = 0.0,
+        range_radius: int = 1,
+    ) -> str:
+        """让你自己在游戏里的角色走到指定坐标附近（自动寻路，绕障，不挖不放不传送）。
+
+        一次只能一个改变世界的任务；调用会等到到达、失败或超时。超时后不要重发，
+        先用 mc_character_status 核对位置。
+
+        Args:
+            x(number): 目标 X 坐标
+            y(number): 目标 Y 坐标
+            z(number): 目标 Z 坐标
+            range_radius(number): 允许的到达半径（格，默认 1）
+        """
+        actor, err = self._authorize_tool(event)
+        if actor is None:
+            return err
+        if self.skills is None:
+            return "角色控制未启用"
+        requester = str(actor.user_id or event.get_sender_id() or "")
+        return _clean(
+            await self.skills.go(x, y, z, requester=requester, range_radius=int(range_radius or 1))
+        )
+
+    @filter.llm_tool(name="mc_character_inventory")
+    async def mc_character_inventory(self, event: AstrMessageEvent) -> str:
+        """查看你自己在游戏里的角色背包：物品与数量、主手物品、装备槽（头/胸/腿/脚/副手）、饥饿与生命。"""
+        actor, err = self._authorize_tool(event)
+        if actor is None:
+            return err
+        if self.skills is None:
+            return "角色控制未启用"
+        return _clean(await self.skills.inventory())
+
+    @filter.llm_tool(name="mc_character_sort_inventory")
+    async def mc_character_sort_inventory(self, event: AstrMessageEvent) -> str:
+        """整理自己的背包：把同物品的散叠合并成整组（例如 40+30 变成 64+6），由脚本自动执行点击合并，不动箱子。"""
+        actor, err = self._authorize_tool(event)
+        if actor is None:
+            return err
+        if self.skills is None:
+            return "角色控制未启用"
+        return _clean(await self.skills.sort_inventory())
+
+    @filter.llm_tool(name="mc_character_equip")
+    async def mc_character_equip(self, event: AstrMessageEvent, item: str = "", destination: str = "hand") -> str:
+        """把背包里的物品装备/切换到指定位置（主手、头盔、胸甲、护腿、靴子、副手）。
+
+        Args:
+            item(string): 背包中的物品 ID，例如 iron_pickaxe、iron_helmet
+            destination(string): hand（主手）/ head / torso / legs / feet / offhand
+        """
+        actor, err = self._authorize_tool(event)
+        if actor is None:
+            return err
+        if self.skills is None:
+            return "角色控制未启用"
+        return _clean(await self.skills.equip(item, destination))
+
+    @filter.llm_tool(name="mc_character_toss")
+    async def mc_character_toss(self, event: AstrMessageEvent, item: str = "", count: int = 1) -> str:
+        """从背包丢弃指定数量的物品（只在对方明确要求时使用；丢弃后会真的落地）。
+
+        Args:
+            item(string): 物品 ID，例如 cobblestone
+            count(number): 丢弃数量（正整数）
+        """
+        actor, err = self._authorize_tool(event)
+        if actor is None:
+            return err
+        if self.skills is None:
+            return "角色控制未启用"
+        return _clean(await self.skills.toss(item, count))
+
+    @filter.llm_tool(name="mc_character_eat")
+    async def mc_character_eat(self, event: AstrMessageEvent, item: str = "") -> str:
+        """吃背包里的食物（饥饿值不足时使用；不指定则自动选第一种食物）。
+
+        Args:
+            item(string): 可选的食物 ID，例如 bread
+        """
+        actor, err = self._authorize_tool(event)
+        if actor is None:
+            return err
+        if self.skills is None:
+            return "角色控制未启用"
+        return _clean(await self.skills.eat(item or None))
+
+    @filter.llm_tool(name="mc_character_interact")
+    async def mc_character_interact(
+        self, event: AstrMessageEvent, x: float = 0.0, y: float = 0.0, z: float = 0.0
+    ) -> str:
+        """操作（开门、按按钮、拉拉杆）指定方块坐标；只对配置白名单内已授权的位置生效，未授权位置一律拒绝。
+
+        Args:
+            x(number): 方块 X 坐标
+            y(number): 方块 Y 坐标
+            z(number): 方块 Z 坐标
+        """
+        actor, err = self._authorize_tool(event)
+        if actor is None:
+            return err
+        if self.skills is None:
+            return "角色控制未启用"
+        return _clean(await self.skills.interact(x, y, z))
+
+    @filter.llm_tool(name="mc_character_follow")
+    async def mc_character_follow(self, event: AstrMessageEvent, player: str = "") -> str:
+        """让角色跟随指定的在线玩家，跟上并稳定停在其附近后完成；超时或目标离开会停止并说明。
+
+        Args:
+            player(string): 要跟随的在线玩家 MC 名
+        """
+        actor, err = self._authorize_tool(event)
+        if actor is None:
+            return err
+        if self.skills is None:
+            return "角色控制未启用"
+        requester = str(actor.user_id or event.get_sender_id() or "")
+        return _clean(await self.skills.follow(player, requester=requester))
+
+    @filter.llm_tool(name="mc_character_flee")
+    async def mc_character_flee(self, event: AstrMessageEvent) -> str:
+        """附近检测到岩浆/火/仙人掌等危险方块时，立即朝远离危险的方向躲避；没有危险时不动。"""
+        actor, err = self._authorize_tool(event)
+        if actor is None:
+            return err
+        if self.skills is None:
+            return "角色控制未启用"
+        return _clean(await self.skills.flee())
+
+    @filter.llm_tool(name="mc_character_stop")
+    async def mc_character_stop(self, event: AstrMessageEvent) -> str:
+        """立即叫停你自己在游戏里的角色正在进行的移动任务（1 秒内停止前进，任务不会自动恢复）。"""
+        actor, err = self._authorize_tool(event)
+        if actor is None:
+            return err
+        if self.skills is None:
+            return "角色控制未启用"
+        out = _clean(self.skills.stop())
+        pending = self._last_stop_task
+        self._last_stop_task = None
+        if pending is not None:
+            try:
+                await asyncio.wait_for(asyncio.shield(pending), timeout=5.0)
+            except Exception:  # noqa: BLE001
+                out += "（停止信号可能仍在发送，请用角色状态核对）"
+        return out
 
     @filter.llm_tool(name="mc_command_exec")
     async def mc_command_exec(self, event: AstrMessageEvent, command: str = "") -> str:

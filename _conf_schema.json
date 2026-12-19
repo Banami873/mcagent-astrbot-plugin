@@ -483,6 +483,12 @@
         "type": "float",
         "default": 120.0,
         "hint": "超过该时长自动结束跟随并汇报。"
+      },
+      "interact_targets": {
+        "description": "允许方块交互的坐标白名单",
+        "type": "string",
+        "default": "",
+        "hint": "G07 授权练习区：分号分隔的方块坐标，如 \"0,111,5;1,111,5\"。只允许对这些位置的门/按钮/拉杆操作；留空表示全部拒绝（fail-closed）。"
       }
     }
   },

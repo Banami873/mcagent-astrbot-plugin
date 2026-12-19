@@ -1,0 +1,595 @@
+"""High-level player skills for mono's in-game body (G01 / G08 / G12, ADR 0001 §2.3).
+
+This module is glue only: every movement, chat or stop is delegated to the
+configured ``player_client`` backend (``mcagent-body`` sidecar) and every
+world-touching action goes through the single ``TaskManager`` state machine.
+No protocol/action engine lives here.
+
+Skills implemented so far only use the Phase 2 whitelist that has been
+smoke-verified through Gate 0: ``status`` / ``say`` / ``move`` / ``stop``.
+L1 routes (inventory / eat / equip / interact / follow / flee / screenshot)
+are added only after the sidecar implements and smoke-verifies each route.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import re
+import time
+import uuid
+from typing import Any, Callable, Awaitable
+
+from .player_client import (
+    PlayerClientError,
+    PlayerClientTimeout,
+    PlayerClientUnavailable,
+    connection_state,
+    distance,
+    self_position,
+)
+from .tasks import ACTIVE_STATUSES, TaskManager
+
+SKILL_VERSIONS = {
+    "status": "character.status@1",
+    "say": "character.say@1",
+    "move": "character.move@1",
+    "stop": "character.stop@1",
+    "inventory": "character.inventory@1",
+    "sort_inventory": "character.inventory.sort@1",
+    "equip": "character.equip@1",
+    "toss": "character.toss@1",
+    "eat": "character.eat@1",
+    "interact": "character.interact@1",
+    "follow": "character.follow@1",
+    "flee": "character.flee@1",
+}
+SKILLS = tuple(SKILL_VERSIONS.values())
+EQUIP_DESTINATIONS = ("hand", "head", "torso", "legs", "feet", "offhand")
+
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def clean_chat(text: Any, max_length: int = 256) -> str:
+    """Strip control characters and clamp to the configured chat length."""
+
+    value = "" if text is None else str(text)
+    value = _CTRL_RE.sub(" ", value.replace("\r", " ").replace("\n", " ")).strip()
+    if len(value) > max_length:
+        value = value[:max_length]
+    return value
+
+
+def format_status(status: dict[str, Any]) -> str:
+    """Render a backend ``/status`` response as a short Chinese fact sheet."""
+
+    if not isinstance(status, dict):
+        return "角色状态不可用"
+    state = connection_state(status)
+    labels = {
+        "connected": "在线",
+        "connecting": "连接中",
+        "manual_exit": "已手动退出（不会自动重连）",
+        "disconnected": "已断线（会自动重连）",
+        "unknown": "状态未知",
+    }
+    lines = [f"角色状态：{labels.get(state, state)}"]
+    me = status.get("self")
+    if isinstance(me, dict):
+        pos = me.get("position") if isinstance(me.get("position"), dict) else me
+        try:
+            lines.append(f"坐标：({float(pos['x']):.2f}, {float(pos['y']):.2f}, {float(pos['z']):.2f})")
+        except (KeyError, TypeError, ValueError):
+            pass
+        parts = []
+        if me.get("health") is not None:
+            parts.append(f"生命 {me.get('health')}")
+        if me.get("food") is not None:
+            parts.append(f"饥饿 {me.get('food')}")
+        if me.get("gamemode"):
+            parts.append(f"模式 {me.get('gamemode')}")
+        if parts:
+            lines.append("，".join(parts))
+        if me.get("on_ground") is False:
+            lines.append("不在浮空平台上（可能悬空/下落中）")
+    motion = status.get("motion")
+    if isinstance(motion, dict) and motion.get("type") == "follow":
+        dist = motion.get("distance")
+        lines.append(
+            f"正在跟随 {motion.get('player')}（距目标 {dist if dist is not None else '未知'} 格，"
+            f"目标距离 {motion.get('range')} 格内视为跟上）"
+        )
+    elif isinstance(motion, dict):
+        target = motion.get("target") or {}
+        lines.append(
+            f"进行中的移动：请求 {motion.get('request_id')} → ({target.get('x')}, {target.get('y')}, {target.get('z')})"
+        )
+    elif state == "connected":
+        lines.append("当前没有进行中的移动")
+    players = status.get("players")
+    if isinstance(players, list):
+        lines.append(f"附近/服务器可见玩家数：{len(players)}")
+    if state == "disconnected" and status.get("disconnect_reason"):
+        lines.append(f"断线原因：{status.get('disconnect_reason')}")
+    if status.get("dead") is True:
+        lines.append("已死亡：等待复活；复活后需重新核对位置与背包")
+    deaths = status.get("death_count")
+    if isinstance(deaths, int) and deaths > 0:
+        death = status.get("last_death")
+        where = ""
+        if isinstance(death, dict):
+            where = f" 于 ({death.get('x')}, {death.get('y')}, {death.get('z')})"
+        lines.append(f"累计死亡 {deaths} 次，最近一次{where}")
+    respawn = status.get("last_respawn")
+    if isinstance(respawn, dict):
+        lines.append(f"最近复活位置：({respawn.get('x')}, {respawn.get('y')}, {respawn.get('z')})")
+    return "\n".join(lines)
+
+
+def format_inventory(data: dict[str, Any]) -> str:
+    """Render ``GET /inventory`` as a short Chinese item sheet (G04)."""
+
+    if not isinstance(data, dict):
+        return "背包信息不可用"
+    items = data.get("items") if isinstance(data.get("items"), list) else []
+
+    def _label(entry: Any) -> str:
+        if not isinstance(entry, dict):
+            return "无"
+        return f"{entry.get('name')} ×{entry.get('count')}"
+
+    lines = [f"背包共 {data.get('total_count', sum(int(i.get('count') or 0) for i in items if isinstance(i, dict)))} 件物品"]
+    held = data.get("held_item")
+    lines.append(f"主手：{_label(held)}" + (f"（快捷栏槽 {data.get('held_slot')}）" if data.get("held_slot") is not None else ""))
+    equip = data.get("equipment") if isinstance(data.get("equipment"), dict) else {}
+    lines.append(
+        "装备：头 {} / 胸 {} / 腿 {} / 脚 {} / 副手 {}".format(
+            _label(equip.get("head")), _label(equip.get("torso")), _label(equip.get("legs")),
+            _label(equip.get("feet")), _label(equip.get("offhand")),
+        )
+    )
+    if items:
+        lines.append("物品：")
+        for entry in items:
+            if isinstance(entry, dict):
+                lines.append(f"- {entry.get('name')} ×{entry.get('count')}（槽位 {entry.get('slot')}）")
+    else:
+        lines.append("物品：空")
+    if data.get("food") is not None or data.get("health") is not None:
+        lines.append(f"生命 {data.get('health')}，饥饿 {data.get('food')}")
+    return "\n".join(lines)
+
+
+class CharacterSkills:
+    """Thin skill facade over ``player_client`` + ``TaskManager``.
+
+    ``notify`` (optional) receives completion/failure texts for background
+    tasks.  ``audit`` (optional) receives ``character.*`` audit records.
+    """
+
+    def __init__(
+        self,
+        client: Any,
+        tasks: TaskManager,
+        *,
+        config: Any,
+        notify: Callable[[str], Any] | None = None,
+        audit: Any | None = None,
+        sleep: Callable[[float], Awaitable[Any]] | None = None,
+        monotonic: Callable[[], float] | None = None,
+    ):
+        self.client = client
+        self.tasks = tasks
+        self.config = config
+        self.notify = notify
+        self.audit = audit
+        self._sleep = sleep or asyncio.sleep
+        self._monotonic = monotonic or time.monotonic
+
+    # ------------------------------------------------------------------ helpers
+    def _audit(self, record: dict[str, Any]) -> None:
+        if self.audit is None:
+            return
+        try:
+            self.audit.write(record)
+        except Exception:  # noqa: BLE001
+            pass
+
+    async def _read_status(self) -> dict[str, Any] | None:
+        try:
+            status = await self.client.status()
+        except PlayerClientError:
+            return None
+        return status if isinstance(status, dict) else None
+
+    def _resolve_unknown(self, task_id: str, target: tuple[float, float, float], range_radius: int, reason: str) -> str:
+        """After an ambiguous write: mark unknown, then verify by a read-only status check."""
+
+        marked = self.tasks.mark_unknown(task_id, reason)
+        if not marked.ok:
+            return f"任务 {task_id} 状态未能标记为结果未知：{marked.message}"
+        return f"任务 {task_id} 结果未知（{reason}）。不重发动作，请用角色状态核对是否已到达 {target}。"
+
+    async def _verify_unknown(
+        self, task_id: str, target: tuple[float, float, float], range_radius: int
+    ) -> str:
+        status = await self._read_status()
+        pos = self_position(status) if status else None
+        if pos is None:
+            return f"任务 {task_id} 结果未知，且暂时读不到角色位置；不能确认是否完成，不重发。"
+        reached = distance(pos, target) <= float(range_radius) + 1.0
+        resolved = self.tasks.resolve_unknown(task_id, verified="already_done" if reached else "not_done")
+        if not resolved.ok:
+            return f"任务 {task_id} 结果未知，核对结果落库失败：{resolved.message}"
+        if reached:
+            return f"已核对：角色已到达目标附近，任务 {task_id} 完成。"
+        return f"已核对：角色尚未到达目标，任务 {task_id} 已暂停等待复核（不自动重发）。"
+
+    # ------------------------------------------------------------------ skills
+    async def status(self) -> str:
+        try:
+            data = await self.client.status()
+        except PlayerClientTimeout:
+            return "角色状态查询超时，当前状态未知"
+        except PlayerClientError as exc:
+            return f"角色状态不可用：{exc}"
+        return format_status(data)
+
+    async def say(self, text: Any) -> str:
+        cleaned = clean_chat(text, int(getattr(getattr(self.config, "limits", None), "chat_max_length", 256)))
+        if not cleaned:
+            return "拒绝：发言内容为空"
+        try:
+            result = await self.client.chat(cleaned)
+        except PlayerClientTimeout:
+            return "发言请求超时，是否已发出未知"
+        except PlayerClientError as exc:
+            return f"发言失败：{exc}"
+        accepted = bool(result.get("accepted", True)) if isinstance(result, dict) else False
+        self._audit({"kind": "character.say", "length": len(cleaned), "accepted": accepted})
+        return "已在游戏内发言" if accepted else "服务端未接受发言"
+
+    async def go(
+        self,
+        x: float,
+        y: float,
+        z: float,
+        *,
+        requester: str = "",
+        range_radius: int = 1,
+        task_id: str | None = None,
+        timeout_ms: int | None = None,
+    ) -> str:
+        try:
+            tx, ty, tz = float(x), float(y), float(z)
+        except (TypeError, ValueError):
+            return "拒绝：坐标无效"
+        radius = max(1, int(range_radius or 1))
+        tid = str(task_id or f"char-go-{uuid.uuid4().hex[:8]}").strip()
+        goal = f"move_to({tx:g},{ty:g},{tz:g},range={radius})"
+        existing = self.tasks.get(tid)
+        if existing is not None:
+            if existing["goal"] != goal:
+                return "拒绝：同号不同目标"
+            if existing["status"] != "pending":
+                return f"任务 {tid} 已存在（状态 {existing['status']}），不重复执行"
+        else:
+            status = await self._read_status()
+            if status is None or connection_state(status) != "connected":
+                return "角色当前不在线，未创建任务"
+            if status.get("dead") is True:
+                return "角色已死亡、尚未复活完成；复活并核对位置与背包前不接受新任务"
+            pos = self_position(status)
+            pc = self.config.player_client
+            max_distance = float(getattr(pc, "max_move_distance", 256.0))
+            if pos is not None and distance(pos, (tx, ty, tz)) > max_distance:
+                return f"拒绝：目标距离超过上限 {max_distance:g} 格"
+            submitted = self.tasks.submit(
+                task_id=tid,
+                source="user",
+                requester=requester or "unknown",
+                goal=goal,
+                action_scope="move",
+                quantity=1,
+            )
+            if not submitted.ok:
+                return f"拒绝：{submitted.message}"
+        started = self.tasks.start(tid, skill_version=SKILL_VERSIONS["move"])
+        if not started.ok:
+            return f"拒绝：{started.message}"
+        # Write intent is recorded before the write call (SPEC §2.2).
+        self.tasks.mark_step(tid, "intent:move", intent_emitted=True)
+
+        pc = self.config.player_client
+        wait_ms = int(timeout_ms) if timeout_ms is not None else int(
+            float(getattr(pc, "nav_timeout_seconds", 65.0)) * 1000
+        )
+        self._audit({"kind": "character.move.started", "task_id": tid, "target": [tx, ty, tz], "range": radius})
+        try:
+            result = await self.client.move(tx, ty, tz, range_radius=radius, timeout_ms=wait_ms, request_id=tid)
+        except PlayerClientTimeout:
+            self._audit({"kind": "character.move.unknown", "task_id": tid, "reason": "timeout"})
+            return await self._timeout_result(tid, (tx, ty, tz), radius)
+        except PlayerClientUnavailable as exc:
+            self._audit({"kind": "character.move.unknown", "task_id": tid, "reason": "unavailable"})
+            return self._resolve_unknown(tid, (tx, ty, tz), radius, f"执行后端不可达：{exc}")
+        except PlayerClientError as exc:
+            self.tasks.fail(tid, str(exc))
+            self._audit({"kind": "character.move.failed", "task_id": tid, "reason": str(exc)})
+            return f"移动失败：{exc}"
+
+        outcome = str(result.get("result") or "") if isinstance(result, dict) else ""
+        elapsed = result.get("elapsed_ms") if isinstance(result, dict) else None
+        if outcome == "arrived":
+            self.tasks.complete(tid, completed=1, remaining=0)
+            self._audit({"kind": "character.move.completed", "task_id": tid, "elapsed_ms": elapsed})
+            return f"已到达目标附近（任务 {tid}{f'，耗时 {elapsed} ms' if elapsed is not None else ''}）"
+        if outcome == "stopped":
+            task = self.tasks.get(tid)
+            if task is not None and task["status"] in ACTIVE_STATUSES:
+                self.tasks.stop(tid)
+            self._audit({"kind": "character.move.stopped", "task_id": tid})
+            return f"移动已被叫停（任务 {tid}）"
+        if outcome in {"timeout", "disconnected"}:
+            self._audit({"kind": "character.move.unknown", "task_id": tid, "reason": outcome})
+            return self._resolve_unknown(tid, (tx, ty, tz), radius, f"后端返回 {outcome}")
+        if outcome == "no_path":
+            self.tasks.fail(tid, "no_path：没有可行路径（可能被完全封闭或无法到达）")
+            self._audit({"kind": "character.move.failed", "task_id": tid, "reason": "no_path"})
+            return f"无法到达目标：没有可行路径（目标可能被完全封闭或不可到达），任务 {tid} 已停止"
+        if outcome == "stuck":
+            replans = result.get("replans") if isinstance(result, dict) else None
+            self.tasks.pause(tid, f"卡住：已改路重试 {replans if replans is not None else '?'} 次仍无位移")
+            self._audit({"kind": "character.move.stuck", "task_id": tid, "replans": replans})
+            return (
+                f"角色卡住了：原地无位移，已尝试改路重试 {replans if replans is not None else '?'} 次仍不通，"
+                f"任务 {tid} 已暂停并停止移动（需重新委托）"
+            )
+        if outcome == "died":
+            self.tasks.fail(tid, "角色死亡，任务已停止")
+            self._audit({"kind": "character.move.died", "task_id": tid})
+            return f"角色死亡，任务 {tid} 已停止。已记录死亡位置；复活后需重新核对位置与背包才能接受新任务。"
+        self.tasks.fail(tid, f"未知结果 {outcome or 'empty'}")
+        return f"移动失败：后端返回未知结果 {outcome or '（空）'}"
+
+    async def _timeout_result(self, task_id: str, target: tuple[float, float, float], radius: int) -> str:
+        text = self._resolve_unknown(task_id, target, radius, "后端响应超时")
+        # 超时后只做只读核对，绝不重发动作（SPEC §2.1「结果未知」）。
+        verify = await self._verify_unknown(task_id, target, radius)
+        return f"{text}\n{verify}"
+
+    # ------------------------------------------------------------------ inventory / equip / toss / eat / interact
+    async def inventory(self) -> str:
+        try:
+            data = await self.client.inventory()
+        except PlayerClientTimeout:
+            return "背包查询超时，当前背包未知"
+        except PlayerClientError as exc:
+            return f"背包读取失败：{exc}"
+        return format_inventory(data)
+
+    async def sort_inventory(self) -> str:
+        """整理背包：合并同物品散叠（40+30 → 64+6），机械点击序列由 sidecar 脚本完成。"""
+        try:
+            result = await self.client.sort_inventory()
+        except PlayerClientTimeout:
+            return "背包整理超时，请先查看背包核对结果"
+        except PlayerClientError as exc:
+            return f"背包整理失败：{exc}"
+        info = result.get("sorted") if isinstance(result, dict) else None
+        inv = result.get("inventory") if isinstance(result, dict) else None
+        merges = int(info.get("merges") or 0) if isinstance(info, dict) else 0
+        total = inv.get("total_count") if isinstance(inv, dict) else None
+        self._audit({"kind": "character.sort_inventory", "merges": merges, "total": total})
+        if merges == 0:
+            return "背包已整理：没有可合并的同物品散叠，未移动物品"
+        items = inv.get("items") if isinstance(inv, dict) and isinstance(inv.get("items"), list) else []
+        parts = []
+        for it in items:
+            if isinstance(it, dict):
+                parts.append(f"{it.get('name')} ×{it.get('count')}")
+        detail = f"；当前物品：{'、'.join(parts)}" if parts else ""
+        return f"背包已整理：合并 {merges} 次，共 {total} 件{detail}"
+
+    async def equip(self, item: Any, destination: str = "hand") -> str:
+        name = str(item or "").strip()
+        dest = str(destination or "hand").strip().lower()
+        if not name:
+            return "拒绝：未指定物品名"
+        if dest not in EQUIP_DESTINATIONS:
+            return f"拒绝：未知装备位置 {dest}（可选：{'/'.join(EQUIP_DESTINATIONS)}）"
+        try:
+            result = await self.client.equip(name, dest)
+        except PlayerClientError as exc:
+            return f"装备失败：{exc}"
+        self._audit({"kind": "character.equip", "item": name, "destination": dest})
+        place = "主手" if dest == "hand" else dest
+        return f"已把 {name} 装备到{place}"
+
+    async def toss(self, item: Any, count: int = 1) -> str:
+        name = str(item or "").strip()
+        if not name:
+            return "拒绝：未指定物品名"
+        try:
+            n = int(count)
+        except (TypeError, ValueError):
+            return "拒绝：丢弃数量必须是正整数"
+        if n < 1:
+            return "拒绝：丢弃数量必须是正整数"
+        try:
+            result = await self.client.toss(name, n)
+        except PlayerClientError as exc:
+            return f"丢弃失败：{exc}"
+        remaining = None
+        inv = result.get("inventory") if isinstance(result, dict) else None
+        if isinstance(inv, dict) and isinstance(inv.get("items"), list):
+            remaining = sum(
+                int(i.get("count") or 0) for i in inv["items"] if isinstance(i, dict) and i.get("name") == name
+            )
+        self._audit({"kind": "character.toss", "item": name, "count": n, "remaining": remaining})
+        tail = f"（背包剩余 {remaining}）" if remaining is not None else ""
+        return f"已丢弃 {name} ×{n}{tail}，请以背包与地面核对为准"
+
+    async def eat(self, item: Any = None) -> str:
+        name = str(item).strip() if item else None
+        try:
+            result = await self.client.eat(name)
+        except PlayerClientError as exc:
+            return f"进食失败：{exc}"
+        ate = result.get("ate") if isinstance(result, dict) else None
+        eaten = ate.get("name") if isinstance(ate, dict) else (name or "食物")
+        before = result.get("food_before") if isinstance(result, dict) else None
+        after = result.get("food_after") if isinstance(result, dict) else None
+        self._audit({"kind": "character.eat", "item": eaten, "before": before, "after": after})
+        if before is not None and after is not None:
+            return f"已吃下 {eaten}（饥饿 {before} → {after}）"
+        return f"已吃下 {eaten}"
+
+    async def interact(self, x: float, y: float, z: float) -> str:
+        try:
+            bx, by, bz = int(float(x)), int(float(y)), int(float(z))
+        except (TypeError, ValueError):
+            return "拒绝：坐标无效"
+        key = f"{bx},{by},{bz}"
+        allowed = tuple(getattr(getattr(self.config, "player_client", None), "interact_targets", ()) or ())
+        if key not in allowed:
+            self._audit({"kind": "character.interact.denied", "target": key})
+            return f"拒绝：位置 ({key}) 不在授权交互白名单内，未操作任何方块"
+        try:
+            result = await self.client.interact(bx, by, bz)
+        except PlayerClientError as exc:
+            return f"交互失败：{exc}"
+        block = result.get("interacted") if isinstance(result, dict) else None
+        block_name = block.get("name") if isinstance(block, dict) else "方块"
+        self._audit({"kind": "character.interact", "target": key, "block": block_name})
+        return f"已操作 {block_name}（位置 {key}）"
+
+    # ------------------------------------------------------------------ follow / flee
+    async def follow(
+        self,
+        player: Any,
+        *,
+        requester: str = "",
+        task_id: str | None = None,
+        timeout_seconds: float | None = None,
+    ) -> str:
+        """Follow an online player until caught up (stable within follow_distance) or timeout (G06)."""
+
+        name = str(player or "").strip()
+        if not re.fullmatch(r"[A-Za-z0-9_]{1,16}", name):
+            return "拒绝：玩家名无效"
+        pc = self.config.player_client
+        distance_limit = float(getattr(pc, "follow_distance", 3.0))
+        interval = float(getattr(pc, "follow_interval_seconds", 2.0))
+        total = float(timeout_seconds) if timeout_seconds is not None else float(
+            getattr(pc, "follow_timeout_seconds", 120.0)
+        )
+        tid = str(task_id or f"char-follow-{uuid.uuid4().hex[:8]}").strip()
+        goal = f"follow({name},distance={distance_limit:g})"
+        existing = self.tasks.get(tid)
+        if existing is not None:
+            if existing["goal"] != goal:
+                return "拒绝：同号不同目标"
+            if existing["status"] != "pending":
+                return f"任务 {tid} 已存在（状态 {existing['status']}），不重复执行"
+        else:
+            status = await self._read_status()
+            if status is None or connection_state(status) != "connected":
+                return "角色当前不在线，未创建任务"
+            if status.get("dead") is True:
+                return "角色已死亡、尚未复活完成；复活并核对位置与背包前不接受新任务"
+            players = status.get("players")
+            if isinstance(players, list) and name not in players:
+                return f"玩家 {name} 当前不在线或不可见，未创建任务"
+            submitted = self.tasks.submit(
+                task_id=tid,
+                source="user",
+                requester=requester or "unknown",
+                goal=goal,
+                action_scope="follow",
+                quantity=1,
+            )
+            if not submitted.ok:
+                return f"拒绝：{submitted.message}"
+        started = self.tasks.start(tid, skill_version=SKILL_VERSIONS["follow"])
+        if not started.ok:
+            return f"拒绝：{started.message}"
+        self.tasks.mark_step(tid, "intent:follow")
+        timeout_ms = int(total * 1000)
+        try:
+            await self.client.follow(name, range_radius=max(1, int(round(distance_limit))), timeout_ms=timeout_ms, request_id=tid)
+        except PlayerClientError as exc:
+            self.tasks.fail(tid, f"跟随启动失败：{exc}")
+            return f"跟随失败：{exc}"
+
+        began = self._monotonic()
+        streak = 0
+        last_distance: float | None = None
+        while self._monotonic() - began < total:
+            await self._sleep(interval)
+            status = await self._read_status()
+            if status is None or connection_state(status) != "connected":
+                await self._safe_stop(tid)
+                self.tasks.fail(tid, "跟随中角色断线")
+                return f"跟随失败：角色断线（任务 {tid}）"
+            motion = status.get("motion")
+            if not isinstance(motion, dict) or motion.get("type") != "follow":
+                last_follow = status.get("last_follow") or {}
+                reason = last_follow.get("reason") if isinstance(last_follow, dict) else None
+                self.tasks.fail(tid, f"跟随中断：{reason or '目标离开或已停止'}")
+                return f"跟随中断（{reason or '目标离开或已停止'}），任务 {tid} 已停止"
+            dist = motion.get("distance")
+            if dist is None:
+                streak = 0
+                continue
+            last_distance = float(dist)
+            if last_distance <= distance_limit:
+                streak += 1
+                if streak >= 2:
+                    await self._safe_stop(tid)
+                    self.tasks.complete(tid, completed=1, remaining=0)
+                    self._audit({"kind": "character.follow.completed", "task_id": tid, "distance": last_distance})
+                    return f"已跟上 {name}（距离 {last_distance:g} 格，任务 {tid} 完成）"
+            else:
+                streak = 0
+        await self._safe_stop(tid)
+        self.tasks.fail(tid, f"跟随超时（{total:g} 秒）")
+        tail = f"，最后距离 {last_distance:g} 格" if last_distance is not None else ""
+        return f"跟随超时（{total:g} 秒{tail}），任务 {tid} 已停止"
+
+    async def _safe_stop(self, request_id: str | None = None) -> None:
+        try:
+            await self.client.stop(request_id=request_id)
+        except PlayerClientError:
+            pass
+
+    async def flee(self, timeout_ms: int | None = None) -> str:
+        """Move away from the nearest hazard block if one is close (sidecar rule-based)."""
+
+        try:
+            result = await self.client.flee(timeout_ms=int(timeout_ms) if timeout_ms else 5000)
+        except PlayerClientError as exc:
+            return f"避险失败：{exc}"
+        if not isinstance(result, dict) or not result.get("fled"):
+            return "附近没有检测到需要躲避的危险方块，未移动"
+        threat = result.get("threat") or {}
+        self._audit({"kind": "character.flee", "threat": threat, "result": result.get("result")})
+        outcome = result.get("result")
+        if outcome == "arrived":
+            return f"已避开危险（{threat}）并移动到安全位置"
+        if outcome == "hazard":
+            return "避险途中危险监测再次触发，已立即停下"
+        return f"已向远离危险方向移动，但未到达目标位置（{outcome or '未知'}）"
+
+    def stop(self, task_id: str | None = None) -> str:
+        task = self.tasks.get(task_id) if task_id else self.tasks.active_task()
+        if task is None:
+            return "当前没有进行中的任务"
+        if task["status"] not in ACTIVE_STATUSES:
+            return f"任务 {task['task_id']} 已是 {task['status']}，无需叫停"
+        result = self.tasks.stop(task["task_id"])
+        self._audit({"kind": "character.stop", "task_id": task["task_id"], "ok": bool(result.ok)})
+        if not result.ok:
+            return f"叫停失败：{result.message}"
+        if result.message:
+            return f"已标记任务 {task['task_id']} 停止，但{result.message}"
+        return f"已叫停任务 {task['task_id']}"

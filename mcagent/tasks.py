@@ -123,6 +123,14 @@ class TaskManager:
     def missing_skill(self, task_id: str, needed: str) -> TaskResult:
         return self._update(task_id, ("pending",), status="missing_skill", reason=f"缺少技能：{needed}")
 
+    def fail(self, task_id: str, reason: str) -> TaskResult:
+        """Mark a non-final task failed (e.g. backend rejected before any write).
+
+        ``unknown_result`` tasks must be resolved by verification first.
+        """
+
+        return self._update(task_id, ("pending", "running", "paused"), status="failed", reason=reason)
+
     def pause(self, task_id: str, reason: str) -> TaskResult:
         return self._update(task_id, ("running",), status="paused", reason=reason)
 

@@ -59,3 +59,30 @@ def test_approval_disabled_omits_approval_lines():
     )
     assert "审批" not in note
     assert "is_bot=true" in note
+
+
+def test_embodiment_note_only_when_enabled():
+    off = build_llm_context(is_private=True, sender_name="Alice", actor_name="Alice", actor_role="member")
+    assert "mc_character_go" not in off
+    on = build_llm_context(
+        is_private=True, sender_name="Alice", actor_name="Alice", actor_role="member",
+        embodiment_enabled=True,
+    )
+    assert "角色控制已启用" in on and "mc_character_go" in on
+    assert "超时后不要重发" in on
+    for tool in (
+        "mc_character_status",
+        "mc_character_say",
+        "mc_character_inventory",
+        "mc_character_sort_inventory",
+        "mc_character_equip",
+        "mc_character_toss",
+        "mc_character_eat",
+        "mc_character_interact",
+        "mc_character_follow",
+        "mc_character_flee",
+        "mc_character_stop",
+    ):
+        assert tool in on
+    assert "未授权会被拒绝" in on
+    assert "动作由程序执行和核对" in on

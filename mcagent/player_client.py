@@ -221,6 +221,55 @@ class McagentBodyClient(_LoopbackClient):
             payload["request_id"] = str(request_id)
         return await self._request("POST", "/stop", payload)
 
+    # ---------------------------------------------------------------- L1 routes
+    # 以下路由仅在 sidecar 实现并经实机冒烟后由 skills 暴露给 LLM；未冒烟前不新增。
+    async def inventory(self) -> dict[str, Any]:
+        return await self._request("GET", "/inventory")
+
+    async def sort_inventory(self) -> dict[str, Any]:
+        return await self._request("POST", "/sort", {})
+
+    async def equip(self, item: str, destination: str = "hand") -> dict[str, Any]:
+        return await self._request("POST", "/equip", {"item": str(item), "destination": str(destination)})
+
+    async def toss(self, item: str, count: int) -> dict[str, Any]:
+        return await self._request("POST", "/toss", {"item": str(item), "count": int(count)})
+
+    async def eat(self, item: str | None = None) -> dict[str, Any]:
+        payload: dict[str, Any] = {}
+        if item:
+            payload["item"] = str(item)
+        return await self._request("POST", "/eat", payload)
+
+    async def interact(self, x: float, y: float, z: float) -> dict[str, Any]:
+        return await self._request("POST", "/interact", {"x": float(x), "y": float(y), "z": float(z)})
+
+    async def follow(
+        self,
+        player: str,
+        *,
+        range_radius: int = 2,
+        timeout_ms: int = 60000,
+        request_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Start dynamic following (returns immediately; ``/status`` shows motion)."""
+
+        payload: dict[str, Any] = {
+            "player": str(player),
+            "range": int(range_radius),
+            "timeout_ms": int(timeout_ms),
+        }
+        if request_id:
+            payload["request_id"] = str(request_id)
+        return await self._request("POST", "/follow", payload)
+
+    async def flee(self, *, timeout_ms: int = 5000, request_id: str | None = None) -> dict[str, Any]:
+        payload: dict[str, Any] = {"timeout_ms": int(timeout_ms)}
+        if request_id:
+            payload["request_id"] = str(request_id)
+        http_timeout = max(self.timeout_seconds, int(timeout_ms) / 1000.0 + 5.0)
+        return await self._request("POST", "/flee", payload, timeout=http_timeout)
+
 
 def create_player_client(config: Any) -> _LoopbackClient:
     """Build the configured backend client from ``PlayerClientConfig``.

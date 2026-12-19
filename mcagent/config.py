@@ -101,6 +101,9 @@ class PlayerClientConfig:
     follow_interval_seconds: float = 2.0
     follow_distance: float = 3.0  # 距目标不超过该距离视为“跟上了”
     follow_timeout_seconds: float = 120.0
+    # G07：允许方块交互（门/按钮/拉杆）的坐标白名单，元素形如 "x,y,z"（整数方块坐标）。
+    # 留空 = 全部拒绝（fail-closed）：未授权拉杆不因邻近而误触。
+    interact_targets: tuple[str, ...] = ()
 
 
 @dataclass
@@ -363,6 +366,7 @@ def load_config(raw: Mapping[str, Any] | None, env: Mapping[str, str] | None = N
             follow_timeout_seconds=_as_float(
                 player_raw.get("follow_timeout_seconds"), 120.0, "player_client.follow_timeout_seconds"
             ),
+            interact_targets=_parse_interact_targets(player_raw.get("interact_targets")),
         ),
         command_table_path=str(raw.get("command_table_path") or "").strip(),
         data_dir=str(raw.get("data_dir") or "").strip(),
@@ -373,6 +377,30 @@ def load_config(raw: Mapping[str, Any] | None, env: Mapping[str, str] | None = N
 
     validate_config(cfg)
     return cfg
+
+
+def _parse_interact_targets(value: Any) -> tuple[str, ...]:
+    """Parse G07 interaction whitelist: ``["x,y,z", ...]`` or ``"x,y,z;x,y,z"``."""
+
+    if value is None:
+        return ()
+    if isinstance(value, str):
+        items = [part.strip() for part in value.split(";") if part.strip()]
+    elif isinstance(value, (list, tuple)):
+        items = [str(part).strip() for part in value if str(part).strip()]
+    else:
+        raise ConfigError("player_client.interact_targets 必须是坐标列表或分号分隔字符串")
+    out: list[str] = []
+    for item in items:
+        parts = [p.strip() for p in item.split(",")]
+        if len(parts) != 3:
+            raise ConfigError(f"player_client.interact_targets 坐标格式应为 x,y,z：{item!r}")
+        try:
+            coords = tuple(int(float(p)) for p in parts)
+        except ValueError as exc:
+            raise ConfigError(f"player_client.interact_targets 坐标无效：{item!r}") from exc
+        out.append(f"{coords[0]},{coords[1]},{coords[2]}")
+    return tuple(dict.fromkeys(out))
 
 
 def _parse_admins(value: Any) -> list[AdminConfig]:
