@@ -96,12 +96,15 @@ class FeaturesConfig:
     approval: bool = True
     knowledge: bool = False
     embodiment: bool = False
+    privacy: bool = False
 
 
 @dataclass
 class BridgeConfig:
     mc_to_qq_prefix: str = "[MC]"
     qq_to_mc_prefix: str = "[QQ]"
+    qq_trigger_prefix: str = "#mc"
+    qq_offline_prefix: str = "[QQ·离线]"
     ops_group_id: str = ""
     mapping: list[dict[str, str]] = field(default_factory=list)
 
@@ -111,6 +114,12 @@ class AdminConfig:
     name: str = ""
     mc_name: str = ""
     identities: list[dict[str, str]] = field(default_factory=list)
+
+
+@dataclass
+class BudgetConfig:
+    daily_autonomous_tokens: int = 500000
+    timezone: str = "Asia/Shanghai"
 
 
 @dataclass
@@ -133,6 +142,7 @@ class Config:
     bridge: BridgeConfig = field(default_factory=BridgeConfig)
     admins: list[AdminConfig] = field(default_factory=list)
     audit: AuditConfig = field(default_factory=AuditConfig)
+    budget: BudgetConfig = field(default_factory=BudgetConfig)
     command_table_path: str = ""
     data_dir: str = ""
 
@@ -221,6 +231,7 @@ def load_config(raw: Mapping[str, Any] | None, env: Mapping[str, str] | None = N
     features_raw = dict(raw.get("features") or {})
     bridge_raw = dict(raw.get("bridge") or {})
     audit_raw = dict(raw.get("audit") or {})
+    budget_raw = dict(raw.get("budget") or {})
 
     token_env = str(link_raw.get("token_env") or TOKEN_ENV_DEFAULT).strip() or TOKEN_ENV_DEFAULT
     token = str(link_raw.get("token") or "").strip() or str(env.get(token_env, "") or "").strip()
@@ -293,10 +304,13 @@ def load_config(raw: Mapping[str, Any] | None, env: Mapping[str, str] | None = N
             approval=_as_bool(features_raw.get("approval"), True),
             knowledge=_as_bool(features_raw.get("knowledge"), False),
             embodiment=_as_bool(features_raw.get("embodiment"), False),
+            privacy=_as_bool(features_raw.get("privacy"), False),
         ),
         bridge=BridgeConfig(
             mc_to_qq_prefix=str(bridge_raw.get("mc_to_qq_prefix") or "[MC]").strip() or "[MC]",
             qq_to_mc_prefix=str(bridge_raw.get("qq_to_mc_prefix") or "[QQ]").strip() or "[QQ]",
+            qq_trigger_prefix=str(bridge_raw.get("qq_trigger_prefix") or "#mc").strip() or "#mc",
+            qq_offline_prefix=str(bridge_raw.get("qq_offline_prefix") or "[QQ·离线]").strip() or "[QQ·离线]",
             ops_group_id=str(bridge_raw.get("ops_group_id") or "").strip(),
             mapping=_as_json_list(bridge_raw.get("mapping"), "bridge.mapping"),
         ),
@@ -305,6 +319,12 @@ def load_config(raw: Mapping[str, Any] | None, env: Mapping[str, str] | None = N
             enabled=_as_bool(audit_raw.get("enabled"), True),
             dir=str(audit_raw.get("dir") or "").strip(),
             retention_days=_as_int(audit_raw.get("retention_days"), 30, "audit.retention_days"),
+        ),
+        budget=BudgetConfig(
+            daily_autonomous_tokens=_as_int(
+                budget_raw.get("daily_autonomous_tokens"), 500000, "budget.daily_autonomous_tokens"
+            ),
+            timezone=str(budget_raw.get("timezone") or "Asia/Shanghai").strip() or "Asia/Shanghai",
         ),
         command_table_path=str(raw.get("command_table_path") or "").strip(),
         data_dir=str(raw.get("data_dir") or "").strip(),
@@ -403,6 +423,10 @@ def validate_config(cfg: Config) -> None:
         raise ConfigError("聊天限速必须大于 0")
     if cfg.limits.event_queue_max < 10:
         raise ConfigError("limits.event_queue_max 至少 10")
+    if cfg.budget.daily_autonomous_tokens < 0:
+        raise ConfigError("budget.daily_autonomous_tokens 不能为负数")
+    if cfg.budget.timezone != "Asia/Shanghai":
+        raise ConfigError("budget.timezone 目前只支持 Asia/Shanghai")
 
     if cfg.adapters.unknown_adapter != "drop":
         raise ConfigError("adapters.unknown_adapter 只支持 drop（fail-closed）")

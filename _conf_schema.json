@@ -312,6 +312,12 @@
         "type": "bool",
         "default": false,
         "hint": "M6 功能，P0 未实现。"
+      },
+      "privacy": {
+        "description": "逐项隐私授权（A 版）",
+        "type": "bool",
+        "default": false,
+        "hint": "启用后使用数据目录下 mono-a.sqlite3 保存声明式授权（只存事项引用与受众，不存私聊正文）；未就绪时保持关闭。"
       }
     }
   },
@@ -329,7 +335,7 @@
         "description": "QQ→MC 前缀",
         "type": "string",
         "default": "[QQ]",
-        "hint": "格式：[QQ] MC玩家名: 内容"
+        "hint": "在线时格式：[QQ] MC玩家名: 内容"
       },
       "ops_group_id": {
         "description": "桥接 QQ 群号",
@@ -342,6 +348,18 @@
         "type": "text",
         "default": "[]",
         "hint": "例如 [{\"adapter_id\":\"QQ_NapCat\",\"user_id\":\"123456\",\"mc_name\":\"Steve\"}]。运行时用 /mcagent map 新增的映射保存在数据目录的 mapping_overlay.json。"
+      },
+      "qq_trigger_prefix": {
+        "description": "QQ 群转发触发前缀",
+        "type": "string",
+        "default": "#mc",
+        "hint": "只有以该前缀加空格开头的群消息才转发到 MC（正文去掉前缀）；无前缀闲聊、句中出现、仅 @ 均不广播。"
+      },
+      "qq_offline_prefix": {
+        "description": "全部离线时的署名前缀",
+        "type": "string",
+        "default": "[QQ·离线]",
+        "hint": "全部绑定角色离线且存在最近登录记录时，格式：[QQ·离线] MC玩家名：内容"
       }
     }
   },
@@ -372,6 +390,24 @@
         "type": "int",
         "default": 30,
         "hint": "超过天数的审计文件在启动时清理。"
+      }
+    }
+  },
+  "budget": {
+    "description": "自主预算（A 版）",
+    "type": "object",
+    "items": {
+      "daily_autonomous_tokens": {
+        "description": "自主每日 Token 上限",
+        "type": "int",
+        "default": 500000,
+        "hint": "包含系统提示词、历史、工具说明、视觉、其他输入、输出、重试和总结；北京时间零点换日。测试模拟用 10000，不是正式默认值。"
+      },
+      "timezone": {
+        "description": "换日时区",
+        "type": "string",
+        "default": "Asia/Shanghai",
+        "hint": "目前仅支持 Asia/Shanghai。"
       }
     }
   },
