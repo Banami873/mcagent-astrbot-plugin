@@ -328,3 +328,23 @@
 
 - `protocol/command-policy.json`：命令分级表（T0/T1/T2/T3、参数约束、`deny_if_contains`、`max_command_length`）。双端各持一份相同副本，并有读取同一份 fixture 的一致性测试。
 - `protocol/fixtures/`：协议一致性测试向量（信封、错误码、握手、命令分级）。
+
+
+---
+
+## 12. A 版新增约定（样例见 `fixtures/mono-a.json`）
+
+本节只是新增方法的约定与样例；**两端实现并声明对应能力前，不得在 `hello` 中宣告，也不得调用**。现有 `CAPABILITIES` 保持已实现集合不变。
+
+| 名称 | 方向 | 能力 | 说明 |
+|---|---|---|---|
+| `identity.bind` | 模组 → 插件（私有事件） | `identity.bind@1` | MC 内 `/mc bind <QQ>` 生成的私有事件，`data: {mc_name, qq}`；插件以外端绑定规则处理，回执只走私有通道。 |
+| `privacy.grant` | 模组 → 插件（私有事件） | `privacy.grant@1` | MC 内逐项授权的私有事件，`data: {adapter_id, user_id, item_ref, audience_kind, audience_id}`；不得复用公屏广播。 |
+| `approval.prompt` | 插件 → 模组 | `approval.mc@1` | 仅向服主私发审批提示：`params: {request_id, text}`；请求号与 QQ 端相同。 |
+| `approval.reply` | 模组 → 插件（私有事件） | `approval.mc@1` | 服主在 MC 内批准/拒绝：`data: {request_id, decision, actor}`；发令角色由服务端提供，插件核验后进入同一审批记录。 |
+
+通用规则：
+
+- 上述事件均为私有语义：不进入公屏、转发群、普通模型输入或角色记忆；审批内容不经过模型。
+- 重复投递按 `event_id` 去重；写请求只发一次，超时按结果未知处理。
+- 绑定、授权、审批命令不按 `chat` 事件转发；仅服务端确认的角色与配置名单参与身份判断。
