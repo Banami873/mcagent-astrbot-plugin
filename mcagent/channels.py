@@ -34,3 +34,43 @@ class QQPrivateApprovalChannel:
             return bool(await self._sender(adapter_id, user_id, text))
         except Exception:  # noqa: BLE001 - delivery failure is reported as False (fail-closed)
             return False
+
+
+class MCPrivateApprovalChannel:
+    """Deliver the approval prompt privately in MC (only the owner can see it)."""
+
+    name = "mc_private"
+
+    def __init__(self, sender):
+        self._sender = sender
+
+    async def deliver(self, pending: Pending, code: str) -> bool:
+        ttl = max(1, int(pending.expires_at - pending.created_at))
+        text = (
+            f"【MC Agent 审批】申请 {pending.request_id}：{pending.command}；"
+            f"对象/参数 hash {pending.target_hash[:12] or '-'}；{ttl} 秒内有效。"
+            "服主可用 /mc approve <申请号> 或 /mc reject <申请号> 处理。"
+        )
+        try:
+            return bool(await self._sender(pending, text))
+        except Exception:  # noqa: BLE001
+            return False
+
+
+class DualApprovalChannel:
+    """Deliver the same request to several channels; one reachable side suffices."""
+
+    name = "dual"
+
+    def __init__(self, *channels):
+        self.channels = list(channels)
+
+    async def deliver(self, pending: Pending, code: str) -> bool:
+        delivered = False
+        for channel in self.channels:
+            try:
+                if await channel.deliver(pending, code):
+                    delivered = True
+            except Exception:  # noqa: BLE001
+                continue
+        return delivered
