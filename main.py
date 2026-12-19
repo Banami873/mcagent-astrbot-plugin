@@ -225,9 +225,10 @@ class MCAgentPlugin(Star):
         if cfg.small_ai.provider_id:
             small_ai = CallableSmallAI(self._call_small_ai, timeout_seconds=float(cfg.small_ai.timeout_seconds))
             if self.context.get_provider_by_id(cfg.small_ai.provider_id) is None:
-                logger.warning(
-                    f"[mcagent] 小 AI 提供商 {cfg.small_ai.provider_id} 不存在；"
-                    f"T1 灰区将按 ai_unavailable_action={cfg.approval.ai_unavailable_action} 处理"
+                # 插件初始化时提供商可能尚未加载完成，真正调用时再解析。
+                logger.info(
+                    f"[mcagent] 小 AI 提供商 {cfg.small_ai.provider_id} 在插件初始化时尚未就绪，"
+                    f"将在首次审查时解析；不可用时按 ai_unavailable_action={cfg.approval.ai_unavailable_action} 处理"
                 )
         else:
             small_ai = UnavailableSmallAI()
