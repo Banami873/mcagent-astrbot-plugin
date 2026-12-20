@@ -21,6 +21,8 @@ import time
 import uuid
 from typing import Any, Callable, Awaitable
 
+from .link.server import LinkRemoteError, LinkTimeout
+from .places import format_places_for_llm, merge_places, place_line
 from .player_client import (
     PlayerClientError,
     PlayerClientTimeout,
@@ -205,6 +207,7 @@ class CharacterSkills:
         audit: Any | None = None,
         sleep: Callable[[float], Awaitable[Any]] | None = None,
         monotonic: Callable[[], float] | None = None,
+        link: Any | None = None,
     ):
         self.client = client
         self.tasks = tasks
@@ -213,6 +216,9 @@ class CharacterSkills:
         self.audit = audit
         self._sleep = sleep or asyncio.sleep
         self._monotonic = monotonic or time.monotonic
+        # 插件 <-> 模组链路（可选）：用于 place.list / place.set / place.remove。
+        # 未注入或未连接时地点管理只读静态配置，并明确告知动态地点不可见。
+        self.link = link
 
     # ------------------------------------------------------------------ helpers
     def _audit(self, record: dict[str, Any]) -> None:
@@ -808,6 +814,170 @@ class CharacterSkills:
             return "游泳超时，未能到达，请用角色状态核对位置"
         return f"游泳未到达：{outcome or '未知'}"
 
+    # ------------------------------------------------------------------ places（登记地点）
+    def _place_link(self) -> Any | None:
+        link = getattr(self, "link", None)
+        if link is None or not callable(getattr(link, "is_connected", None)) or not link.is_connected():
+            return None
+        return link
+
+    def _place_timeout(self) -> float:
+        link_cfg = getattr(self.config, "link", None)
+        value = getattr(link_cfg, "request_timeout_seconds", 5.0) if link_cfg is not None else 5.0
+        try:
+            return max(1.0, float(value))
+        except (TypeError, ValueError):
+            return 5.0
+
+    def _static_places(self) -> list[dict[str, Any]]:
+        pc = getattr(self.config, "player_client", None)
+        return [dict(p) for p in (getattr(pc, "places", []) or []) if isinstance(p, dict)]
+
+    async def _dynamic_places(self) -> list[dict[str, Any]] | None:
+        """读取模组侧动态地点；链路不可用或请求失败返回 None（区别于“空列表”）。"""
+        link = self._place_link()
+        if link is None:
+            return None
+        try:
+            res = await link.request("place.list", {}, timeout=self._place_timeout())
+        except Exception:  # noqa: BLE001
+            return None
+        items = res.get("places") if isinstance(res, dict) else None
+        if not isinstance(items, list):
+            return None
+        return [dict(p) for p in items if isinstance(p, dict)]
+
+    async def all_places(self) -> list[dict[str, Any]]:
+        dynamic = await self._dynamic_places()
+        return merge_places(dynamic or [], self._static_places())
+
+    async def places_text(self) -> str:
+        dynamic = await self._dynamic_places()
+        merged = merge_places(dynamic or [], self._static_places())
+        text = format_places_for_llm(merged)
+        if dynamic is None:
+            text += "\n（服务端链路未连接：动态登记的地点暂不可见；以上仅来自插件静态配置）"
+        return text
+
+    async def place_set(
+        self,
+        *,
+        action: str,
+        name: Any,
+        x: float | None = None,
+        y: float | None = None,
+        z: float | None = None,
+        player: str = "",
+        range_value: int | None = None,
+        stay_seconds: float | None = None,
+        actor: str = "",
+        privileged: bool = False,
+        source: str = "llm",
+    ) -> str:
+        """新增（add）或修改（update）地点；权限由调用方按 privileged 标记传入。"""
+        link = self._place_link()
+        if link is None:
+            return "未能登记地点：服务端链路未连接"
+        place_name = str(name or "").strip()
+        if not place_name:
+            return "拒绝：缺少地点名 name"
+        act = "add" if action == "add" else "update"
+        has_coords = x is not None and y is not None and z is not None
+        params: dict[str, Any] = {"name": place_name, "mode": act, "source": source, "actor": actor}
+        if has_coords:
+            params.update({"x": x, "y": y, "z": z})
+        else:
+            target = str(player or "").strip()
+            if not target:
+                status = await self._read_status()
+                target = str(status.get("username") or "").strip() if isinstance(status, dict) else ""
+                if not target:
+                    return "未能登记地点：无法确定 mono 当前在线角色的位置（角色可能不在线），请提供坐标或待角色上线后再试"
+            params["player"] = target
+        if range_value is not None:
+            params["range"] = range_value
+        if stay_seconds is not None:
+            params["stay_seconds"] = stay_seconds
+
+        static_names = {str(p.get("name") or "") for p in self._static_places()}
+        existing: dict[str, Any] | None = None
+        if not privileged:
+            dynamic = await self._dynamic_places()
+            existing = next((p for p in (dynamic or []) if str(p.get("name") or "") == place_name), None)
+            if act == "update":
+                if existing is None:
+                    if place_name in static_names:
+                        return f"拒绝：地点「{place_name}」来自插件配置，只有管理员可以修改；普通成员只能新增地点"
+                    return f"拒绝：未找到 LLM 自行登记的地点「{place_name}」；新增请用 action=add"
+                if str(existing.get("source") or "") != "llm":
+                    return f"拒绝：地点「{place_name}」不是 LLM 自行登记的，只有管理员/服主可以修改"
+
+        try:
+            result = await link.request("place.set", params, timeout=self._place_timeout())
+        except LinkTimeout:
+            return "登记地点超时，结果未知，请先用 mc_place list 核对是否已写入，不要直接重试"
+        except LinkRemoteError as exc:
+            reason = str((getattr(exc, "data", {}) or {}).get("reason") or "")
+            if (act == "update" and privileged and place_name in static_names
+                    and reason == "place_not_found"):
+                # 管理员修改静态配置地点：写入同名动态地点覆盖（合并时动态优先）。
+                params["mode"] = "upsert"
+                try:
+                    result = await link.request("place.set", params, timeout=self._place_timeout())
+                except LinkTimeout:
+                    return "登记地点超时，结果未知，请先用 mc_place list 核对是否已写入，不要直接重试"
+                except LinkRemoteError as exc2:
+                    return f"未能修改地点：{clean_chat(getattr(exc2, 'message', '') or str(exc2), 200)}"
+            else:
+                return f"未能{'新增' if act == 'add' else '修改'}地点：{clean_chat(getattr(exc, 'message', '') or str(exc), 200)}"
+        except Exception as exc:  # noqa: BLE001
+            return f"未能登记地点：{str(exc)[:120]}"
+        place = result.get("place") if isinstance(result, dict) else None
+        outcome = str(result.get("action") or "") if isinstance(result, dict) else ""
+        self._audit({"kind": "character.place.set", "action": outcome or act,
+                     "name": place_name, "actor": actor, "source": source})
+        line = place_line(place) if isinstance(place, dict) else f"- {place_name}"
+        verb = "已更新地点" if outcome == "updated" else "已登记地点"
+        return f"{verb}{line[2:]}"
+
+    async def place_remove(self, *, name: Any, actor: str = "", privileged: bool = False,
+                           source: str = "llm") -> str:
+        link = self._place_link()
+        if link is None:
+            return "未能删除地点：服务端链路未连接"
+        place_name = str(name or "").strip()
+        if not place_name:
+            return "拒绝：缺少地点名 name"
+        static_names = {str(p.get("name") or "") for p in self._static_places()}
+        if not privileged:
+            dynamic = await self._dynamic_places()
+            existing = next((p for p in (dynamic or []) if str(p.get("name") or "") == place_name), None)
+            if existing is None:
+                if place_name in static_names:
+                    return f"拒绝：地点「{place_name}」来自插件配置，只有管理员可以处理；普通成员只能删除 LLM 自行登记的地点"
+                return f"未找到地点「{place_name}」"
+            if str(existing.get("source") or "") != "llm":
+                return f"拒绝：地点「{place_name}」不是 LLM 自行登记的，只有管理员/服主可以删除"
+        try:
+            await link.request(
+                "place.remove", {"name": place_name, "source": source, "actor": actor},
+                timeout=self._place_timeout(),
+            )
+        except LinkTimeout:
+            return "删除地点超时，结果未知，请先用 mc_place list 核对后再决定"
+        except LinkRemoteError as exc:
+            reason = str((getattr(exc, "data", {}) or {}).get("reason") or "")
+            if privileged and place_name in static_names and reason == "place_not_found":
+                return (
+                    f"「{place_name}」来自插件配置，动态登记里没有同名地点，无法在此删除；"
+                    "请在插件配置 player_client.places 中移除（同名动态地点才能在此删除）"
+                )
+            return f"未能删除地点：{clean_chat(getattr(exc, 'message', '') or str(exc), 200)}"
+        except Exception as exc:  # noqa: BLE001
+            return f"未能删除地点：{str(exc)[:120]}"
+        self._audit({"kind": "character.place.remove", "name": place_name, "actor": actor, "source": source})
+        return f"已删除地点「{place_name}」"
+
     async def commission_to_place(
         self,
         place: Any,
@@ -818,7 +988,7 @@ class CharacterSkills:
     ) -> dict[str, Any]:
         """G12 综合委托：去已登记的公开地点，绕墙/开授权门/到达核对/停留，游戏内说一次。"""
         name = str(place or "").strip()
-        places = list(getattr(getattr(self.config, "player_client", None), "places", []) or [])
+        places = await self.all_places()
         found = next((p for p in places if str(p.get("name")) == name), None)
         if found is None:
             available = "、".join(str(p.get("name")) for p in places) or "无"
@@ -986,7 +1156,9 @@ class CharacterSkills:
             lines.append(f"…共 {len(tasks)} 个，请按名称选择")
         return "\n".join(lines)
 
-    def _resolve_task_scope(self, payload: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None]:
+    def _resolve_task_scope(
+        self, payload: dict[str, Any], place_list: list[dict[str, Any]] | None = None
+    ) -> tuple[dict[str, Any] | None, str | None]:
         """把语义参数中的 region/place ID 解析为只含被申请项的授权范围。"""
         pc = getattr(self.config, "player_client", None)
         scope: dict[str, Any] = {}
@@ -1008,7 +1180,7 @@ class CharacterSkills:
             place = payload.get("place")
             if not isinstance(place, str) or not place.strip():
                 return None, "拒绝：place 必须是登记地点 ID"
-            places = list(getattr(pc, "places", []) or [])
+            places = list(place_list) if place_list is not None else list(getattr(pc, "places", []) or [])
             found = next((p for p in places if str(p.get("name")) == place), None)
             if found is None:
                 available = "、".join(str(p.get("name")) for p in places) or "无"
@@ -1045,7 +1217,8 @@ class CharacterSkills:
             return "拒绝：params 不能序列化为 JSON"
         if len(canonical) > 2000:
             return "拒绝：params 过大"
-        scope, scope_error = self._resolve_task_scope(payload)
+        place_list = await self.all_places() if "place" in payload else None
+        scope, scope_error = self._resolve_task_scope(payload, place_list=place_list)
         if scope_error:
             return scope_error
         tid = str(task_id or f"char-task-{uuid.uuid4().hex[:8]}").strip()

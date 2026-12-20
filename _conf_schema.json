@@ -1,4 +1,4 @@
-{
+﻿{
   "link": {
     "description": "模组连接（默认 client：插件主动连接模组 WS 服务端）",
     "type": "object",
@@ -489,6 +489,84 @@
         "type": "string",
         "default": "",
         "hint": "G07 授权练习区：分号分隔的方块坐标，如 \"0,111,5;1,111,5\"。只允许对这些位置的门/按钮/拉杆操作；留空表示全部拒绝（fail-closed）。"
+      },
+      "places": {
+        "description": "静态登记地点（G12，只读兜底）",
+        "type": "template_list",
+        "default": [],
+        "hint": "服主在游戏内用 /mc place set 登记的地点存于模组侧 config/mcagent/places.json，自动合并且同名优先；这里的静态项仅作兜底。",
+        "templates": {
+          "place": {
+            "name": "地点",
+            "display_item": "name",
+            "items": {
+              "name": {
+                "description": "地点名称（可用中文）",
+                "type": "string",
+                "default": ""
+              },
+              "x": {
+                "description": "X 坐标",
+                "type": "float",
+                "default": 0
+              },
+              "y": {
+                "description": "Y 坐标",
+                "type": "float",
+                "default": 0
+              },
+              "z": {
+                "description": "Z 坐标",
+                "type": "float",
+                "default": 0
+              },
+              "range": {
+                "description": "到达半径（格）",
+                "type": "int",
+                "default": 2
+              },
+              "stay_seconds": {
+                "description": "到达后停留秒数",
+                "type": "float",
+                "default": 10.0
+              },
+              "open_doors": {
+                "description": "途经需开门的坐标（x,y,z 字符串列表）",
+                "type": "list",
+                "default": []
+              }
+            }
+          }
+        }
+      },
+      "regions": {
+        "description": "任务授权区域（name/min/max）",
+        "type": "template_list",
+        "default": [],
+        "hint": "只向任务下发被申请的语义区域；min/max 为 x/y/z 边界角点。未登记区域的写操作按 fail-closed 拒绝。",
+        "templates": {
+          "region": {
+            "name": "区域",
+            "display_item": "name",
+            "items": {
+              "name": {
+                "description": "区域名称",
+                "type": "string",
+                "default": ""
+              },
+              "min": {
+                "description": "角点一（x,y,z 字符串）",
+                "type": "string",
+                "default": ""
+              },
+              "max": {
+                "description": "角点二（x,y,z 字符串）",
+                "type": "string",
+                "default": ""
+              }
+            }
+          }
+        }
       }
     }
   },

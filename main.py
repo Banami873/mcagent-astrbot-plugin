@@ -218,6 +218,21 @@ _CHARACTER_ACTION_ALIASES = {
     "wake": "online",
     "tasks": "task_catalog",
 }
+_PLACE_ACTION_ALIASES = {
+    "查看": "list",
+    "所有": "list",
+    "配置列表": "list",
+    "set": "update",
+    "modify": "update",
+    "edit": "update",
+    "del": "remove",
+    "delete": "remove",
+    "删除": "remove",
+    "添加": "add",
+    "新增": "add",
+    "登记": "add",
+}
+
 _CHARACTER_ACTION_NAMES = (
     "status",
     "inventory",
@@ -472,6 +487,9 @@ class MCAgentPlugin(Star):
             self.link = OutboundLink(cfg, on_event=self._on_mc_event)
         else:
             self.link = LinkServer(cfg, on_event=self._on_mc_event)
+        if self.skills is not None:
+            # 地点登记/查询走同一条插件<->模组链路（place.* RPC）。
+            self.skills.link = self.link
         self.bridge = Bridge(
             cfg,
             self.identity,
@@ -1268,11 +1286,12 @@ class MCAgentPlugin(Star):
             func_tool = getattr(req, "func_tool", None)
             if func_tool is not None:
                 if not self.cfg.features.tools:
-                    for name in ("mc_status", "mc_character", "mc_command_exec"):
+                    for name in ("mc_status", "mc_character", "mc_place", "mc_command_exec"):
                         func_tool.remove_tool(name)
                 else:
                     if self.skills is None:
                         func_tool.remove_tool("mc_character")
+                        func_tool.remove_tool("mc_place")
                     if actor.role != "admin":
                         func_tool.remove_tool("mc_command_exec")
             if self.conversation is not None:
@@ -1659,6 +1678,107 @@ class MCAgentPlugin(Star):
                 return _clean(str(result.get("message") or "已请求上线"))
             return _clean(str(result or "已请求上线"))
         return f"拒绝：未知 action {act}"
+
+    @filter.llm_tool(name="mc_place")
+    async def mc_place(
+        self,
+        event: AstrMessageEvent,
+        action: str = "list",
+        name: str = "",
+        x: Any = None,
+        y: Any = None,
+        z: Any = None,
+        player: str = "",
+        range: Any = None,
+        stay_seconds: Any = None,
+    ) -> str:
+        """查看或管理已登记地点（地点名可直接作为 go/commission/任务参数里的 place 使用）。
+
+        action 与参数：
+        list：查看全部已登记地点与坐标、维度、半径、来源（无需其他参数）。
+        add：新增地点；name 必填。x/y/z 可省略，省略时用 mono 当前在线角色的位置（也可填 player 指定在线玩家名取其实时位置，普通成员仅限自己的绑定玩家）。
+        update：修改已有地点（必须已存在，未给出的字段保留原值）；普通成员只能修改/删除 LLM 自行登记的地点，服主与管理员登记的地点只有管理员能改。
+        remove：删除已有地点（权限同 update）。
+        range：到达判定半径 1–64（省略按默认 2 或保留原值）；stay_seconds：到达后停留秒数 0–3600（省略按默认 10 或保留原值）。
+        服主也可在游戏内用 /mc place set <名字> [x y z] 登记、/mc place del <名字> 删除、/mc place list 查看。
+
+        Args:
+            action(string): 动作：list / add / update / remove
+            name(string): 地点名（1–32 字符：中文/字母/数字/_.-）；list 可省略
+            x(number): 可选，坐标 X（与 y、z 一起填写；三个都省略表示取当前位置）
+            y(number): 可选，坐标 Y
+            z(number): 可选，坐标 Z
+            player(string): 可选，取该在线玩家当前位置作为地点坐标（省略坐标时用；留空表示 mono 当前在线角色）
+            range(number): 可选，到达判定半径 1–64
+            stay_seconds(number): 可选，到达后停留秒数 0–3600
+        """
+        actor, err = self._authorize_tool(event)
+        if actor is None:
+            return err
+        if self.skills is None:
+            return "角色控制未启用"
+        act = str(action or "list").strip().lower()
+        act = _PLACE_ACTION_ALIASES.get(act, act)
+        if act == "list":
+            return _clean(await self.skills.places_text())
+        if act not in ("add", "update", "remove"):
+            return _clean(f"拒绝：未知 action {action!r}（可用：list / add / update / remove）")
+        place_name, err = _tool_str_arg({"name": name}, "name", required=True)
+        if err:
+            return err
+        assert place_name is not None
+        privileged = actor.role == "admin"
+        requester = str(actor.user_id or event.get_sender_id() or "")
+        actor_name = str(actor.name or requester)
+        if act == "remove":
+            return _clean(
+                await self.skills.place_remove(
+                    name=place_name, actor=actor_name, privileged=privileged, source="llm"
+                )
+            )
+        data = {"x": x, "y": y, "z": z, "range": range, "stay_seconds": stay_seconds}
+        given = [key for key in ("x", "y", "z") if data.get(key) is not None]
+        if given and len(given) != 3:
+            return "拒绝：坐标必须同时提供 x、y、z（或全部省略，取玩家/角色当前位置）"
+        coords: tuple[float, float, float] | None = None
+        if given:
+            coords, err = _tool_xyz_arg(data)
+            if err:
+                return err
+        rng_value: int | None = None
+        if range is not None:
+            rng_value, err = _tool_int_arg(data, "range", required=False, minimum=1)
+            if err:
+                return err
+            if rng_value is not None and rng_value > 64:
+                return "拒绝：range 需在 1–64 之间"
+        stay_value: float | None = None
+        if stay_seconds is not None:
+            stay_value, err = _tool_number_arg(data, "stay_seconds", required=False, default=10.0)
+            if err:
+                return err
+            if stay_value is not None and (stay_value < 0 or stay_value > 3600):
+                return "拒绝：stay_seconds 需在 0–3600 之间"
+        target_player = str(player or "").strip()
+        if coords is None and target_player and not privileged:
+            allowed = {str(n).lower() for n in (actor.mc_names or []) if n}
+            if target_player.lower() not in allowed:
+                return "拒绝：普通成员只能用自己的绑定玩家或 mono 当前在线角色的位置；请省略 player 或直接给出坐标"
+        return _clean(
+            await self.skills.place_set(
+                action=act,
+                name=place_name,
+                x=coords[0] if coords else None,
+                y=coords[1] if coords else None,
+                z=coords[2] if coords else None,
+                player=target_player,
+                range_value=rng_value,
+                stay_seconds=stay_value,
+                actor=actor_name,
+                privileged=privileged,
+                source="llm",
+            )
+        )
 
     @filter.llm_tool(name="mc_command_exec")
     async def mc_command_exec(self, event: AstrMessageEvent, command: str = "") -> str:
