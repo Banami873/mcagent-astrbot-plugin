@@ -69,6 +69,12 @@ class FakeSkills:
             "duplicate": False,
             "qq_text": "",
         }
+        self.online_result = {
+            "ok": True,
+            "already_online": False,
+            "state": "connected",
+            "message": "已重新上线并连接成功",
+        }
 
     async def status(self):
         self.calls.append(("status",))
@@ -137,6 +143,10 @@ class FakeSkills:
     async def go_offline(self, reason="", *, requester=""):
         self.calls.append(("go_offline", reason, requester))
         return "已主动下线休息"
+
+    async def come_online(self, *, requester=""):
+        self.calls.append(("come_online", requester))
+        return dict(self.online_result)
 
 
 def _plugin(
@@ -308,8 +318,9 @@ def test_mc_status_requires_enabled_llm_tools():
     assert "不属于 LLM 适配器" in asyncio.run(plugin.mc_status(FakeEvent()))
 
 
-def test_mc_character_requires_action_and_blocks_manual_online():
-    plugin = _plugin(skills=FakeSkills())
+def test_mc_character_requires_action_and_online_runs_program():
+    skills = FakeSkills()
+    plugin = _plugin(skills=skills)
     event = FakeEvent()
     missing = asyncio.run(plugin.mc_character(event))
     assert "缺少 action" in missing
@@ -318,9 +329,19 @@ def test_mc_character_requires_action_and_blocks_manual_online():
     assert "未知 action" in unknown
 
     for action in ("online", "login", "wake"):
-        blocked = asyncio.run(plugin.mc_character(event, action=action))
-        assert "程序叫醒" in blocked, action
-        assert "不能由本工具手动上线" in blocked
+        result = asyncio.run(plugin.mc_character(event, action=action))
+        assert "已重新上线并连接成功" in result, action
+        assert skills.calls[-1] == ("come_online", "u-alice")
+
+    rejected = asyncio.run(plugin.mc_character(event, action="online", args={"wait": 3}))
+    assert "未知参数 wait" in rejected
+
+    skills.online_result = {
+        "ok": False, "already_online": False, "state": "disconnected",
+        "message": "角色当前为意外断线，不是主动下线状态，未重复叫醒上线",
+    }
+    failed = asyncio.run(plugin.mc_character(event, action="online"))
+    assert "不是主动下线状态" in failed
 
 
 def test_mc_character_validates_action_arguments():

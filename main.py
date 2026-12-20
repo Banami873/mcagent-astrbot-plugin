@@ -235,6 +235,7 @@ _CHARACTER_ACTION_NAMES = (
     "flee",
     "stop",
     "offline",
+    "online",
 )
 
 
@@ -1388,12 +1389,13 @@ class MCAgentPlugin(Star):
         shield: {"hold_ms":1200}（举盾格挡后放下）；equip: {"item":"物品ID","destination":"hand"}（hand/head/torso/legs/feet/offhand）。
         toss: {"item":"物品ID","count":1}（仅对方明确要求时）；eat: {"item":"食物ID"}（可省略 item）；follow: {"player":"在线玩家名"}。
         commission: {"place":"已登记地点名"}（绕障、开授权门、到达停留，游戏和 QQ 各报一次，不要重复调用）。
-        offline: {"reason":"可选原因"}（主动下线休息；有未完成任务或正在移动时拒绝；之后在 QQ 呼叫会由程序叫醒上线）。
+        offline: {"reason":"可选原因"}（主动下线休息；有未完成任务或正在移动时拒绝；之后可再主动 online，QQ 呼叫也会由程序叫醒上线）。
+        online: 无参数（休息够了主动重新上线；仅对主动下线状态有效，已在线会直接说明；意外断线不接管；最多等 15 秒确认连接）。
 
         一次只能一个改变世界的任务；会等待的动作超时后不要重发，先用 status 核对；未授权或缺少条件会被拒绝，做不到时如实说明。
 
         Args:
-            action(string): 动作名：status / inventory / sort_inventory / say / go / turn / swim / shield / commission / equip / toss / eat / interact / follow / flee / stop / offline
+            action(string): 动作名：status / inventory / sort_inventory / say / go / turn / swim / shield / commission / equip / toss / eat / interact / follow / flee / stop / offline / online
             args(object): 动作参数 JSON 对象（如 {"x":10,"y":111,"z":0}），无参数可省略或 {}
         """
         actor, err = self._authorize_tool(event)
@@ -1405,8 +1407,6 @@ class MCAgentPlugin(Star):
         act = _CHARACTER_ACTION_ALIASES.get(act, act)
         if not act:
             return _clean(f"拒绝：缺少 action（可用：{' / '.join(_CHARACTER_ACTION_NAMES)}）")
-        if act == "online":
-            return "拒绝：上线由 QQ 呼叫时的程序叫醒处理，不能由本工具手动上线；可用 status 查看角色状态"
         if act not in _CHARACTER_ACTION_NAMES:
             return _clean(f"拒绝：未知 action {action!r}（可用：{' / '.join(_CHARACTER_ACTION_NAMES)}）")
         data, parse_err = _parse_tool_args(args)
@@ -1579,6 +1579,14 @@ class MCAgentPlugin(Star):
             if err:
                 return err
             return _clean(await self.skills.go_offline(reason, requester=requester))
+        if act == "online":
+            kerr = _check_tool_arg_keys(data, ())
+            if kerr:
+                return kerr
+            result = await self.skills.come_online(requester=requester)
+            if isinstance(result, dict):
+                return _clean(str(result.get("message") or "已请求上线"))
+            return _clean(str(result or "已请求上线"))
         return f"拒绝：未知 action {act}"
 
     @filter.llm_tool(name="mc_command_exec")
