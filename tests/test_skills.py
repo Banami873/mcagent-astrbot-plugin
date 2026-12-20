@@ -77,8 +77,15 @@ class FakeClient:
         self.shield_result = {"shield": "shield", "blocking": True, "hold_ms": 1200, "observed_ms": 1200}
         self.walk_door_result = {"result": "passed", "passed": True, "door_open": True}
         self.equip_exc = None
+        self.quit_result = {"quit": True, "manual_exit": True}
+        self.quit_exc = None
+        self.login_result = {"login": True, "already_online": False, "state": "connecting"}
+        self.login_exc = None
+        self.status_delay = 0.0
 
     async def status(self):
+        if self.status_delay:
+            await asyncio.sleep(self.status_delay)
         current = self._status
         if isinstance(current, list):
             current = current.pop(0) if len(current) > 1 else current[0]
@@ -153,6 +160,18 @@ class FakeClient:
         if self.move_exc is not None:
             raise self.move_exc
         return self.move_result
+
+    async def quit(self):
+        self.calls.append(("quit",))
+        if self.quit_exc is not None:
+            raise self.quit_exc
+        return self.quit_result
+
+    async def login(self):
+        self.calls.append(("login",))
+        if self.login_exc is not None:
+            raise self.login_exc
+        return self.login_result
 
 
 class FakeAudit:
@@ -623,3 +642,170 @@ def test_commission_leaving_before_stay_ends_is_not_reported(tmp_path):
     assert res["arrived"] is False and res["notify_qq"] is False
     assert len([c for c in env.client.calls if c[0] == "chat"]) == 0
     assert "未停留" in res["message"]
+
+
+# ---------------------------------------------------------------- 主动下线 + 叫醒（go_offline / come_online）
+def manual_exit_status(**extra):
+    data = {
+        "state": "quit",
+        "connected": False,
+        "manual_exit": True,
+        "self": None,
+        "players": [],
+        "motion": None,
+        "last_exit_at": 1766200000000,
+        "last_exit_reason": "manual_exit",
+    }
+    data.update(extra)
+    return data
+
+
+def test_format_status_reports_last_exit_time_when_offline_only():
+    text = format_status(manual_exit_status())
+    assert "手动退出" in text
+    expected = __import__("time").strftime("%Y-%m-%d %H:%M:%S", __import__("time").localtime(1766200000.0))
+    assert f"最近退出时间：{expected}" in text
+    assert "manual_exit" in text
+    online = format_status(connected_status(last_exit_at=1766200000000, last_exit_reason="manual_exit"))
+    assert "最近退出时间" not in online
+
+
+def test_go_offline_quits_then_confirms_manual_exit_and_audits(env):
+    env.client._status = [connected_status(), manual_exit_status()]
+    out = run(env.skills.go_offline("歇一会儿", requester="u1"))
+    assert "已主动下线" in out
+    assert ("quit",) in env.client.calls
+    assert "歇一会儿" not in out, "原因只进审计，不回显给对话"
+    rec = env.audit.records[-1]
+    assert rec["kind"] == "character.offline" and rec["ok"] is True
+    assert rec["reason"] == "歇一会儿" and rec["requester"] == "u1"
+    assert rec["last_exit_at"] == 1766200000000 and rec["last_exit_reason"] == "manual_exit"
+
+
+def test_go_offline_is_idempotent_when_already_offline(env):
+    env.client._status = manual_exit_status()
+    out = run(env.skills.go_offline(requester="u1"))
+    assert "已经处于主动下线" in out
+    assert not any(c[0] == "quit" for c in env.client.calls)
+
+
+def test_go_offline_refuses_when_not_connected_or_backend_unsupported(env):
+    env.client._status = {"state": "disconnected", "self": None, "disconnect_reason": "end:x"}
+    out = run(env.skills.go_offline())
+    assert "不是在线状态" in out and "自动重连" in out
+    assert not any(c[0] == "quit" for c in env.client.calls)
+
+    env.client._status = connected_status()
+    env.client.quit = None
+    assert "不支持主动下线" in run(env.skills.go_offline())
+
+
+def test_go_offline_refuses_while_active_task_or_moving(env):
+    submitted = env.mgr.submit(
+        task_id="t-active", source="user", requester="u", goal="move_to(1,64,1)", action_scope="move"
+    )
+    assert submitted.ok
+    env.client._status = connected_status()
+    out = run(env.skills.go_offline(requester="u1"))
+    assert "拒绝下线" in out and "t-active" in out and "pending" in out
+    assert not any(c[0] == "quit" for c in env.client.calls)
+    assert env.audit.records[-1]["kind"] == "character.offline.denied"
+    assert env.audit.records[-1]["reason"] == "active_task"
+
+    # 叫停后无未完成任务，再因“正在移动”拒绝
+    assert env.mgr.stop("t-active").ok
+    env.client._status = connected_status(motion={"type": "move", "request_id": "m1", "target": {"x": 1, "y": 64, "z": 1}})
+    out = run(env.skills.go_offline(requester="u1"))
+    assert "移动或跟随中" in out
+    assert not any(c[0] == "quit" for c in env.client.calls)
+    assert env.audit.records[-1]["kind"] == "character.offline.denied"
+    assert env.audit.records[-1]["reason"] == "moving"
+
+
+def test_go_offline_reports_timeout_error_and_unconfirmed_status(env):
+    env.client._status = connected_status()
+    env.client.quit_exc = PlayerClientTimeout("t")
+    out = run(env.skills.go_offline())
+    assert "超时" in out and "未知" in out
+    assert env.audit.records[-1]["kind"] == "character.offline.unknown"
+
+    env.client.quit_exc = PlayerClientError("not_connected")
+    assert "下线失败" in run(env.skills.go_offline())
+    assert env.audit.records[-1]["kind"] == "character.offline.failed"
+
+    # 请求返回但回查仍是 connected：不谎称已下线
+    env.client.quit_exc = None
+    env.client._status = connected_status()
+    out = run(env.skills.go_offline())
+    assert "未能确认已退出" in out and "在线" in out
+    assert env.audit.records[-1]["kind"] == "character.offline.unknown"
+
+    # 状态读取失败也不谎称已下线
+    env.client._status = PlayerClientUnavailable("down")
+    assert "状态不可用" in run(env.skills.go_offline())
+
+
+def test_come_online_wakes_manual_exit_and_waits_until_connected(tmp_path):
+    statuses = [
+        manual_exit_status(),
+        {"state": "connecting", "connected": False, "manual_exit": False, "self": None},
+        connected_status(),
+    ]
+    env = _clocked_env(tmp_path, [], statuses)
+    res = run(env.skills.come_online(requester="u1"))
+    assert res["ok"] is True and res["already_online"] is False and res["state"] == "connected"
+    assert [c for c in env.client.calls if c[0] == "login"] == [("login",)]
+    kinds = [r["kind"] for r in env.audit.records]
+    assert "character.wake.started" in kinds and "character.wake" in kinds
+    assert env.audit.records[-1]["ok"] is True
+    assert env.clock["t"] >= 0.5, "连接中时轮询等待，不立刻判成功"
+
+
+def test_come_online_is_idempotent_online_and_skips_unexpected_disconnect(env):
+    env.client._status = connected_status()
+    res = run(env.skills.come_online())
+    assert res["ok"] is True and res["already_online"] is True
+    assert env.client.calls == []
+
+    env.client._status = {"state": "connecting", "connected": False, "self": None}
+    res = run(env.skills.come_online())
+    assert res["ok"] is True and res["already_online"] is True and res["state"] == "connecting"
+    assert env.client.calls == []
+
+    env.client._status = {"state": "disconnected", "self": None, "disconnect_reason": "end:x"}
+    res = run(env.skills.come_online())
+    assert res["ok"] is False and "不是主动下线状态" in res["message"]
+    assert not any(c[0] == "login" for c in env.client.calls)
+
+    env.client._status = manual_exit_status()
+    env.client.login = None
+    res = run(env.skills.come_online())
+    assert res["ok"] is False and "不支持叫醒上线" in res["message"]
+
+
+def test_come_online_reports_timeout_failure_and_unavailable(tmp_path):
+    env = _clocked_env(
+        tmp_path, [], [manual_exit_status(), {"state": "connecting", "connected": False, "self": None}]
+    )
+    res = run(env.skills.come_online(requester="u1"))
+    assert res["ok"] is False and res["state"] == "connecting"
+    assert "15 秒内未确认连接" in res["message"]
+    assert env.audit.records[-1]["kind"] == "character.wake"
+    assert env.audit.records[-1]["ok"] is False and env.audit.records[-1]["reason"] == "connect_timeout"
+
+    env2 = _clocked_env(tmp_path / "e", [], [manual_exit_status()])
+    env2.client.login_exc = PlayerClientError("not_manual_exit")
+    res = run(env2.skills.come_online())
+    assert res["ok"] is False and "叫醒上线失败" in res["message"]
+
+    env3 = _clocked_env(tmp_path / "u", [], [PlayerClientUnavailable("down")])
+    res = run(env3.skills.come_online())
+    assert res["ok"] is False and "状态不可用" in res["message"]
+    assert not any(c[0] == "login" for c in env3.client.calls)
+
+
+def test_probe_status_returns_none_on_slow_backend(env):
+    env.client._status = connected_status()
+    env.client.status_delay = 0.2
+    assert run(env.skills.probe_status(timeout=0.05)) is None
+    assert run(env.skills.probe_status(timeout=1.0)) is not None

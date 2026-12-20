@@ -216,17 +216,22 @@ def test_body_client_uses_only_whitelist_routes_and_payloads():
             client.move(1.5, 64, -3, range_radius=2, timeout_ms=1500, request_id="m1")
         )["ok"] is True
         assert asyncio.run(client.stop(request_id="s1"))["ok"] is True
+        assert asyncio.run(client.quit())["ok"] is True
+        assert asyncio.run(client.login())["ok"] is True
         assert srv.calls == [
             ("GET", "/health", None),
             ("GET", "/status", None),
             ("POST", "/chat", {"text": "你好", "request_id": "c1"}),
             ("POST", "/move", {"x": 1.5, "y": 64.0, "z": -3.0, "range": 2, "timeout_ms": 1500, "request_id": "m1"}),
             ("POST", "/stop", {"request_id": "s1"}),
+            ("POST", "/quit", {}),
+            ("POST", "/login", {}),
         ]
-        # 白名单只含已实现路由（Phase 2 + L1 首批 inventory/equip/toss/eat/interact + follow/flee）；
+        # 白名单只含已实现路由（Phase 2 + L1 首批 inventory/equip/toss/eat/interact + follow/flee
+        # + 主动下线 quit / 叫醒上线 login）；
         # 不冒称 /nav、/command、/host、截图等尚未实现的能力可用
         public = {name for name in dir(McagentBodyClient) if not name.startswith("_")}
-        assert public == {"health", "status", "chat", "move", "stop", "turn", "swim", "shield", "walk_through_door", "inventory", "sort_inventory", "equip", "toss", "eat", "interact", "follow", "flee"}
+        assert public == {"health", "status", "chat", "move", "stop", "turn", "swim", "shield", "walk_through_door", "inventory", "sort_inventory", "equip", "toss", "eat", "interact", "follow", "flee", "quit", "login"}
     finally:
         srv.close()
 

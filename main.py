@@ -38,7 +38,7 @@ from .mcagent.audit import AuditLog
 from .mcagent.bridge import Bridge, sanitize_text
 from .mcagent.channels import DualApprovalChannel, MCPrivateApprovalChannel, QQPrivateApprovalChannel
 from .mcagent.config import Config, ConfigError, load_config
-from .mcagent.context import build_llm_context
+from .mcagent.context import build_llm_context, build_wake_note
 from .mcagent.conversation import (
     KIND_QQ_GROUP,
     KIND_QQ_PRIVATE,
@@ -73,7 +73,7 @@ from .mcagent.link.server import (
     LinkTimeout,
 )
 from .mcagent.pipeline import PolicyEngine
-from .mcagent.player_client import create_player_client
+from .mcagent.player_client import connection_state, create_player_client
 from .mcagent.rules import CommandPolicy
 from .mcagent.skills import CharacterSkills
 from .mcagent.tasks import TaskManager
@@ -88,6 +88,9 @@ _OP_GROUP_SEND_TIMEOUT = 10.0
 # guaranteed to be reachable from the filter, so the active ops adapter ids live
 # in a module-level set updated on every plugin __init__.
 _OPS_ADAPTER_IDS: set[str] = set()
+# Same reason as _OPS_ADAPTER_IDS: filters run in the waking stage before the
+# plugin instance is reachable, so LLM adapter ids are also mirrored here.
+_LLM_ADAPTER_IDS: set[str] = set()
 
 _LINK_LOG_BRIDGE_NAME = "mcagent-link-bridge"
 
@@ -137,6 +140,19 @@ class OpsTrafficFilter(CustomFilter):
         except Exception:  # noqa: BLE001
             return False
         return bool(adapter_id) and adapter_id in _OPS_ADAPTER_IDS
+
+
+class CharacterWakeFilter(CustomFilter):
+    """Match a waking message (private chat / @mentions / wake word) on an LLM adapter."""
+
+    def filter(self, event: AstrMessageEvent, cfg: AstrBotConfig) -> bool:
+        try:
+            adapter_id = event.get_platform_id()
+        except Exception:  # noqa: BLE001
+            return False
+        if not adapter_id or adapter_id not in _LLM_ADAPTER_IDS:
+            return False
+        return bool(getattr(event, "is_at_or_wake_command", False))
 
 
 def _clean(text: Any, limit: int = TOOL_OUTPUT_LIMIT) -> str:
@@ -328,6 +344,8 @@ class MCAgentPlugin(Star):
 
         _OPS_ADAPTER_IDS.clear()
         _OPS_ADAPTER_IDS.update(cfg.adapters.ops)
+        _LLM_ADAPTER_IDS.clear()
+        _LLM_ADAPTER_IDS.update(cfg.adapters.llm)
 
         if cfg.adapters.ops and not cfg.bridge.ops_group_id:
             logger.warning("[mcagent] bridge.ops_group_id 为空：群内绑定、桥接与管理指令一律不消费（fail-closed）")
@@ -875,6 +893,31 @@ class MCAgentPlugin(Star):
             "绑定请使用 QQ 群 /mc bind <MC名> 或游戏内 /mc bind <QQ号>。"
         )
 
+    # ------------------------------------------------------------------ character wake (deterministic, no model decision)
+    @filter.custom_filter(CharacterWakeFilter, priority=90000)
+    async def on_character_wake(self, event: AstrMessageEvent):
+        """角色处于主动下线休息时，被 QQ 唤醒消息叫醒：确定性重新上线，不拦截本轮消息。
+
+        只做只读状态判定；不在 manual_exit 时零动作。成功/失败事实写入 event extra，
+        由 on_llm_request 注入一行事实，让模型自然、如实回应。
+        """
+        if self.cfg is None or self.router is None or self.skills is None:
+            return
+        try:
+            adapter_id = event.get_platform_id()
+            if not self.router.is_llm(adapter_id):
+                return
+            status = await self.skills.probe_status()
+            if not isinstance(status, dict) or connection_state(status) != "manual_exit":
+                return
+            actor = self._resolve_actor(event)
+            result = await self.skills.come_online(
+                requester=str(actor.user_id or event.get_sender_id() or "")
+            )
+            event.set_extra("mcagent_wake", result)
+        except Exception:  # noqa: BLE001
+            logger.exception("[mcagent] 叫醒角色失败")
+
     # ------------------------------------------------------------------ ops traffic (approval/admin only; other messages still reach LLM)
     @filter.custom_filter(OpsTrafficFilter, priority=100000)
     async def on_ops_traffic(self, event: AstrMessageEvent):
@@ -1031,6 +1074,9 @@ class MCAgentPlugin(Star):
                 approval_enabled=bool(self.cfg.features.approval),
                 embodiment_enabled=bool(self.skills is not None),
             )
+            wake_note = build_wake_note(event.get_extra("mcagent_wake"))
+            if wake_note:
+                note = f"{note}\n{wake_note}"
             req.system_prompt = (req.system_prompt or "") + "\n\n" + note
             if self.conversation is not None:
                 if event.is_private_chat():
@@ -1144,6 +1190,22 @@ class MCAgentPlugin(Star):
         if self.skills is None:
             return "角色控制未启用"
         return _clean(await self.skills.status())
+
+    @filter.llm_tool(name="mc_character_offline")
+    async def mc_character_offline(self, event: AstrMessageEvent, reason: str = "") -> str:
+        """让你自己在游戏里的角色主动下线休息（手动退出，不自动重连；之后在 QQ 被呼叫会由程序叫醒上线）。
+        有未完成的任务或角色正在移动/跟随时会被拒绝；已经下线时不会重复操作。
+
+        Args:
+            reason(string): 下线休息的简短原因（可选）
+        """
+        actor, err = self._authorize_tool(event)
+        if actor is None:
+            return err
+        if self.skills is None:
+            return "角色控制未启用"
+        requester = str(actor.user_id or event.get_sender_id() or "")
+        return _clean(await self.skills.go_offline(reason, requester=requester))
 
     @filter.llm_tool(name="mc_character_say")
     async def mc_character_say(self, event: AstrMessageEvent, text: str = "") -> str:

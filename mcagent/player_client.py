@@ -6,9 +6,9 @@ The plugin talks only to a loopback HTTP endpoint owned by a local process
 
 * ``mcagent-body`` (default / primary): the mineflayer sidecar in the root
   repository.  Whitelisted routes: ``GET /health``, ``GET /status``,
-  ``POST /chat``, ``POST /move``, ``POST /stop``.  Routes not implemented yet
-  (inventory etc.) are not exposed here; callers must not treat them as
-  available.
+  ``POST /chat``, ``POST /move``, ``POST /stop``, ``POST /quit``,
+  ``POST /login`` and the smoke-verified L1 routes.  Routes not implemented
+  yet are not exposed here; callers must not treat them as available.
 * ``mcc`` (frozen fallback): the MCC ``mcc-remote-bridge`` plugin.  Only the
   original whitelist is exposed: ``/health``, ``/status``, ``/inventory``,
   ``/chat`` and ``/nav``.
@@ -284,6 +284,16 @@ class McagentBodyClient(_LoopbackClient):
         if request_id:
             payload["request_id"] = str(request_id)
         return await self._request("POST", "/stop", payload)
+
+    async def quit(self) -> dict[str, Any]:
+        """手动退出角色：进入 ``state=quit`` 且不自动重连。"""
+
+        return await self._request("POST", "/quit", {})
+
+    async def login(self) -> dict[str, Any]:
+        """把手动退出的角色重新上线（仅侧车 ``state=quit`` 时生效）。"""
+
+        return await self._request("POST", "/login", {})
 
     # ---------------------------------------------------------------- L1 routes
     # 以下路由仅在 sidecar 实现并经实机冒烟后由 skills 暴露给 LLM；未冒烟前不新增。

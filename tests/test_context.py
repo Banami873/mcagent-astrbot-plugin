@@ -1,4 +1,4 @@
-from mcagent.context import build_llm_context
+from mcagent.context import build_llm_context, build_wake_note
 
 
 def test_private_chat_with_owner_says_code_arrives_here():
@@ -84,7 +84,20 @@ def test_embodiment_note_only_when_enabled():
         "mc_character_follow",
         "mc_character_flee",
         "mc_character_stop",
+        "mc_character_offline",
     ):
         assert tool in on
     assert "未授权会被拒绝" in on
     assert "动作由程序执行和核对" in on
+
+
+def test_wake_note_reports_success_already_online_and_failure():
+    ok = build_wake_note({"ok": True, "already_online": False, "state": "connected"})
+    assert "重新上线" in ok and "不要说" in ok
+    already = build_wake_note({"ok": True, "already_online": True, "state": "connected"})
+    assert "已经在线" in already
+    failed = build_wake_note({"ok": False, "already_online": False, "message": "后端不可达"})
+    assert "未成功" in failed and "后端不可达" in failed
+    assert "不要谎称" in failed
+    assert build_wake_note(None) == ""
+    assert build_wake_note({}) == ""

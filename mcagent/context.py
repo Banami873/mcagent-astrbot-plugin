@@ -9,6 +9,8 @@ a short, factual note so mono can act on what is actually true in the session.
 
 from __future__ import annotations
 
+from typing import Any
+
 HEADER = "【MC Agent 运行环境（插件自动提供，每轮更新，不是用户说的话）】"
 
 SELF_ROLE_LINE = (
@@ -79,8 +81,35 @@ def build_llm_context(
             "mc_character_toss 按明确要求丢弃指定数量物品；mc_character_eat 吃随身食物；"
             "mc_character_interact 操作已授权白名单内的门/按钮/拉杆，未授权会被拒绝；mc_character_shield 举盾格挡（按住再放下，由程序计时）；"
             "mc_character_commission_to_place 去已登记的公开地点（绕障、开授权门、到达后停留，完成后在游戏和 QQ 各报一次，不要重复调用）；mc_character_follow 跟随指定在线玩家；mc_character_flee 有危险时立即远离；"
-            "mc_character_stop 立即叫停当前移动/跟随。"
+            "mc_character_stop 立即叫停当前移动/跟随；"
+            "mc_character_offline 主动下线休息（有未完成任务或正在移动时会被拒绝；之后在 QQ 呼叫会由程序叫醒上线）。"
             "一次只能一个改变世界的任务；会等待的任务超时后不要重发（结果未知时也一样），"
             "先用 mc_character_status 核对；做不到或缺少条件时如实说明。"
         )
     return "\n".join(lines)
+
+
+def build_wake_note(result: Any) -> str:
+    """One factual line injected when a QQ message woke the manually-offline character.
+
+    The wake action itself is deterministic (no model decision); the model only
+    needs to know whether the character is back online so it answers truthfully.
+    """
+
+    if not isinstance(result, dict) or not result:
+        return ""
+    if result.get("ok"):
+        if result.get("already_online"):
+            return (
+                "- 离线叫醒：本条消息到达时，程序检测到你的 MC 角色已经在线或正在连接，无需再上线；"
+                "按平时自然回应即可。"
+            )
+        return (
+            "- 离线叫醒：你原本在主动下线休息，本条消息由程序把你的 MC 角色重新上线（已连接）。"
+            "按平时自然回应即可，不要说“我还在休息/离线”。"
+        )
+    reason = str(result.get("message") or "原因未知").strip()
+    return (
+        f"- 离线叫醒：你原本在主动下线休息，本条消息触发了程序重新上线，但未成功（{reason}）。"
+        "请如实告诉对方角色目前未上线；不要谎称已经上线或已连接。"
+    )

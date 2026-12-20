@@ -47,9 +47,19 @@ SKILL_VERSIONS = {
     "interact": "character.interact@1",
     "follow": "character.follow@1",
     "flee": "character.flee@1",
+    "offline": "character.offline@1",
+    "online": "character.online@1",
 }
 SKILLS = tuple(SKILL_VERSIONS.values())
 EQUIP_DESTINATIONS = ("hand", "head", "torso", "legs", "feet", "offhand")
+WAKE_CONNECT_TIMEOUT_SECONDS = 15.0
+STATE_LABELS = {
+    "connected": "在线",
+    "connecting": "连接中",
+    "manual_exit": "已主动下线",
+    "disconnected": "已断线（会自动重连）",
+    "unknown": "状态未知",
+}
 
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
 
@@ -127,6 +137,16 @@ def format_status(status: dict[str, Any]) -> str:
     respawn = status.get("last_respawn")
     if isinstance(respawn, dict):
         lines.append(f"最近复活位置：({respawn.get('x')}, {respawn.get('y')}, {respawn.get('z')})")
+    exit_at = status.get("last_exit_at")
+    if state in ("manual_exit", "disconnected") and isinstance(exit_at, (int, float)) and exit_at > 0:
+        try:
+            stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(float(exit_at) / 1000.0))
+        except (ValueError, OSError, OverflowError):
+            stamp = ""
+        if stamp:
+            reason = status.get("last_exit_reason")
+            tails = f"（原因：{reason}）" if reason else ""
+            lines.append(f"最近退出时间：{stamp}{tails}")
     return "\n".join(lines)
 
 
@@ -238,6 +258,122 @@ class CharacterSkills:
         except PlayerClientError as exc:
             return f"角色状态不可用：{exc}"
         return format_status(data)
+
+    # ------------------------------------------------------------------ offline / wake (主动下线 + 叫醒)
+    async def probe_status(self, timeout: float = 1.0) -> dict[str, Any] | None:
+        """只读查询角色后端状态（叫醒判定用），带短超时；不可用时返回 None。"""
+
+        try:
+            status = await asyncio.wait_for(self._read_status(), timeout=max(0.05, float(timeout)))
+        except (asyncio.TimeoutError, TimeoutError):
+            return None
+        return status if isinstance(status, dict) else None
+
+    async def go_offline(self, reason: Any = "", *, requester: str = "") -> str:
+        """主动下线休息：手动退出且不自动重连；有未完成任务或移动中时拒绝。"""
+
+        quit_fn = getattr(self.client, "quit", None)
+        if not callable(quit_fn):
+            return "当前角色执行后端不支持主动下线"
+        status = await self._read_status()
+        if status is None:
+            return "角色状态不可用（执行后端不可达或超时），未执行下线"
+        state = connection_state(status)
+        if state == "manual_exit":
+            return "角色已经处于主动下线休息状态，无需重复下线"
+        if state != "connected":
+            return f"角色当前不是在线状态（{STATE_LABELS.get(state, state)}），未执行下线"
+        active = self.tasks.active_task()
+        if active is not None:
+            self._audit({
+                "kind": "character.offline.denied",
+                "reason": "active_task",
+                "task_id": active.get("task_id"),
+                "task_status": active.get("status"),
+            })
+            return (
+                f"拒绝下线：还有未完成任务 {active.get('task_id')}（状态 {active.get('status')}），"
+                "先处理完或叫停后再下线"
+            )
+        if isinstance(status.get("motion"), dict):
+            self._audit({"kind": "character.offline.denied", "reason": "moving"})
+            return "拒绝下线：角色还在移动或跟随中，先叫停后再下线"
+        cleaned = clean_chat(reason, 80) if reason else ""
+        record: dict[str, Any] = {
+            "kind": "character.offline", "requester": requester, "reason": cleaned, "ok": True,
+        }
+        try:
+            await quit_fn()
+        except PlayerClientTimeout:
+            self._audit({"kind": "character.offline.unknown", "requester": requester, "reason": "timeout"})
+            return "下线请求超时，角色是否已退出未知，请用角色状态核对后再决定，不要重复发送"
+        except PlayerClientError as exc:
+            self._audit({"kind": "character.offline.failed", "requester": requester, "reason": str(exc)})
+            return f"下线失败：{exc}"
+        after = await self._read_status()
+        after_state = connection_state(after) if after is not None else "unknown"
+        if after is not None and after_state == "manual_exit":
+            record["last_exit_at"] = after.get("last_exit_at")
+            record["last_exit_reason"] = after.get("last_exit_reason")
+            self._audit(record)
+            return "已主动下线休息（手动退出，不会自动重连；在 QQ 呼叫会由程序叫醒上线）"
+        self._audit({"kind": "character.offline.unknown", "requester": requester, "observed_state": after_state})
+        return (
+            f"已发送下线请求，但回查状态为{STATE_LABELS.get(after_state, after_state)}，"
+            "未能确认已退出，请用角色状态核对"
+        )
+
+    async def come_online(
+        self, *, requester: str = "", wait_seconds: float | None = None
+    ) -> dict[str, Any]:
+        """把手动退出的角色叫醒上线：只用确定性程序，最多轮询 15 秒确认 connected。"""
+
+        login_fn = getattr(self.client, "login", None)
+        if not callable(login_fn):
+            return {"ok": False, "already_online": False, "state": "unsupported",
+                    "message": "当前角色执行后端不支持叫醒上线"}
+        status = await self._read_status()
+        if status is None:
+            return {"ok": False, "already_online": False, "state": "unknown",
+                    "message": "角色状态不可用（执行后端不可达或超时），未尝试叫醒上线"}
+        state = connection_state(status)
+        if state in ("connected", "connecting"):
+            return {"ok": True, "already_online": True, "state": state,
+                    "message": "角色已经在线" if state == "connected" else "角色正在连接中"}
+        if state != "manual_exit":
+            return {"ok": False, "already_online": False, "state": state,
+                    "message": f"角色当前为{STATE_LABELS.get(state, state)}，不是主动下线状态，未重复叫醒上线"}
+        limit = WAKE_CONNECT_TIMEOUT_SECONDS if wait_seconds is None else max(0.0, float(wait_seconds))
+        self._audit({"kind": "character.wake.started", "requester": requester})
+        try:
+            await login_fn()
+        except PlayerClientTimeout:
+            self._audit({"kind": "character.wake", "requester": requester, "ok": False, "reason": "timeout"})
+            return {"ok": False, "already_online": False, "state": "connecting",
+                    "message": "叫醒上线请求超时，是否已开始连接未知"}
+        except PlayerClientError as exc:
+            self._audit({"kind": "character.wake", "requester": requester, "ok": False, "reason": str(exc)})
+            return {"ok": False, "already_online": False, "state": state,
+                    "message": f"叫醒上线失败：{exc}"}
+        began = self._monotonic()
+        last_state = "connecting"
+        while True:
+            cur = await self._read_status()
+            if cur is not None:
+                last_state = connection_state(cur)
+                if last_state == "connected":
+                    self._audit({"kind": "character.wake", "requester": requester, "ok": True})
+                    return {"ok": True, "already_online": False, "state": "connected",
+                            "message": "已重新上线并连接成功"}
+            elapsed = self._monotonic() - began
+            if elapsed >= limit:
+                break
+            await self._sleep(min(0.5, max(0.0, limit - elapsed)))
+        self._audit({"kind": "character.wake", "requester": requester, "ok": False,
+                     "reason": "connect_timeout", "state": last_state})
+        return {"ok": False, "already_online": False, "state": last_state,
+                "message": f"已请求上线，但 {limit:g} 秒内未确认连接"
+                           f"（当前{STATE_LABELS.get(last_state, last_state)}）"}
 
     async def say(self, text: Any) -> str:
         cleaned = clean_chat(text, int(getattr(getattr(self.config, "limits", None), "chat_max_length", 256)))
