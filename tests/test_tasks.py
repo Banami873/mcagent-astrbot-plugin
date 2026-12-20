@@ -139,3 +139,52 @@ def test_stop_signal_fires_once_for_pending_task_and_not_for_final(tmp_path):
     assert not mgr.stop("t2").ok
     assert calls == ["t1"]
     st.close()
+
+
+def test_attach_run_and_apply_run_result_mapping(tmp_path):
+    mgr, st = make(tmp_path)
+    submit(mgr, "t1", "task:woodcut.gather")
+    assert mgr.start("t1", skill_version="task@1").ok
+    att = mgr.attach_run("t1", run_id="r1", task_name="woodcut.gather", task_params='{"count":2}')
+    assert att.ok
+    row = mgr.get("t1")
+    assert row["run_id"] == "r1" and row["task_name"] == "woodcut.gather"
+    assert row["task_params"] == '{"count":2}' and row["run_status"] == "accepted"
+    assert mgr.set_run_status("t1", "running").ok
+    done = mgr.apply_run_result("t1", status="succeeded")
+    assert done.ok
+    row = mgr.get("t1")
+    assert row["status"] == "completed" and row["run_status"] == "succeeded"
+    assert row["completed_count"] == 1 and row["remaining_count"] == 0
+    # 终态不再改状态
+    assert not mgr.apply_run_result("t1", status="failed").ok
+
+    submit(mgr, "t2", "task:terrain.flatten")
+    assert mgr.start("t2", skill_version="task@1").ok
+    assert mgr.apply_run_result("t2", status="blocked", reason="没有授权存储点").ok
+    row = mgr.get("t2")
+    assert row["status"] == "paused" and row["run_status"] == "blocked"
+    assert "没有授权存储点" in row["reason"]
+    assert mgr.apply_run_result("t2", status="cancelled", reason="玩家取消").ok
+    row = mgr.get("t2")
+    assert row["status"] == "stopped" and row["stop_requested"] == 1
+
+    submit(mgr, "t3", "task:mine.collect")
+    assert mgr.start("t3", skill_version="task@1").ok
+    assert mgr.apply_run_result("t3", status="failed", reason="no_path").ok
+    assert mgr.get("t3")["status"] == "failed"
+    st.close()
+
+
+def test_attach_run_rejects_invalid_and_unknown_result_not_completed(tmp_path):
+    mgr, st = make(tmp_path)
+    submit(mgr, "t1", "task:woodcut.gather")
+    assert mgr.start("t1", skill_version="task@1").ok
+    assert not mgr.attach_run("t1", run_id="", task_name="x").ok
+    assert not mgr.attach_run("t1", run_id="r1", task_name="").ok
+    assert mgr.attach_run("t1", run_id="r1", task_name="woodcut.gather").ok
+    assert mgr.mark_step("t1", "intent:task_run", intent_emitted=True).ok
+    assert mgr.mark_unknown("t1", "受理超时").ok
+    assert not mgr.apply_run_result("t1", status="succeeded").ok
+    assert mgr.get("t1")["status"] == "unknown_result"
+    st.close()

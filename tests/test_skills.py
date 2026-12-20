@@ -82,6 +82,16 @@ class FakeClient:
         self.login_result = {"login": True, "already_online": False, "state": "connecting"}
         self.login_exc = None
         self.status_delay = 0.0
+        self.task_catalog_result = {
+            "tasks": [
+                {"name": "woodcut.gather", "title": "伐木", "params": {"region": "region_id", "count": "int>=1?"}},
+            ]
+        }
+        self.task_run_result = {"ok": True, "accepted": True, "run_id": "r", "status": "running"}
+        self.task_run_exc = None
+        self.task_status_result = {"runs": [], "active": None, "suspended": []}
+        self.task_status_exc = None
+        self.task_cancel_result = {"ok": True, "cancelled": True, "status": "cancelled"}
 
     async def status(self):
         if self.status_delay:
@@ -172,6 +182,28 @@ class FakeClient:
         if self.login_exc is not None:
             raise self.login_exc
         return self.login_result
+
+    async def task_catalog(self):
+        self.calls.append(("task_catalog",))
+        return self.task_catalog_result
+
+    async def task_run(self, *, run_id, task, params=None):
+        self.calls.append(("task_run", run_id, task, params))
+        if self.task_run_exc is not None:
+            raise self.task_run_exc
+        result = dict(self.task_run_result)
+        result["run_id"] = run_id
+        return result
+
+    async def task_status(self):
+        self.calls.append(("task_status",))
+        if self.task_status_exc is not None:
+            raise self.task_status_exc
+        return self.task_status_result
+
+    async def task_cancel(self, run_id, reason="cancelled"):
+        self.calls.append(("task_cancel", run_id, reason))
+        return self.task_cancel_result
 
 
 class FakeAudit:
@@ -809,3 +841,97 @@ def test_probe_status_returns_none_on_slow_backend(env):
     env.client.status_delay = 0.2
     assert run(env.skills.probe_status(timeout=0.05)) is None
     assert run(env.skills.probe_status(timeout=1.0)) is not None
+
+
+def test_task_catalog_formats_and_reports_unsupported(env):
+    text = run(env.skills.task_catalog())
+    assert "woodcut.gather" in text and "伐木" in text and "region:region_id" in text
+    assert "逐块坐标" in text
+    env.client.task_catalog_result = {"tasks": []}
+    assert "暂无已注册任务" in run(env.skills.task_catalog())
+    env.client.task_catalog = None
+    assert "不支持任务目录" in run(env.skills.task_catalog())
+
+
+def test_submit_task_creates_root_binds_run_and_audits(env):
+    out = run(env.skills.submit_task("woodcut.gather", {"region": "home_yard", "count": 2}, task_id="t1", requester="u1"))
+    assert "已提交任务 woodcut.gather" in out and "t1" in out
+    row = env.mgr.get("t1")
+    assert row["status"] == "running"
+    assert row["run_id"] == "t1" and row["task_name"] == "woodcut.gather"
+    assert row["task_params"] == '{"count":2,"region":"home_yard"}'
+    assert row["intent_emitted"] == 1
+    assert ("task_run", "t1", "woodcut.gather", {"region": "home_yard", "count": 2}) in env.client.calls
+    assert env.audit.records[-1]["kind"] == "character.task.accepted"
+    # 同号同目标且已运行：不重复提交
+    again = run(env.skills.submit_task("woodcut.gather", {"region": "home_yard", "count": 2}, task_id="t1"))
+    assert "不重复提交" in again
+    assert sum(1 for c in env.client.calls if c[0] == "task_run") == 1
+
+
+def test_submit_task_rejects_bad_input_offline_dead_and_second_task(env):
+    assert "任务名无效" in run(env.skills.submit_task("Bad Name", {}))
+    assert "JSON 对象" in run(env.skills.submit_task("woodcut.gather", ["x"]))
+    assert env.client.calls == []
+
+    env.client._status = {"state": "disconnected", "self": None}
+    assert "角色当前不在线" in run(env.skills.submit_task("woodcut.gather", {}))
+    env.client._status = connected_status(dead=True)
+    assert "角色已死亡" in run(env.skills.submit_task("woodcut.gather", {}))
+
+    env.client._status = connected_status()
+    assert "已提交" in run(env.skills.submit_task("woodcut.gather", {}, task_id="t1"))
+    second = run(env.skills.submit_task("terrain.flatten", {"region": "yard"}, task_id="t2"))
+    assert "正在执行其他任务" in second
+    assert env.mgr.get("t2") is None
+    assert "同号不同目标" in run(env.skills.submit_task("mine.collect", {}, task_id="t1"))
+
+
+def test_submit_task_backend_reject_and_ambiguous_result(env):
+    env.client.task_run_exc = PlayerClientError("raw_coordinates_rejected")
+    out = run(env.skills.submit_task("woodcut.gather", {"cells": [[1, 2, 3]]}, task_id="t1"))
+    assert "提交被拒绝" in out
+    assert env.mgr.get("t1")["status"] == "failed"
+
+    env.client.task_run_exc = PlayerClientTimeout("slow")
+    out = run(env.skills.submit_task("woodcut.gather", {}, task_id="t2"))
+    assert "受理结果未知" in out
+    row = env.mgr.get("t2")
+    assert row["status"] == "unknown_result" and row["run_status"] == "unknown"
+    # 不自动重发
+    assert sum(1 for c in env.client.calls if c[0] == "task_run") == 2
+    assert env.skills.stop("t2").startswith("已叫停任务 t2")
+
+    env.client.task_run_exc = PlayerClientUnavailable("down")
+    out = run(env.skills.submit_task("woodcut.gather", {}, task_id="t3"))
+    assert "执行后端不可达" in out and env.mgr.get("t3")["status"] == "unknown_result"
+
+
+def test_task_status_syncs_backend_result_and_handles_restart(env):
+    run(env.skills.submit_task("woodcut.gather", {"region": "yard"}, task_id="t1"))
+    env.client.task_status_result = {
+        "runs": [{"run_id": "t1", "state": "finished", "result_status": "succeeded"}],
+        "active": None,
+        "suspended": [],
+    }
+    out = run(env.skills.task_status("t1"))
+    assert "状态 completed" in out and "后端 succeeded" in out
+    assert env.mgr.get("t1")["status"] == "completed"
+
+    run(env.skills.submit_task("terrain.flatten", {}, task_id="t2"))
+    env.client.task_status_result = {
+        "runs": [{"run_id": "t2", "state": "finished", "result_status": "blocked", "cancelled": None}],
+        "active": None,
+        "suspended": [],
+    }
+    out = run(env.skills.task_status())
+    assert "任务 t2" in out and "paused" in out and "blocked" in out
+    assert env.skills.stop("t2").startswith("已叫停任务 t2")
+
+    run(env.skills.submit_task("mine.collect", {}, task_id="t3"))
+    env.client.task_status_result = {"runs": [], "active": None, "suspended": []}
+    out = run(env.skills.task_status("t3"))
+    assert "后端未找到该运行" in out and "不自动重发" in out
+    assert env.mgr.get("t3")["status"] == "running"
+
+    assert "未找到任务" in run(env.skills.task_status("ghost"))

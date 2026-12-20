@@ -13,7 +13,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 _MIGRATIONS: dict[int, list[str]] = {
     1: [
@@ -148,6 +148,36 @@ _MIGRATIONS: dict[int, list[str]] = {
     ],
     6: [
         "ALTER TABLE approval ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0",
+    ],
+    7: [
+        # 兼容只迁移过部分表结构的旧库（任务表缺失时先按 v5 结构补齐，再加运行映射列）。
+        """
+        CREATE TABLE IF NOT EXISTS task (
+            task_id TEXT PRIMARY KEY,
+            source TEXT NOT NULL,
+            requester TEXT NOT NULL DEFAULT '',
+            world TEXT NOT NULL DEFAULT '',
+            dimension TEXT NOT NULL DEFAULT '',
+            goal TEXT NOT NULL,
+            action_scope TEXT NOT NULL DEFAULT '',
+            quantity INTEGER NOT NULL DEFAULT 1,
+            skill_version TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL,
+            completed_count INTEGER NOT NULL DEFAULT 0,
+            remaining_count INTEGER NOT NULL DEFAULT 0,
+            reason TEXT NOT NULL DEFAULT '',
+            evidence_ref TEXT NOT NULL DEFAULT '',
+            last_verified_step TEXT NOT NULL DEFAULT '',
+            intent_emitted INTEGER NOT NULL DEFAULT 0,
+            stop_requested INTEGER NOT NULL DEFAULT 0,
+            created_at REAL NOT NULL,
+            updated_at REAL NOT NULL
+        )
+        """,
+        "ALTER TABLE task ADD COLUMN task_name TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE task ADD COLUMN task_params TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE task ADD COLUMN run_id TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE task ADD COLUMN run_status TEXT NOT NULL DEFAULT ''",
     ],
 }
 

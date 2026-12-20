@@ -218,6 +218,12 @@ def test_body_client_uses_only_whitelist_routes_and_payloads():
         assert asyncio.run(client.stop(request_id="s1"))["ok"] is True
         assert asyncio.run(client.quit())["ok"] is True
         assert asyncio.run(client.login())["ok"] is True
+        assert asyncio.run(client.task_catalog())["ok"] is True
+        assert asyncio.run(
+            client.task_run(run_id="r1", task="woodcut.gather", params={"count": 2})
+        )["ok"] is True
+        assert asyncio.run(client.task_status())["ok"] is True
+        assert asyncio.run(client.task_cancel("r1", "玩家叫停"))["ok"] is True
         assert srv.calls == [
             ("GET", "/health", None),
             ("GET", "/status", None),
@@ -226,12 +232,16 @@ def test_body_client_uses_only_whitelist_routes_and_payloads():
             ("POST", "/stop", {"request_id": "s1"}),
             ("POST", "/quit", {}),
             ("POST", "/login", {}),
+            ("GET", "/tasks/catalog", None),
+            ("POST", "/tasks/run", {"run_id": "r1", "task": "woodcut.gather", "params": {"count": 2}}),
+            ("GET", "/tasks/status", None),
+            ("POST", "/tasks/cancel", {"run_id": "r1", "reason": "玩家叫停"}),
         ]
         # 白名单只含已实现路由（Phase 2 + L1 首批 inventory/equip/toss/eat/interact + follow/flee
-        # + 主动下线 quit / 叫醒上线 login）；
+        # + 主动下线 quit / 叫醒上线 login + T3 任务目录/提交/查询/取消）；
         # 不冒称 /nav、/command、/host、截图等尚未实现的能力可用
         public = {name for name in dir(McagentBodyClient) if not name.startswith("_")}
-        assert public == {"health", "status", "chat", "move", "stop", "turn", "swim", "shield", "walk_through_door", "inventory", "sort_inventory", "equip", "toss", "eat", "interact", "follow", "flee", "quit", "login"}
+        assert public == {"health", "status", "chat", "move", "stop", "turn", "swim", "shield", "walk_through_door", "inventory", "sort_inventory", "equip", "toss", "eat", "interact", "follow", "flee", "quit", "login", "task_catalog", "task_run", "task_status", "task_cancel"}
     finally:
         srv.close()
 

@@ -136,8 +136,8 @@ class FakeSkills:
         self.calls.append(("flee",))
         return "已远离危险"
 
-    def stop(self):
-        self.calls.append(("stop",))
+    def stop(self, task_id=None):
+        self.calls.append(("stop",) if task_id is None else ("stop", task_id))
         return "已叫停"
 
     async def go_offline(self, reason="", *, requester=""):
@@ -147,6 +147,18 @@ class FakeSkills:
     async def come_online(self, *, requester=""):
         self.calls.append(("come_online", requester))
         return dict(self.online_result)
+
+    async def task_catalog(self):
+        self.calls.append(("task_catalog",))
+        return "任务目录：woodcut.gather"
+
+    async def submit_task(self, task, params=None, *, task_id=None, requester=""):
+        self.calls.append(("task_submit", task, params, task_id, requester))
+        return f"已提交任务 {task}"
+
+    async def task_status(self, task_id=None):
+        self.calls.append(("task_status", task_id))
+        return "任务状态：running"
 
 
 def _plugin(
@@ -541,3 +553,87 @@ def test_on_llm_request_hides_unavailable_tools_per_request():
     names, prompt = run(_actor(role="admin"), skills_obj=skills, tools_enabled=False)
     assert names == {"other_tool"}
     assert "角色控制已启用" not in prompt
+
+
+def test_mc_character_task_actions_validate_and_dispatch():
+    skills = FakeSkills()
+    plugin = _plugin(skills=skills)
+    event = FakeEvent()
+
+    assert asyncio.run(plugin.mc_character(event, action="task_catalog")) == "任务目录：woodcut.gather"
+    assert skills.calls[-1] == ("task_catalog",)
+    assert asyncio.run(plugin.mc_character(event, action="tasks")) == "任务目录：woodcut.gather"
+
+    submitted = asyncio.run(
+        plugin.mc_character(
+            event,
+            action="task_submit",
+            args={"task": "woodcut.gather", "params": {"region": "home_yard"}, "task_id": "t1"},
+        )
+    )
+    assert "已提交任务 woodcut.gather" in submitted
+    assert skills.calls[-1] == ("task_submit", "woodcut.gather", {"region": "home_yard"}, "t1", "u-alice")
+
+    bad_params = asyncio.run(
+        plugin.mc_character(event, action="task_submit", args={"task": "woodcut.gather", "params": []})
+    )
+    assert "必须是 JSON 对象" in bad_params
+    missing = asyncio.run(plugin.mc_character(event, action="task_submit", args={}))
+    assert "缺少必需参数 task" in missing
+    extra = asyncio.run(
+        plugin.mc_character(event, action="task_submit", args={"task": "woodcut.gather", "coords": [[1, 2, 3]]})
+    )
+    assert "未知参数 coords" in extra
+    no_call = len(skills.calls)
+
+    assert asyncio.run(plugin.mc_character(event, action="task_status")) == "任务状态：running"
+    assert skills.calls[-1] == ("task_status", None)
+    assert asyncio.run(plugin.mc_character(event, action="task_status", args={"task_id": "t1"})) == "任务状态：running"
+    assert skills.calls[-1] == ("task_status", "t1")
+    assert "未知参数" in asyncio.run(
+        plugin.mc_character(event, action="task_status", args={"task_id": "t1", "x": 1})
+    )
+
+    assert asyncio.run(plugin.mc_character(event, action="task_cancel", args={"task_id": "t1"})) == "已叫停"
+    assert skills.calls[-1] == ("stop", "t1")
+    assert len(skills.calls) == no_call + 3
+
+
+def test_stop_hook_prefers_task_cancel_route_and_falls_back_to_stop():
+    main = _load_plugin_main()
+    plugin = _plugin(skills=FakeSkills())
+    calls = []
+
+    class Client:
+        async def task_cancel(self, run_id, reason="cancelled"):
+            calls.append(("task_cancel", run_id, reason))
+            return {"ok": True}
+
+        async def stop(self, request_id=None):
+            calls.append(("stop", request_id))
+            return {"stopped": True}
+
+    plugin.player_client = Client()
+    plugin.tasks = SimpleNamespace(get=lambda tid: {"task_id": tid, "run_id": "r1" if tid == "t1" else ""})
+    plugin._tasks = set()
+
+    async def run_hook(tid):
+        plugin._stop_character(tid)
+        await plugin._last_stop_task
+
+    asyncio.run(run_hook("t1"))
+    assert calls == [("task_cancel", "r1", "cancelled")]
+
+    calls.clear()
+    asyncio.run(run_hook("legacy"))
+    assert calls == [("stop", "legacy")]
+
+    calls.clear()
+
+    async def boom(run_id, reason="cancelled"):
+        calls.append(("task_cancel", run_id, reason))
+        raise RuntimeError("gone")
+
+    plugin.player_client.task_cancel = boom
+    asyncio.run(run_hook("t1"))
+    assert calls == [("task_cancel", "r1", "cancelled"), ("stop", "t1")]

@@ -216,6 +216,7 @@ _CHARACTER_ACTION_ALIASES = {
     "drop": "toss",
     "login": "online",
     "wake": "online",
+    "tasks": "task_catalog",
 }
 _CHARACTER_ACTION_NAMES = (
     "status",
@@ -236,6 +237,10 @@ _CHARACTER_ACTION_NAMES = (
     "stop",
     "offline",
     "online",
+    "task_catalog",
+    "task_submit",
+    "task_status",
+    "task_cancel",
 )
 
 
@@ -557,10 +562,26 @@ class MCAgentPlugin(Star):
         self._last_stop_task = task
 
     async def _send_character_stop(self, task_id: str) -> None:
+        run_id = ""
         try:
-            await self.player_client.stop(request_id=task_id)
+            if self.tasks is not None:
+                task = self.tasks.get(task_id)
+                run_id = str(task.get("run_id") or "") if task else ""
+        except Exception:  # noqa: BLE001
+            run_id = ""
+        try:
+            if run_id and callable(getattr(self.player_client, "task_cancel", None)):
+                # 任务运行：先走任务取消路由（内核递归取消当前原语并停止动作）。
+                await self.player_client.task_cancel(run_id, reason="cancelled")
+            else:
+                await self.player_client.stop(request_id=task_id)
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"[mcagent] 发送角色停止信号失败 task={task_id}: {exc}")
+            if run_id and callable(getattr(self.player_client, "stop", None)):
+                try:
+                    await self.player_client.stop(request_id=task_id)
+                except Exception:  # noqa: BLE001
+                    pass
 
     async def initialize(self) -> None:
         if self.cfg is None or self.link is None:
@@ -1391,11 +1412,15 @@ class MCAgentPlugin(Star):
         commission: {"place":"已登记地点名"}（绕障、开授权门、到达停留，游戏和 QQ 各报一次，不要重复调用）。
         offline: {"reason":"可选原因"}（主动下线休息；有未完成任务或正在移动时拒绝；之后可再主动 online，QQ 呼叫也会由程序叫醒上线）。
         online: 无参数（休息够了主动重新上线；仅对主动下线状态有效，已在线会直接说明；意外断线不接管；最多等 15 秒确认连接）。
+        task_catalog: 无参数（查看已注册任务名、用途与语义参数；只显示已实现且已启用的任务）。
+        task_submit: {"task":"已注册任务名","params":{...},"task_id":"可选编号"}（提交复杂任务；params 只填区域/地点/物品等语义参数，禁止逐块坐标列表）。
+        task_status: {"task_id":"可选编号"}（查看当前/指定根任务状态与后端运行状态、进度、原因）。
+        task_cancel: {"task_id":"可选编号"}（叫停当前/指定任务并通知后端取消；已停止任务不会自动恢复）。
 
         一次只能一个改变世界的任务；会等待的动作超时后不要重发，先用 status 核对；未授权或缺少条件会被拒绝，做不到时如实说明。
 
         Args:
-            action(string): 动作名：status / inventory / sort_inventory / say / go / turn / swim / shield / commission / equip / toss / eat / interact / follow / flee / stop / offline / online
+            action(string): 动作名：status / inventory / sort_inventory / say / go / turn / swim / shield / commission / equip / toss / eat / interact / follow / flee / stop / offline / online / task_catalog / task_submit / task_status / task_cancel
             args(object): 动作参数 JSON 对象（如 {"x":10,"y":111,"z":0}），无参数可省略或 {}
         """
         actor, err = self._authorize_tool(event)
@@ -1427,7 +1452,7 @@ class MCAgentPlugin(Star):
         data: dict[str, Any],
     ) -> str:
         assert self.skills is not None
-        if act in {"status", "inventory", "sort_inventory", "flee", "stop"}:
+        if act in {"status", "inventory", "sort_inventory", "flee", "stop", "task_catalog"}:
             kerr = _check_tool_arg_keys(data, ())
             if kerr:
                 return kerr
@@ -1448,6 +1473,52 @@ class MCAgentPlugin(Star):
                     await asyncio.wait_for(asyncio.shield(pending), timeout=5.0)
                 except Exception:  # noqa: BLE001
                     out += "（停止信号可能仍在发送，请用角色状态核对）"
+            return out
+        if act == "task_catalog":
+            return _clean(await self.skills.task_catalog())
+        if act == "task_submit":
+            kerr = _check_tool_arg_keys(data, ("task", "params", "task_id"))
+            if kerr:
+                return kerr
+            task_name, err = _tool_str_arg(data, "task", required=True)
+            if err:
+                return err
+            params = data.get("params")
+            if params is None:
+                params = {}
+            if not isinstance(params, dict):
+                return "拒绝：参数 params 必须是 JSON 对象"
+            task_id, err = _tool_str_arg(data, "task_id", required=False, default="")
+            if err:
+                return err
+            return _clean(
+                await self.skills.submit_task(
+                    task_name, params, task_id=task_id or None, requester=requester
+                )
+            )
+        if act == "task_status":
+            kerr = _check_tool_arg_keys(data, ("task_id",))
+            if kerr:
+                return kerr
+            task_id, err = _tool_str_arg(data, "task_id", required=False, default="")
+            if err:
+                return err
+            return _clean(await self.skills.task_status(task_id or None))
+        if act == "task_cancel":
+            kerr = _check_tool_arg_keys(data, ("task_id",))
+            if kerr:
+                return kerr
+            task_id, err = _tool_str_arg(data, "task_id", required=False, default="")
+            if err:
+                return err
+            out = _clean(self.skills.stop(task_id or None))
+            pending = getattr(self, "_last_stop_task", None)
+            self._last_stop_task = None
+            if pending is not None:
+                try:
+                    await asyncio.wait_for(asyncio.shield(pending), timeout=5.0)
+                except Exception:  # noqa: BLE001
+                    out += "（取消信号可能仍在发送，请用 task_status 核对）"
             return out
         if act == "say":
             kerr = _check_tool_arg_keys(data, ("text",))

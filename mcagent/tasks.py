@@ -189,6 +189,71 @@ class TaskManager:
             )
         return TaskResult(False, False, task, "核对结果只能是 already_done 或 not_done")
 
+    def attach_run(
+        self,
+        task_id: str,
+        *,
+        run_id: str,
+        task_name: str,
+        task_params: str = "",
+        run_status: str = "accepted",
+    ) -> TaskResult:
+        """Bind the local root task to its sidecar run (single run, no hidden queue)."""
+        task = self.get(task_id)
+        if task is None:
+            return TaskResult(False, False, None, "任务不存在")
+        if task["status"] not in ("pending", "running"):
+            return TaskResult(False, False, task, f"任务状态 {task['status']} 不能绑定运行")
+        if not str(run_id or "").strip() or not str(task_name or "").strip():
+            return TaskResult(False, False, task, "缺少运行号或任务名")
+        return self._update(
+            task_id, ("pending", "running"),
+            run_id=str(run_id), task_name=str(task_name),
+            task_params=str(task_params or ""), run_status=str(run_status),
+        )
+
+    def set_run_status(self, task_id: str, run_status: str) -> TaskResult:
+        return self._update(task_id, ACTIVE_STATUSES, run_status=str(run_status))
+
+    def apply_run_result(self, task_id: str, *, status: str, reason: str = "") -> TaskResult:
+        """Map a sidecar run result onto the single root task state machine."""
+        task = self.get(task_id)
+        if task is None:
+            return TaskResult(False, False, None, "任务不存在")
+        if task["status"] in FINAL_STATUSES:
+            return TaskResult(False, False, task, "任务已结束，不再改状态")
+        result = str(status or "").strip().lower()
+        note = str(reason or "")
+        if result == "succeeded":
+            if task["status"] == "unknown_result":
+                return TaskResult(False, False, task, "结果未知的任务必须先核对")
+            return self._update(
+                task_id, ("pending", "running", "paused"), status="completed",
+                completed_count=task["quantity"], remaining_count=0,
+                run_status="succeeded", reason=note,
+            )
+        if result == "failed":
+            return self._update(
+                task_id, ("pending", "running", "paused"), status="failed",
+                run_status="failed", reason=note or "failed",
+            )
+        if result == "cancelled":
+            return self._update(
+                task_id, ACTIVE_STATUSES, status="stopped",
+                run_status="cancelled", reason=note or "cancelled", stop_requested=1,
+            )
+        if result in ("blocked", "preempted"):
+            if task["status"] == "running":
+                return self._update(
+                    task_id, ("running",), status="paused",
+                    run_status=result, reason=note or result,
+                )
+            return self._update(
+                task_id, ("pending", "paused"), status="failed",
+                run_status=result, reason=note or result,
+            )
+        return TaskResult(False, False, task, f"未知运行状态：{result or '空'}")
+
     def complete(self, task_id: str, *, completed: int, remaining: int) -> TaskResult:
         task = self.get(task_id)
         if task is None:

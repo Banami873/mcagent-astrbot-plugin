@@ -344,6 +344,32 @@ class McagentBodyClient(_LoopbackClient):
         http_timeout = max(self.timeout_seconds, int(timeout_ms) / 1000.0 + 5.0)
         return await self._request("POST", "/flee", payload, timeout=http_timeout)
 
+    # ---------------------------------------------------------------- task routes (T3)
+    # 任务由 sidecar TaskKernel 执行；Python 只提交已注册任务名与语义参数并查询/取消。
+    async def task_catalog(self) -> dict[str, Any]:
+        return await self._request("GET", "/tasks/catalog")
+
+    async def task_run(
+        self,
+        *,
+        run_id: str,
+        task: str,
+        params: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "run_id": str(run_id),
+            "task": str(task),
+            "params": dict(params or {}),
+        }
+        return await self._request("POST", "/tasks/run", payload)
+
+    async def task_status(self) -> dict[str, Any]:
+        return await self._request("GET", "/tasks/status")
+
+    async def task_cancel(self, run_id: str, reason: str = "cancelled") -> dict[str, Any]:
+        payload = {"run_id": str(run_id), "reason": str(reason)}
+        return await self._request("POST", "/tasks/cancel", payload)
+
 
 def create_player_client(config: Any) -> _LoopbackClient:
     """Build the configured backend client from ``PlayerClientConfig``.

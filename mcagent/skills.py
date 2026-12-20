@@ -14,6 +14,7 @@ are added only after the sidecar implements and smoke-verifies each route.
 from __future__ import annotations
 
 import asyncio
+import json
 import math
 import re
 import time
@@ -49,7 +50,10 @@ SKILL_VERSIONS = {
     "flee": "character.flee@1",
     "offline": "character.offline@1",
     "online": "character.online@1",
+    "task": "character.task@1",
+    "task_status": "character.task.status@1",
 }
+TASK_NAME_RE = re.compile(r"^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)*$")
 SKILLS = tuple(SKILL_VERSIONS.values())
 EQUIP_DESTINATIONS = ("hand", "head", "torso", "legs", "feet", "offhand")
 WAKE_CONNECT_TIMEOUT_SECONDS = 15.0
@@ -951,6 +955,187 @@ class CharacterSkills:
                 if said else f"已到达{name}并停留 {stayed:.0f} 秒，但游戏公屏发言失败"
             ),
         }
+
+    # ------------------------------------------------------------------ task runtime (T3)
+    def _task_client(self) -> Any | None:
+        client = self.client
+        for name in ("task_catalog", "task_run", "task_status", "task_cancel"):
+            if not callable(getattr(client, name, None)):
+                return None
+        return client
+
+    async def task_catalog(self) -> str:
+        client = self._task_client()
+        if client is None:
+            return "当前执行后端不支持任务目录（需要 mcagent-body）"
+        try:
+            data = await client.task_catalog()
+        except PlayerClientError as exc:
+            return f"任务目录不可用：{exc}"
+        tasks = data.get("tasks") if isinstance(data, dict) else None
+        if not isinstance(tasks, list) or not tasks:
+            return "暂无已注册任务（尚未实现、未启用或未通过冒烟）"
+        lines = ["已注册任务（只填任务名与语义参数，不填逐块坐标）："]
+        for item in tasks[:20]:
+            if not isinstance(item, dict) or not item.get("name"):
+                continue
+            params = item.get("params") if isinstance(item.get("params"), dict) else {}
+            ptext = "，".join(f"{k}:{v}" for k, v in params.items()) or "无"
+            lines.append(f"- {item['name']}（{item.get('title') or '未命名'}）参数：{ptext}")
+        if len(tasks) > 20:
+            lines.append(f"…共 {len(tasks)} 个，请按名称选择")
+        return "\n".join(lines)
+
+    async def submit_task(
+        self,
+        task: Any,
+        params: Any = None,
+        *,
+        task_id: str | None = None,
+        requester: str = "",
+    ) -> str:
+        client = self._task_client()
+        if client is None:
+            return "当前执行后端不支持任务（需要 mcagent-body）"
+        name = str(task or "").strip()
+        if not name or len(name) > 64 or not TASK_NAME_RE.match(name):
+            return "拒绝：任务名无效（需为已注册任务名，如 woodcut.gather）"
+        payload = {} if params is None else params
+        if not isinstance(payload, dict):
+            return "拒绝：params 必须是 JSON 对象"
+        try:
+            canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        except (TypeError, ValueError):
+            return "拒绝：params 不能序列化为 JSON"
+        if len(canonical) > 2000:
+            return "拒绝：params 过大"
+        tid = str(task_id or f"char-task-{uuid.uuid4().hex[:8]}").strip()
+        if not tid or len(tid) > 128:
+            return "拒绝：task_id 无效"
+        goal = f"task:{name}" + (f" {canonical}" if canonical != "{}" else "")
+        existing = self.tasks.get(tid)
+        if existing is not None:
+            if existing["goal"] != goal:
+                return "拒绝：同号不同目标"
+            if existing["status"] != "pending":
+                return f"任务 {tid} 已存在（状态 {existing['status']}），不重复提交"
+        else:
+            status = await self._read_status()
+            if status is None or connection_state(status) != "connected":
+                return "角色当前不在线，未创建任务"
+            if status.get("dead") is True:
+                return "角色已死亡、尚未复活完成；复活并核对位置与背包前不接受新任务"
+            submitted = self.tasks.submit(
+                task_id=tid,
+                source="user",
+                requester=requester or "unknown",
+                goal=goal,
+                action_scope="task",
+                quantity=1,
+            )
+            if not submitted.ok:
+                return f"拒绝：{submitted.message}"
+        started = self.tasks.start(tid, skill_version=SKILL_VERSIONS["task"])
+        if not started.ok:
+            return f"拒绝：{started.message}"
+        self.tasks.mark_step(tid, "intent:task_run", intent_emitted=True)
+        attached = self.tasks.attach_run(tid, run_id=tid, task_name=name, task_params=canonical)
+        if not attached.ok:
+            self.tasks.fail(tid, attached.message or "绑定运行失败")
+            return f"拒绝：{attached.message}"
+        self._audit({"kind": "character.task.started", "task_id": tid, "run_id": tid, "task": name})
+        try:
+            result = await client.task_run(run_id=tid, task=name, params=payload)
+        except PlayerClientTimeout:
+            self.tasks.set_run_status(tid, "unknown")
+            self._audit({"kind": "character.task.unknown", "task_id": tid, "reason": "timeout"})
+            return await self._task_unknown(tid, "侧车受理超时")
+        except PlayerClientUnavailable as exc:
+            self.tasks.set_run_status(tid, "unknown")
+            self._audit({"kind": "character.task.unknown", "task_id": tid, "reason": "unavailable"})
+            return await self._task_unknown(tid, f"执行后端不可达：{exc}")
+        except PlayerClientError as exc:
+            self.tasks.apply_run_result(tid, status="failed", reason=str(exc))
+            self._audit({"kind": "character.task.failed", "task_id": tid, "reason": str(exc)})
+            return f"任务提交被拒绝：{exc}"
+        if isinstance(result, dict) and result.get("ok") is True:
+            run_status = str(result.get("status") or "running")
+            self.tasks.set_run_status(tid, run_status)
+            self._audit({"kind": "character.task.accepted", "task_id": tid, "run_id": tid, "task": name})
+            return f"已提交任务 {name}（任务 {tid}，运行 {tid}）；用 task_status 查看进度，task_cancel 取消"
+        self.tasks.apply_run_result(tid, status="failed", reason="侧车未受理")
+        self._audit({"kind": "character.task.failed", "task_id": tid, "reason": "not_accepted"})
+        return f"任务提交失败：侧车未受理 {name}"
+
+    async def _task_unknown(self, task_id: str, reason: str) -> str:
+        task = self.tasks.get(task_id)
+        if task is not None and task["status"] == "running":
+            self.tasks.mark_unknown(task_id, reason)
+        return f"任务 {task_id} 受理结果未知（{reason}）；不自动重发，请用 task_status 核对后端运行状态"
+
+    async def task_status(self, task_id: str | None = None) -> str:
+        if task_id:
+            task = self.tasks.get(str(task_id).strip())
+            if task is None:
+                return f"未找到任务 {task_id}"
+        else:
+            task = self.tasks.active_task()
+            if task is None:
+                rows = self.tasks.list_tasks()
+                task = rows[-1] if rows else None
+            if task is None:
+                return "当前没有任务记录"
+        tid = task["task_id"]
+        notes: list[str] = []
+        run_id = str(task.get("run_id") or "")
+        if run_id:
+            client = self._task_client()
+            if client is None:
+                notes.append("执行后端不支持任务状态查询")
+            else:
+                try:
+                    data = await client.task_status()
+                    runs = data.get("runs") if isinstance(data, dict) else None
+                    run = None
+                    if isinstance(runs, list):
+                        run = next((r for r in runs if isinstance(r, dict) and r.get("run_id") == run_id), None)
+                    if run is None:
+                        notes.append("后端未找到该运行（可能已重启），不自动重发；请核对实际状态")
+                    elif task["status"] in ACTIVE_STATUSES:
+                        if run.get("state") == "finished" and run.get("result_status"):
+                            applied = self.tasks.apply_run_result(
+                                tid, status=str(run.get("result_status")), reason=str(run.get("cancelled") or "")
+                            )
+                            if not applied.ok:
+                                notes.append(f"状态回写未生效：{applied.message}")
+                            self._audit(
+                                {
+                                    "kind": "character.task.finished",
+                                    "task_id": tid,
+                                    "run_id": run_id,
+                                    "status": run.get("result_status"),
+                                }
+                            )
+                        else:
+                            self.tasks.set_run_status(tid, str(run.get("state") or "running"))
+                    task = self.tasks.get(tid) or task
+                except PlayerClientError as exc:
+                    notes.append(f"后端状态查询失败：{exc}")
+        parts = [f"任务 {tid}：状态 {task['status']}"]
+        if task.get("task_name"):
+            parts.append(f"任务名 {task['task_name']}")
+        if run_id:
+            parts.append(f"运行 {run_id}")
+        if task.get("run_status"):
+            parts.append(f"后端 {task['run_status']}")
+        if task.get("reason"):
+            parts.append(f"原因 {task['reason']}")
+        if task.get("last_verified_step"):
+            parts.append(f"步骤 {task['last_verified_step']}")
+        text = "；".join(parts)
+        if notes:
+            text += "\n" + "；".join(notes)
+        return text
 
     def stop(self, task_id: str | None = None) -> str:
         task = self.tasks.get(task_id) if task_id else self.tasks.active_task()
