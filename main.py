@@ -6,8 +6,9 @@ Responsibilities:
     (high-priority custom filter + ``stop_event``), routing them only to
     deterministic handlers: approval-code replies, QQ<->MC bridge, read-only
     admin diagnostics;
-  * expose LLM tools (``mc_status`` / ``mc_players_list`` / ``mc_player_get`` /
-    ``mc_command_exec``) that are only usable on ``adapters.llm``;
+  * expose three LLM tools (``mc_status`` / ``mc_character`` / ``mc_command_exec``)
+    on ``adapters.llm``; non-admin requests and requests without character control
+    have unavailable tools removed from ``req.func_tool`` before the model sees them;
   * entry methods only convert input/output; approval lifecycle is owned by
     ``mcagent.approval_flow`` and the policy pipeline.
 
@@ -15,7 +16,9 @@ Messages from adapters that are in neither list are ignored (fail-closed).
 """
 
 import asyncio
+import json
 import logging
+import math
 import os
 import re
 import uuid
@@ -182,6 +185,167 @@ def _format_command_result(result: Any) -> str:
     if isinstance(result, str) and result.strip():
         return _clean(result).strip()
     return "执行失败：模组返回了无法识别的结果"
+
+
+_STATUS_QUERY_ALIASES = {
+    "all": "overview",
+    "概况": "overview",
+    "全部": "overview",
+    "服务器": "server",
+    "status": "server",
+    "server_status": "server",
+    "在线": "players",
+    "在线玩家": "players",
+    "player_list": "players",
+    "players_list": "players",
+    "玩家列表": "players",
+    "玩家": "player",
+    "玩家详情": "player",
+    "player_detail": "player",
+    "角色": "character",
+    "self": "character",
+    "character_status": "character",
+}
+_STATUS_QUERY_NAMES = ("overview", "server", "players", "player", "character")
+
+_CHARACTER_ACTION_ALIASES = {
+    "sort": "sort_inventory",
+    "commission_to_place": "commission",
+    "move": "go",
+    "look": "turn",
+    "drop": "toss",
+    "login": "online",
+    "wake": "online",
+}
+_CHARACTER_ACTION_NAMES = (
+    "status",
+    "inventory",
+    "sort_inventory",
+    "say",
+    "go",
+    "turn",
+    "swim",
+    "shield",
+    "commission",
+    "equip",
+    "toss",
+    "eat",
+    "interact",
+    "follow",
+    "flee",
+    "stop",
+    "offline",
+)
+
+
+def _parse_tool_args(raw: Any) -> tuple[dict[str, Any], str]:
+    if raw is None:
+        return {}, ""
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return {}, ""
+        try:
+            raw = json.loads(text)
+        except (TypeError, ValueError):
+            return {}, "拒绝：args 不是合法 JSON 对象"
+    if not isinstance(raw, dict):
+        return {}, "拒绝：args 必须是 JSON 对象（键值对）"
+    return raw, ""
+
+
+def _check_tool_arg_keys(args: dict[str, Any], allowed: tuple[str, ...]) -> str:
+    extra = [str(key) for key in args if key not in allowed]
+    if not extra:
+        return ""
+    allowed_text = "、".join(allowed) if allowed else "无"
+    return f"拒绝：未知参数 {'、'.join(extra)}（可用参数：{allowed_text}）"
+
+
+def _tool_number_arg(
+    args: dict[str, Any], key: str, *, required: bool = True, default: float = 0.0
+) -> tuple[float | None, str]:
+    if key not in args or args[key] is None:
+        if required:
+            return None, f"拒绝：缺少必需参数 {key}"
+        return float(default), ""
+    value = args[key]
+    if isinstance(value, bool):
+        return None, f"拒绝：参数 {key} 必须是数字"
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None, f"拒绝：参数 {key} 必须是数字"
+    if not math.isfinite(number):
+        return None, f"拒绝：参数 {key} 必须是有限数字"
+    return number, ""
+
+
+def _tool_int_arg(
+    args: dict[str, Any],
+    key: str,
+    *,
+    required: bool = True,
+    default: int = 0,
+    minimum: int | None = None,
+) -> tuple[int | None, str]:
+    number, err = _tool_number_arg(args, key, required=required, default=float(default))
+    if err:
+        return None, err
+    assert number is not None
+    if number != int(number):
+        return None, f"拒绝：参数 {key} 必须是整数"
+    value = int(number)
+    if minimum is not None and value < minimum:
+        return None, f"拒绝：参数 {key} 不能小于 {minimum}"
+    return value, ""
+
+
+def _tool_bool_arg(args: dict[str, Any], key: str, *, default: bool = False) -> tuple[bool, str]:
+    if key not in args or args[key] is None:
+        return bool(default), ""
+    value = args[key]
+    if isinstance(value, bool):
+        return value, ""
+    if isinstance(value, str):
+        norm = value.strip().lower()
+        if norm in {"true", "1", "yes", "on"}:
+            return True, ""
+        if norm in {"false", "0", "no", "off"}:
+            return False, ""
+    if isinstance(value, (int, float)) and value in (0, 1):
+        return bool(value), ""
+    return False, f"拒绝：参数 {key} 必须是布尔值（true/false）"
+
+
+def _tool_str_arg(
+    args: dict[str, Any], key: str, *, required: bool = True, default: str = ""
+) -> tuple[str | None, str]:
+    if key not in args or args[key] is None:
+        if required:
+            return None, f"拒绝：缺少必需参数 {key}"
+        return str(default), ""
+    value = args[key]
+    if isinstance(value, (dict, list, tuple, set)):
+        return None, f"拒绝：参数 {key} 必须是字符串"
+    text = str(value).strip()
+    if required and not text:
+        return None, f"拒绝：缺少必需参数 {key}"
+    return text, ""
+
+
+def _tool_xyz_arg(args: dict[str, Any]) -> tuple[tuple[float, float, float] | None, str]:
+    x, err = _tool_number_arg(args, "x")
+    if err:
+        return None, err
+    y, err = _tool_number_arg(args, "y")
+    if err:
+        return None, err
+    z, err = _tool_number_arg(args, "z")
+    if err:
+        return None, err
+    assert x is not None and y is not None and z is not None
+    return (x, y, z), ""
 
 
 @register(
@@ -1053,7 +1217,8 @@ class MCAgentPlugin(Star):
     # ------------------------------------------------------------------ session context for the model
     @filter.on_llm_request()
     async def on_llm_request(self, event: AstrMessageEvent, req: ProviderRequest) -> None:
-        """在请求 LLM 前追加当前会话事实：私聊/群聊、对方是谁、审批验证码是否就在本会话、MC 角色归属。"""
+        """在请求 LLM 前追加当前会话事实：私聊/群聊、对方是谁、审批验证码是否就在本会话、MC 角色归属；
+        并按角色/能力/开关裁剪本轮暴露给模型的 MC 工具（非管理员看不到命令执行，无角色控制时看不到 mc_character）。"""
         try:
             if self.cfg is None or self.router is None or self.identity is None:
                 return
@@ -1072,12 +1237,22 @@ class MCAgentPlugin(Star):
                 actor_role=actor.role,
                 owner_name=self.cfg.owner_name,
                 approval_enabled=bool(self.cfg.features.approval),
-                embodiment_enabled=bool(self.skills is not None),
+                embodiment_enabled=bool(self.skills is not None and self.cfg.features.tools),
             )
             wake_note = build_wake_note(event.get_extra("mcagent_wake"))
             if wake_note:
                 note = f"{note}\n{wake_note}"
             req.system_prompt = (req.system_prompt or "") + "\n\n" + note
+            func_tool = getattr(req, "func_tool", None)
+            if func_tool is not None:
+                if not self.cfg.features.tools:
+                    for name in ("mc_status", "mc_character", "mc_command_exec"):
+                        func_tool.remove_tool(name)
+                else:
+                    if self.skills is None:
+                        func_tool.remove_tool("mc_character")
+                    if actor.role != "admin":
+                        func_tool.remove_tool("mc_command_exec")
             if self.conversation is not None:
                 if event.is_private_chat():
                     policy = self.conversation.recall_for(
@@ -1106,13 +1281,45 @@ class MCAgentPlugin(Star):
 
     # ------------------------------------------------------------------ LLM tools
     @filter.llm_tool(name="mc_status")
-    async def mc_status(self, event: AstrMessageEvent) -> str:
-        """查询 Minecraft 服务器当前状态：是否连接、节点、版本、在线人数、运行时长，以及你自己在游戏中的角色名。"""
+    async def mc_status(self, event: AstrMessageEvent, what: str = "overview", player: str = "") -> str:
+        """查看 Minecraft 服务器与角色状态（只读查询，默认概况）。
+
+        默认 what=overview 一次返回服务器状态、在线玩家名单（标出你自己的角色）和你的角色状态（若已启用角色控制）。
+        单项可用 what：server / players / player（配 player 参数）/ character。
+        player 留空或填“我/自己/本人”表示当前在线的绑定角色；普通成员只能查询自己绑定的玩家。
+
+        Args:
+            what(string): 查询项：overview（默认）/ server / players / player / character
+            player(string): what=player 时的玩家 MC 名；留空或填“我/自己/本人”表示当前在线绑定角色
+        """
         actor, err = self._authorize_tool(event)
         if actor is None:
             return err
-        assert self.link is not None and self.cfg is not None
-        if not self.link.is_connected():
+        key = str(what or "overview").strip().lower()
+        key = _STATUS_QUERY_ALIASES.get(key, key)
+        if key not in _STATUS_QUERY_NAMES:
+            return "拒绝：未知查询类型（可用：overview / server / players / player / character）"
+        if key == "server":
+            return await self._query_server_status(event, actor)
+        if key == "players":
+            return await self._query_players_list(event, actor)
+        if key == "player":
+            return await self._query_player_detail(event, actor, player)
+        if key == "character":
+            return await self._query_character_status(event, actor)
+        sections = [f"【服务器】\n{await self._query_server_status(event, actor)}"]
+        if self.link is not None and self.link.is_connected():
+            sections.append(f"【在线玩家】\n{await self._query_players_list(event, actor)}")
+        else:
+            sections.append("【在线玩家】\n服务器未连接，在线名单未知")
+        if self.skills is not None:
+            sections.append(f"【你的角色】\n{await self._query_character_status(event, actor)}")
+        else:
+            sections.append("【你的角色】\n角色控制未启用")
+        return _clean("\n".join(sections))
+
+    async def _query_server_status(self, _event: AstrMessageEvent, _actor: Actor) -> str:
+        if self.link is None or self.cfg is None or not self.link.is_connected():
             return "服务器未连接"
         try:
             result = await self.link.request("status.get", {}, timeout=float(self.cfg.link.request_timeout_seconds))
@@ -1124,14 +1331,8 @@ class MCAgentPlugin(Star):
             return f"查询失败：{sanitize_text(str(exc), 120)}"
         return _clean(format_status_for_llm(result))
 
-    @filter.llm_tool(name="mc_players_list")
-    async def mc_players_list(self, event: AstrMessageEvent) -> str:
-        """列出 Minecraft 服务器当前在线玩家，并标明哪个是你自己在游戏中的角色（is_bot=true 的是你自己，不是假人）。"""
-        actor, err = self._authorize_tool(event)
-        if actor is None:
-            return err
-        assert self.link is not None and self.cfg is not None
-        if not self.link.is_connected():
+    async def _query_players_list(self, _event: AstrMessageEvent, _actor: Actor) -> str:
+        if self.link is None or self.cfg is None or not self.link.is_connected():
             return "服务器未连接"
         try:
             result = await self.link.request("players.list", {}, timeout=float(self.cfg.link.request_timeout_seconds))
@@ -1143,18 +1344,7 @@ class MCAgentPlugin(Star):
             return f"查询失败：{sanitize_text(str(exc), 120)}"
         return _clean(format_players_for_llm(result))
 
-    @filter.llm_tool(name="mc_player_get")
-    async def mc_player_get(self, event: AstrMessageEvent, player: str = "") -> str:
-        """查询单个 Minecraft 玩家的血量、饥饿、模式、维度、坐标与背包摘要。
-
-        若返回的玩家 is_bot=true，它就是你自己在游戏中的角色（mono 的化身），不是假人。
-
-        Args:
-            player(string): 玩家名（MC 名）；留空或填“我/自己/本人”表示当前在线的绑定角色。普通成员只能查询自己绑定的玩家名。
-        """
-        actor, err = self._authorize_tool(event)
-        if actor is None:
-            return err
+    async def _query_player_detail(self, _event: AstrMessageEvent, actor: Actor, player: str = "") -> str:
         target = (player or "").strip()
         if not target or target.lower() in {"我", "自己", "本人", "me", "self"}:
             assert self.identity is not None
@@ -1166,8 +1356,7 @@ class MCAgentPlugin(Star):
             allowed = {n.lower() for n in actor.mc_names if n}
             if target.lower() not in allowed:
                 return "拒绝：普通成员只能查询自己绑定的玩家信息"
-        assert self.link is not None and self.cfg is not None
-        if not self.link.is_connected():
+        if self.link is None or self.cfg is None or not self.link.is_connected():
             return "服务器未连接"
         try:
             result = await self.link.request(
@@ -1181,290 +1370,216 @@ class MCAgentPlugin(Star):
             return f"查询失败：{sanitize_text(str(exc), 120)}"
         return _clean(format_player_for_llm(result))
 
-    @filter.llm_tool(name="mc_character_status")
-    async def mc_character_status(self, event: AstrMessageEvent) -> str:
-        """查看你自己在游戏里的角色（mono 的化身）当前状态：是否在线、坐标、生命、饥饿、游戏模式、是否正在移动。"""
-        actor, err = self._authorize_tool(event)
-        if actor is None:
-            return err
+    async def _query_character_status(self, _event: AstrMessageEvent, _actor: Actor) -> str:
         if self.skills is None:
             return "角色控制未启用"
         return _clean(await self.skills.status())
 
-    @filter.llm_tool(name="mc_character_offline")
-    async def mc_character_offline(self, event: AstrMessageEvent, reason: str = "") -> str:
-        """让你自己在游戏里的角色主动下线休息（手动退出，不自动重连；之后在 QQ 被呼叫会由程序叫醒上线）。
-        有未完成的任务或角色正在移动/跟随时会被拒绝；已经下线时不会重复操作。
+    @filter.llm_tool(name="mc_character")
+    async def mc_character(self, event: AstrMessageEvent, action: str = "", args: Any = None) -> str:
+        """控制你自己在游戏里的 MC 角色（mono 的化身）：用 action 选动作，args 传参数 JSON 对象（无参数可省略或 {}）。
+
+        action 与 args：
+        status / inventory / sort_inventory / flee / stop：无参数（status 查是否在线、坐标、生命、饥饿、移动）。
+        say: {"text":"要说的话"}（用角色身份在游戏公屏发言）。
+        go: {"x":数字,"y":数字,"z":数字,"range_radius":1,"sneak":false}（自动寻路到坐标附近，不挖不放不传送）。
+        turn / interact: {"x":数字,"y":数字,"z":数字}（turn 只转向；interact 仅操作已授权门/按钮/拉杆）。
+        swim: {"x":数字,"y":数字,"z":数字,"timeout_ms":0}（脚本游过水面）。
+        shield: {"hold_ms":1200}（举盾格挡后放下）；equip: {"item":"物品ID","destination":"hand"}（hand/head/torso/legs/feet/offhand）。
+        toss: {"item":"物品ID","count":1}（仅对方明确要求时）；eat: {"item":"食物ID"}（可省略 item）；follow: {"player":"在线玩家名"}。
+        commission: {"place":"已登记地点名"}（绕障、开授权门、到达停留，游戏和 QQ 各报一次，不要重复调用）。
+        offline: {"reason":"可选原因"}（主动下线休息；有未完成任务或正在移动时拒绝；之后在 QQ 呼叫会由程序叫醒上线）。
+
+        一次只能一个改变世界的任务；会等待的动作超时后不要重发，先用 status 核对；未授权或缺少条件会被拒绝，做不到时如实说明。
 
         Args:
-            reason(string): 下线休息的简短原因（可选）
+            action(string): 动作名：status / inventory / sort_inventory / say / go / turn / swim / shield / commission / equip / toss / eat / interact / follow / flee / stop / offline
+            args(object): 动作参数 JSON 对象（如 {"x":10,"y":111,"z":0}），无参数可省略或 {}
         """
         actor, err = self._authorize_tool(event)
         if actor is None:
             return err
         if self.skills is None:
             return "角色控制未启用"
+        act = str(action or "").strip().lower()
+        act = _CHARACTER_ACTION_ALIASES.get(act, act)
+        if not act:
+            return _clean(f"拒绝：缺少 action（可用：{' / '.join(_CHARACTER_ACTION_NAMES)}）")
+        if act == "online":
+            return "拒绝：上线由 QQ 呼叫时的程序叫醒处理，不能由本工具手动上线；可用 status 查看角色状态"
+        if act not in _CHARACTER_ACTION_NAMES:
+            return _clean(f"拒绝：未知 action {action!r}（可用：{' / '.join(_CHARACTER_ACTION_NAMES)}）")
+        data, parse_err = _parse_tool_args(args)
+        if parse_err:
+            return parse_err
         requester = str(actor.user_id or event.get_sender_id() or "")
-        return _clean(await self.skills.go_offline(reason, requester=requester))
+        try:
+            return await self._run_character_action(event, actor, requester, act, data)
+        except Exception as exc:  # noqa: BLE001
+            return _clean(f"角色动作执行失败：{sanitize_text(str(exc), 120)}")
 
-    @filter.llm_tool(name="mc_character_say")
-    async def mc_character_say(self, event: AstrMessageEvent, text: str = "") -> str:
-        """用你自己在游戏里的角色身份在 MC 公屏发言（真实玩家发言，不是系统广播）。
-
-        Args:
-            text(string): 要说的话（纯文本，去掉控制字符）。
-        """
-        actor, err = self._authorize_tool(event)
-        if actor is None:
-            return err
-        if self.skills is None:
-            return "角色控制未启用"
-        return _clean(await self.skills.say(text))
-
-    @filter.llm_tool(name="mc_character_go")
-    async def mc_character_go(
+    async def _run_character_action(
         self,
         event: AstrMessageEvent,
-        x: float = 0.0,
-        y: float = 0.0,
-        z: float = 0.0,
-        range_radius: int = 1,
-        sneak: bool = False,
+        actor: Actor,
+        requester: str,
+        act: str,
+        data: dict[str, Any],
     ) -> str:
-        """让你自己在游戏里的角色走到指定坐标附近（自动寻路，绕障，不挖不放不传送）。
-
-        一次只能一个改变世界的任务；调用会等到到达、失败或超时。超时后不要重发，
-        先用 mc_character_status 核对位置。需要潜行过去时设 sneak=true。
-
-        Args:
-            x(number): 目标 X 坐标
-            y(number): 目标 Y 坐标
-            z(number): 目标 Z 坐标
-            range_radius(number): 允许的到达半径（格，默认 1）
-            sneak(boolean): 是否全程潜行（默认否）
-        """
-        actor, err = self._authorize_tool(event)
-        if actor is None:
-            return err
-        if self.skills is None:
-            return "角色控制未启用"
-        requester = str(actor.user_id or event.get_sender_id() or "")
-        return _clean(
-            await self.skills.go(
-                x, y, z, requester=requester, range_radius=int(range_radius or 1), sneak=bool(sneak)
+        assert self.skills is not None
+        if act in {"status", "inventory", "sort_inventory", "flee", "stop"}:
+            kerr = _check_tool_arg_keys(data, ())
+            if kerr:
+                return kerr
+        if act == "status":
+            return await self._query_character_status(event, actor)
+        if act == "inventory":
+            return _clean(await self.skills.inventory())
+        if act == "sort_inventory":
+            return _clean(await self.skills.sort_inventory())
+        if act == "flee":
+            return _clean(await self.skills.flee())
+        if act == "stop":
+            out = _clean(self.skills.stop())
+            pending = getattr(self, "_last_stop_task", None)
+            self._last_stop_task = None
+            if pending is not None:
+                try:
+                    await asyncio.wait_for(asyncio.shield(pending), timeout=5.0)
+                except Exception:  # noqa: BLE001
+                    out += "（停止信号可能仍在发送，请用角色状态核对）"
+            return out
+        if act == "say":
+            kerr = _check_tool_arg_keys(data, ("text",))
+            if kerr:
+                return kerr
+            text, err = _tool_str_arg(data, "text", required=True)
+            if err:
+                return err
+            return _clean(await self.skills.say(text))
+        if act == "go":
+            kerr = _check_tool_arg_keys(data, ("x", "y", "z", "range_radius", "sneak"))
+            if kerr:
+                return kerr
+            coords, err = _tool_xyz_arg(data)
+            if err:
+                return err
+            radius, err = _tool_int_arg(data, "range_radius", required=False, default=1, minimum=1)
+            if err:
+                return err
+            sneak, err = _tool_bool_arg(data, "sneak")
+            if err:
+                return err
+            x, y, z = coords
+            return _clean(
+                await self.skills.go(x, y, z, requester=requester, range_radius=radius, sneak=sneak)
             )
-        )
-
-    @filter.llm_tool(name="mc_character_turn")
-    async def mc_character_turn(
-        self, event: AstrMessageEvent, x: float = 0.0, y: float = 0.0, z: float = 0.0
-    ) -> str:
-        """让角色原地转向并看向指定坐标点（只改变朝向，不移动角色）。
-
-        Args:
-            x(number): 目标点 X 坐标
-            y(number): 目标点 Y 坐标
-            z(number): 目标点 Z 坐标
-        """
-        actor, err = self._authorize_tool(event)
-        if actor is None:
-            return err
-        if self.skills is None:
-            return "角色控制未启用"
-        return _clean(await self.skills.turn(x, y, z))
-
-    @filter.llm_tool(name="mc_character_swim")
-    async def mc_character_swim(
-        self,
-        event: AstrMessageEvent,
-        x: float = 0.0,
-        y: float = 0.0,
-        z: float = 0.0,
-        timeout_ms: int = 0,
-    ) -> str:
-        """让角色以确定性脚本游过水面，到达指定坐标附近（不挖不放不传送）。
-
-        Args:
-            x(number): 目标 X 坐标
-            y(number): 目标 Y 坐标
-            z(number): 目标 Z 坐标
-            timeout_ms(number): 可选超时毫秒，0 表示默认
-        """
-        actor, err = self._authorize_tool(event)
-        if actor is None:
-            return err
-        if self.skills is None:
-            return "角色控制未启用"
-        return _clean(await self.skills.swim(x, y, z, timeout_ms=timeout_ms or None))
-
-    @filter.llm_tool(name="mc_character_shield")
-    async def mc_character_shield(
-        self,
-        event: AstrMessageEvent,
-        hold_ms: int = 1200,
-    ) -> str:
-        """让角色举起主手盾牌格挡一段时间后放下（默认 1200 毫秒，至少 1000 毫秒）。
-
-        Args:
-            hold_ms(number): 格挡持续毫秒，最少 1000
-        """
-        actor, err = self._authorize_tool(event)
-        if actor is None:
-            return err
-        if self.skills is None:
-            return "角色控制未启用"
-        return _clean(await self.skills.shield(hold_ms))
-
-    @filter.llm_tool(name="mc_character_commission_to_place")
-    async def mc_character_commission_to_place(
-        self,
-        event: AstrMessageEvent,
-        place: str = "",
-    ) -> str:
-        """去已登记的公开地点等人：自动绕障碍、开沿途授权木门、到达后在原地停留，完成后在游戏公屏和当前 QQ 会话各报告一次（程序执行与核对，不要重复调用）。
-
-        Args:
-            place(string): 已登记地点名称，例如 松林站
-        """
-        actor, err = self._authorize_tool(event)
-        if actor is None:
-            return err
-        if self.skills is None:
-            return "角色控制未启用"
-        requester = str(actor.user_id or event.get_sender_id() or "")
-        result = await self.skills.commission_to_place(place, requester=requester)
-        if result.get("notify_qq") and not result.get("duplicate"):
-            umo = getattr(event, "unified_msg_origin", "") or ""
-            if umo:
-                await self._notify_origin(umo, str(result.get("qq_text") or ""))
-        if self.audit is not None:
-            self.audit.write({"kind": "character.commission.tool", "place": str(place), "notify_qq": bool(result.get("notify_qq"))})
-        return _clean(str(result.get("message") or ""))
-
-    @filter.llm_tool(name="mc_character_inventory")
-    async def mc_character_inventory(self, event: AstrMessageEvent) -> str:
-        """查看你自己在游戏里的角色背包：物品与数量、主手物品、装备槽（头/胸/腿/脚/副手）、饥饿与生命。"""
-        actor, err = self._authorize_tool(event)
-        if actor is None:
-            return err
-        if self.skills is None:
-            return "角色控制未启用"
-        return _clean(await self.skills.inventory())
-
-    @filter.llm_tool(name="mc_character_sort_inventory")
-    async def mc_character_sort_inventory(self, event: AstrMessageEvent) -> str:
-        """整理自己的背包：把同物品的散叠合并成整组（例如 40+30 变成 64+6），由脚本自动执行点击合并，不动箱子。"""
-        actor, err = self._authorize_tool(event)
-        if actor is None:
-            return err
-        if self.skills is None:
-            return "角色控制未启用"
-        return _clean(await self.skills.sort_inventory())
-
-    @filter.llm_tool(name="mc_character_equip")
-    async def mc_character_equip(self, event: AstrMessageEvent, item: str = "", destination: str = "hand") -> str:
-        """把背包里的物品装备/切换到指定位置（主手、头盔、胸甲、护腿、靴子、副手）。
-
-        Args:
-            item(string): 背包中的物品 ID，例如 iron_pickaxe、iron_helmet
-            destination(string): hand（主手）/ head / torso / legs / feet / offhand
-        """
-        actor, err = self._authorize_tool(event)
-        if actor is None:
-            return err
-        if self.skills is None:
-            return "角色控制未启用"
-        return _clean(await self.skills.equip(item, destination))
-
-    @filter.llm_tool(name="mc_character_toss")
-    async def mc_character_toss(self, event: AstrMessageEvent, item: str = "", count: int = 1) -> str:
-        """从背包丢弃指定数量的物品（只在对方明确要求时使用；丢弃后会真的落地）。
-
-        Args:
-            item(string): 物品 ID，例如 cobblestone
-            count(number): 丢弃数量（正整数）
-        """
-        actor, err = self._authorize_tool(event)
-        if actor is None:
-            return err
-        if self.skills is None:
-            return "角色控制未启用"
-        return _clean(await self.skills.toss(item, count))
-
-    @filter.llm_tool(name="mc_character_eat")
-    async def mc_character_eat(self, event: AstrMessageEvent, item: str = "") -> str:
-        """吃背包里的食物（饥饿值不足时使用；不指定则自动选第一种食物）。
-
-        Args:
-            item(string): 可选的食物 ID，例如 bread
-        """
-        actor, err = self._authorize_tool(event)
-        if actor is None:
-            return err
-        if self.skills is None:
-            return "角色控制未启用"
-        return _clean(await self.skills.eat(item or None))
-
-    @filter.llm_tool(name="mc_character_interact")
-    async def mc_character_interact(
-        self, event: AstrMessageEvent, x: float = 0.0, y: float = 0.0, z: float = 0.0
-    ) -> str:
-        """操作（开门、按按钮、拉拉杆）指定方块坐标；只对配置白名单内已授权的位置生效，未授权位置一律拒绝。
-
-        Args:
-            x(number): 方块 X 坐标
-            y(number): 方块 Y 坐标
-            z(number): 方块 Z 坐标
-        """
-        actor, err = self._authorize_tool(event)
-        if actor is None:
-            return err
-        if self.skills is None:
-            return "角色控制未启用"
-        return _clean(await self.skills.interact(x, y, z))
-
-    @filter.llm_tool(name="mc_character_follow")
-    async def mc_character_follow(self, event: AstrMessageEvent, player: str = "") -> str:
-        """让角色跟随指定的在线玩家，跟上并稳定停在其附近后完成；超时或目标离开会停止并说明。
-
-        Args:
-            player(string): 要跟随的在线玩家 MC 名
-        """
-        actor, err = self._authorize_tool(event)
-        if actor is None:
-            return err
-        if self.skills is None:
-            return "角色控制未启用"
-        requester = str(actor.user_id or event.get_sender_id() or "")
-        return _clean(await self.skills.follow(player, requester=requester))
-
-    @filter.llm_tool(name="mc_character_flee")
-    async def mc_character_flee(self, event: AstrMessageEvent) -> str:
-        """附近检测到岩浆/火/仙人掌等危险方块时，立即朝远离危险的方向躲避；没有危险时不动。"""
-        actor, err = self._authorize_tool(event)
-        if actor is None:
-            return err
-        if self.skills is None:
-            return "角色控制未启用"
-        return _clean(await self.skills.flee())
-
-    @filter.llm_tool(name="mc_character_stop")
-    async def mc_character_stop(self, event: AstrMessageEvent) -> str:
-        """立即叫停你自己在游戏里的角色正在进行的移动任务（1 秒内停止前进，任务不会自动恢复）。"""
-        actor, err = self._authorize_tool(event)
-        if actor is None:
-            return err
-        if self.skills is None:
-            return "角色控制未启用"
-        out = _clean(self.skills.stop())
-        pending = self._last_stop_task
-        self._last_stop_task = None
-        if pending is not None:
-            try:
-                await asyncio.wait_for(asyncio.shield(pending), timeout=5.0)
-            except Exception:  # noqa: BLE001
-                out += "（停止信号可能仍在发送，请用角色状态核对）"
-        return out
+        if act == "turn":
+            kerr = _check_tool_arg_keys(data, ("x", "y", "z"))
+            if kerr:
+                return kerr
+            coords, err = _tool_xyz_arg(data)
+            if err:
+                return err
+            x, y, z = coords
+            return _clean(await self.skills.turn(x, y, z))
+        if act == "swim":
+            kerr = _check_tool_arg_keys(data, ("x", "y", "z", "timeout_ms"))
+            if kerr:
+                return kerr
+            coords, err = _tool_xyz_arg(data)
+            if err:
+                return err
+            timeout_ms, err = _tool_int_arg(data, "timeout_ms", required=False, default=0, minimum=0)
+            if err:
+                return err
+            x, y, z = coords
+            return _clean(await self.skills.swim(x, y, z, timeout_ms=timeout_ms or None))
+        if act == "shield":
+            kerr = _check_tool_arg_keys(data, ("hold_ms",))
+            if kerr:
+                return kerr
+            hold_ms, err = _tool_int_arg(data, "hold_ms", required=False, default=1200)
+            if err:
+                return err
+            return _clean(await self.skills.shield(hold_ms))
+        if act == "commission":
+            kerr = _check_tool_arg_keys(data, ("place",))
+            if kerr:
+                return kerr
+            place, err = _tool_str_arg(data, "place", required=True)
+            if err:
+                return err
+            result = await self.skills.commission_to_place(place, requester=requester)
+            if result.get("notify_qq") and not result.get("duplicate"):
+                umo = getattr(event, "unified_msg_origin", "") or ""
+                if umo:
+                    await self._notify_origin(umo, str(result.get("qq_text") or ""))
+            if self.audit is not None:
+                self.audit.write(
+                    {
+                        "kind": "character.commission.tool",
+                        "place": str(place),
+                        "notify_qq": bool(result.get("notify_qq")),
+                    }
+                )
+            return _clean(str(result.get("message") or ""))
+        if act == "equip":
+            kerr = _check_tool_arg_keys(data, ("item", "destination"))
+            if kerr:
+                return kerr
+            item, err = _tool_str_arg(data, "item", required=True)
+            if err:
+                return err
+            destination, err = _tool_str_arg(data, "destination", required=False, default="hand")
+            if err:
+                return err
+            return _clean(await self.skills.equip(item, destination or "hand"))
+        if act == "toss":
+            kerr = _check_tool_arg_keys(data, ("item", "count"))
+            if kerr:
+                return kerr
+            item, err = _tool_str_arg(data, "item", required=True)
+            if err:
+                return err
+            count, err = _tool_int_arg(data, "count", required=False, default=1, minimum=1)
+            if err:
+                return err
+            return _clean(await self.skills.toss(item, count))
+        if act == "eat":
+            kerr = _check_tool_arg_keys(data, ("item",))
+            if kerr:
+                return kerr
+            item, err = _tool_str_arg(data, "item", required=False, default="")
+            if err:
+                return err
+            return _clean(await self.skills.eat(item or None))
+        if act == "interact":
+            kerr = _check_tool_arg_keys(data, ("x", "y", "z"))
+            if kerr:
+                return kerr
+            coords, err = _tool_xyz_arg(data)
+            if err:
+                return err
+            x, y, z = coords
+            return _clean(await self.skills.interact(x, y, z))
+        if act == "follow":
+            kerr = _check_tool_arg_keys(data, ("player",))
+            if kerr:
+                return kerr
+            player, err = _tool_str_arg(data, "player", required=True)
+            if err:
+                return err
+            return _clean(await self.skills.follow(player, requester=requester))
+        if act == "offline":
+            kerr = _check_tool_arg_keys(data, ("reason",))
+            if kerr:
+                return kerr
+            reason, err = _tool_str_arg(data, "reason", required=False, default="")
+            if err:
+                return err
+            return _clean(await self.skills.go_offline(reason, requester=requester))
+        return f"拒绝：未知 action {act}"
 
     @filter.llm_tool(name="mc_command_exec")
     async def mc_command_exec(self, event: AstrMessageEvent, command: str = "") -> str:

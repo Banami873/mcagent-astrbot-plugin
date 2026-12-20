@@ -63,32 +63,31 @@ def test_approval_disabled_omits_approval_lines():
 
 def test_embodiment_note_only_when_enabled():
     off = build_llm_context(is_private=True, sender_name="Alice", actor_name="Alice", actor_role="member")
-    assert "mc_character_go" not in off
+    assert "角色控制已启用" not in off
+    assert "mc_character" not in off
     on = build_llm_context(
         is_private=True, sender_name="Alice", actor_name="Alice", actor_role="member",
         embodiment_enabled=True,
     )
-    assert "角色控制已启用" in on and "mc_character_go" in on
+    assert "角色控制已启用" in on
+    assert "以本轮提供的角色工具说明为准" in on
+    assert "动作由程序执行和核对" in on
     assert "超时后不要重发" in on
-    for tool in (
+    assert "未授权或缺少条件会被拒绝" in on
+    assert "主动下线" in on and "叫醒上线" in on
+    # Stage 2: the context note no longer enumerates tool names or repeats their schemas;
+    # actions live in the tool description itself.
+    for stale in (
+        "mc_character_go",
         "mc_character_status",
         "mc_character_say",
-        "mc_character_inventory",
-        "mc_character_sort_inventory",
-        "mc_character_equip",
-        "mc_character_toss",
-        "mc_character_eat",
-        "mc_character_interact",
-        "mc_character_shield",
         "mc_character_commission_to_place",
-        "mc_character_follow",
-        "mc_character_flee",
-        "mc_character_stop",
         "mc_character_offline",
+        "mc_players_list",
+        "mc_player_get",
+        "mc_character_",
     ):
-        assert tool in on
-    assert "未授权会被拒绝" in on
-    assert "动作由程序执行和核对" in on
+        assert stale not in on
 
 
 def test_wake_note_reports_success_already_online_and_failure():

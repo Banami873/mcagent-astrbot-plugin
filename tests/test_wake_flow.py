@@ -86,7 +86,7 @@ class FakeSkills:
 
 def _fake_plugin(skills, *, is_llm=True):
     plugin = SimpleNamespace()
-    plugin.cfg = SimpleNamespace(owner_name="", features=SimpleNamespace(approval=True))
+    plugin.cfg = SimpleNamespace(owner_name="", features=SimpleNamespace(approval=True, tools=True))
     plugin.router = SimpleNamespace(is_llm=lambda adapter_id: is_llm)
     plugin.identity = object()
     plugin.skills = skills
