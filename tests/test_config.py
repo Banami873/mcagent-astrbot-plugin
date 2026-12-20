@@ -200,3 +200,44 @@ def test_places_parse_registered_public_places():
         _parse_places([{"name": "b", "x": "bad", "y": 2, "z": 3}])
     with pytest.raises(ConfigError):
         _parse_places([{"name": "c", "x": 1, "y": 2, "z": 3, "open_doors": [[1, 2]]}])
+
+
+def test_regions_parse_task_authorization_boxes():
+    from mcagent.config import _parse_regions
+
+    parsed = _parse_regions([
+        {"name": "home_yard", "min": {"x": -4, "y": 63, "z": -4}, "max": {"x": 4, "y": 67, "z": 4}},
+        {"name": "松林站", "min": "10,70,0", "max": [0, 60, 10]},
+    ])
+    assert parsed == [
+        {"name": "home_yard", "min": {"x": -4.0, "y": 63.0, "z": -4.0},
+         "max": {"x": 4.0, "y": 67.0, "z": 4.0}},
+        {"name": "松林站", "min": {"x": 0.0, "y": 60.0, "z": 0.0},
+         "max": {"x": 10.0, "y": 70.0, "z": 10.0}},
+    ]
+    assert _parse_regions(None) == []
+    with pytest.raises(ConfigError):
+        _parse_regions("home_yard")
+    with pytest.raises(ConfigError):
+        _parse_regions([{"name": "", "min": [0, 0, 0], "max": [1, 1, 1]}])
+    with pytest.raises(ConfigError):
+        _parse_regions([
+            {"name": "a", "min": [0, 0, 0], "max": [1, 1, 1]},
+            {"name": "a", "min": [2, 2, 2], "max": [3, 3, 3]},
+        ])
+    with pytest.raises(ConfigError):
+        _parse_regions([{"name": "a", "min": [0, 0], "max": [1, 1, 1]}])
+    with pytest.raises(ConfigError):
+        _parse_regions([{"name": "a", "min": [0, "bad", 0], "max": [1, 1, 1]}])
+    with pytest.raises(ConfigError):
+        _parse_regions([{"name": "a", "min": [0, 0, 0], "max": [1, 1, float("inf")]}])
+
+    cfg = load_config(make_raw(player_client={
+        "base_url": "http://127.0.0.1:8765",
+        "regions": [{"name": "home_yard", "min": [-4, 63, -4], "max": [4, 67, 4]}],
+    }), env={})
+    assert cfg.player_client.regions == [{
+        "name": "home_yard",
+        "min": {"x": -4.0, "y": 63.0, "z": -4.0},
+        "max": {"x": 4.0, "y": 67.0, "z": 4.0},
+    }]

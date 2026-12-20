@@ -986,6 +986,42 @@ class CharacterSkills:
             lines.append(f"…共 {len(tasks)} 个，请按名称选择")
         return "\n".join(lines)
 
+    def _resolve_task_scope(self, payload: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None]:
+        """把语义参数中的 region/place ID 解析为只含被申请项的授权范围。"""
+        pc = getattr(self.config, "player_client", None)
+        scope: dict[str, Any] = {}
+        if "region" in payload:
+            region = payload.get("region")
+            if not isinstance(region, str) or not region.strip():
+                return None, "拒绝：region 必须是登记区域 ID"
+            regions = list(getattr(pc, "regions", []) or [])
+            found = next((r for r in regions if str(r.get("name")) == region), None)
+            if found is None:
+                available = "、".join(str(r.get("name")) for r in regions) or "无"
+                return None, f"拒绝：未登记区域 {region}；已登记区域：{available}"
+            scope["regions"] = [{
+                "id": str(found["name"]),
+                "min": dict(found["min"]),
+                "max": dict(found["max"]),
+            }]
+        if "place" in payload:
+            place = payload.get("place")
+            if not isinstance(place, str) or not place.strip():
+                return None, "拒绝：place 必须是登记地点 ID"
+            places = list(getattr(pc, "places", []) or [])
+            found = next((p for p in places if str(p.get("name")) == place), None)
+            if found is None:
+                available = "、".join(str(p.get("name")) for p in places) or "无"
+                return None, f"拒绝：未登记地点 {place}；已登记地点：{available}"
+            scope["places"] = [{
+                "id": str(found["name"]),
+                "x": found["x"],
+                "y": found["y"],
+                "z": found["z"],
+                "range": max(1, int(found.get("range", 2))),
+            }]
+        return (scope or None), None
+
     async def submit_task(
         self,
         task: Any,
@@ -1009,6 +1045,9 @@ class CharacterSkills:
             return "拒绝：params 不能序列化为 JSON"
         if len(canonical) > 2000:
             return "拒绝：params 过大"
+        scope, scope_error = self._resolve_task_scope(payload)
+        if scope_error:
+            return scope_error
         tid = str(task_id or f"char-task-{uuid.uuid4().hex[:8]}").strip()
         if not tid or len(tid) > 128:
             return "拒绝：task_id 无效"
@@ -1045,7 +1084,7 @@ class CharacterSkills:
             return f"拒绝：{attached.message}"
         self._audit({"kind": "character.task.started", "task_id": tid, "run_id": tid, "task": name})
         try:
-            result = await client.task_run(run_id=tid, task=name, params=payload)
+            result = await client.task_run(run_id=tid, task=name, params=payload, scope=scope)
         except PlayerClientTimeout:
             self.tasks.set_run_status(tid, "unknown")
             self._audit({"kind": "character.task.unknown", "task_id": tid, "reason": "timeout"})

@@ -220,7 +220,12 @@ def test_body_client_uses_only_whitelist_routes_and_payloads():
         assert asyncio.run(client.login())["ok"] is True
         assert asyncio.run(client.task_catalog())["ok"] is True
         assert asyncio.run(
-            client.task_run(run_id="r1", task="woodcut.gather", params={"count": 2})
+            client.task_run(
+                run_id="r1",
+                task="woodcut.gather",
+                params={"count": 2},
+                scope={"regions": [{"id": "home_yard", "min": {"x": -4, "y": 63, "z": -4}, "max": {"x": 4, "y": 67, "z": 4}}]},
+            )
         )["ok"] is True
         assert asyncio.run(client.task_status())["ok"] is True
         assert asyncio.run(client.task_cancel("r1", "玩家叫停"))["ok"] is True
@@ -233,7 +238,12 @@ def test_body_client_uses_only_whitelist_routes_and_payloads():
             ("POST", "/quit", {}),
             ("POST", "/login", {}),
             ("GET", "/tasks/catalog", None),
-            ("POST", "/tasks/run", {"run_id": "r1", "task": "woodcut.gather", "params": {"count": 2}}),
+            ("POST", "/tasks/run", {
+                "run_id": "r1",
+                "task": "woodcut.gather",
+                "params": {"count": 2},
+                "scope": {"regions": [{"id": "home_yard", "min": {"x": -4, "y": 63, "z": -4}, "max": {"x": 4, "y": 67, "z": 4}}]},
+            }),
             ("GET", "/tasks/status", None),
             ("POST", "/tasks/cancel", {"run_id": "r1", "reason": "玩家叫停"}),
         ]

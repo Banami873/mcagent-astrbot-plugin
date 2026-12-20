@@ -355,12 +355,15 @@ class McagentBodyClient(_LoopbackClient):
         run_id: str,
         task: str,
         params: dict[str, Any] | None = None,
+        scope: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "run_id": str(run_id),
             "task": str(task),
             "params": dict(params or {}),
         }
+        if scope:
+            payload["scope"] = scope
         return await self._request("POST", "/tasks/run", payload)
 
     async def task_status(self) -> dict[str, Any]:

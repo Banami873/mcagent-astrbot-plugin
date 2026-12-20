@@ -10,6 +10,7 @@ Security guardrails (cross-machine, D2-v0.3):
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 from dataclasses import dataclass, field
@@ -106,6 +107,8 @@ class PlayerClientConfig:
     interact_targets: tuple[str, ...] = ()
     # G12：已登记的公开地点（name/x/y/z/range/stay_seconds/open_doors）。
     places: list[dict[str, Any]] = field(default_factory=list)
+    # 任务框架授权区域（name/min/max）；只向任务下发明确登记且被申请的语义区域。
+    regions: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
@@ -370,6 +373,7 @@ def load_config(raw: Mapping[str, Any] | None, env: Mapping[str, str] | None = N
             ),
             interact_targets=_parse_interact_targets(player_raw.get("interact_targets")),
             places=_parse_places(player_raw.get("places")),
+            regions=_parse_regions(player_raw.get("regions")),
         ),
         command_table_path=str(raw.get("command_table_path") or "").strip(),
         data_dir=str(raw.get("data_dir") or "").strip(),
@@ -404,6 +408,52 @@ def _parse_interact_targets(value: Any) -> tuple[str, ...]:
             raise ConfigError(f"player_client.interact_targets 坐标无效：{item!r}") from exc
         out.append(f"{coords[0]},{coords[1]},{coords[2]}")
     return tuple(dict.fromkeys(out))
+
+
+def _parse_region_point(value: Any, label: str) -> dict[str, float]:
+    if isinstance(value, dict):
+        parts = [value.get("x"), value.get("y"), value.get("z")]
+    elif isinstance(value, (list, tuple)):
+        parts = list(value)
+    elif isinstance(value, str):
+        parts = [p.strip() for p in value.split(",")]
+    else:
+        raise ConfigError(f"{label} 坐标格式应为 {{x,y,z}} 或 x,y,z 字符串")
+    if len(parts) != 3:
+        raise ConfigError(f"{label} 坐标必须包含 x、y、z")
+    try:
+        nums = [float(p) for p in parts]
+    except (TypeError, ValueError) as exc:
+        raise ConfigError(f"{label} 坐标无效") from exc
+    if any(not math.isfinite(v) for v in nums):
+        raise ConfigError(f"{label} 坐标必须是有限数字")
+    return {"x": nums[0], "y": nums[1], "z": nums[2]}
+
+
+def _parse_regions(value: Any) -> list[dict[str, Any]]:
+    """Parse task authorization regions: list of name/min/max boxes."""
+
+    if value is None:
+        return []
+    if not isinstance(value, (list, tuple)):
+        raise ConfigError("player_client.regions 必须是区域对象列表")
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in value:
+        if not isinstance(item, dict):
+            raise ConfigError("player_client.regions 的每一项必须是对象")
+        name = str(item.get("name") or item.get("id") or "").strip()
+        if not name:
+            raise ConfigError("player_client.regions 每项必须有 name")
+        if name in seen:
+            raise ConfigError(f"player_client.regions 区域重名：{name!r}")
+        seen.add(name)
+        a = _parse_region_point(item.get("min"), f"player_client.regions 区域 {name!r} 的 min")
+        b = _parse_region_point(item.get("max"), f"player_client.regions 区域 {name!r} 的 max")
+        lo = {"x": min(a["x"], b["x"]), "y": min(a["y"], b["y"]), "z": min(a["z"], b["z"])}
+        hi = {"x": max(a["x"], b["x"]), "y": max(a["y"], b["y"]), "z": max(a["z"], b["z"])}
+        out.append({"name": name, "min": lo, "max": hi})
+    return out
 
 
 def _parse_admins(value: Any) -> list[AdminConfig]:

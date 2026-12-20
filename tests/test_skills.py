@@ -13,6 +13,13 @@ from mcagent.state import StateStore
 from mcagent.tasks import TaskManager
 
 
+TASK_REGIONS = [
+    {"name": "home_yard", "min": {"x": -4.0, "y": 63.0, "z": -4.0}, "max": {"x": 4.0, "y": 67.0, "z": 4.0}},
+    {"name": "yard", "min": {"x": -2.0, "y": 63.0, "z": -2.0}, "max": {"x": 2.0, "y": 67.0, "z": 2.0}},
+]
+TASK_PLACES = [{"name": "station", "x": 3.0, "y": 64.0, "z": 4.0, "range": 2}]
+
+
 def make_cfg(**pc):
     base = dict(
         max_move_distance=256.0,
@@ -22,6 +29,8 @@ def make_cfg(**pc):
         follow_distance=3.0,
         follow_timeout_seconds=120.0,
         interact_targets=(),
+        places=(),
+        regions=(),
     )
     base.update(pc)
     return SimpleNamespace(player_client=SimpleNamespace(**base), limits=SimpleNamespace(chat_max_length=20))
@@ -187,8 +196,8 @@ class FakeClient:
         self.calls.append(("task_catalog",))
         return self.task_catalog_result
 
-    async def task_run(self, *, run_id, task, params=None):
-        self.calls.append(("task_run", run_id, task, params))
+    async def task_run(self, *, run_id, task, params=None, scope=None):
+        self.calls.append(("task_run", run_id, task, params, scope))
         if self.task_run_exc is not None:
             raise self.task_run_exc
         result = dict(self.task_run_result)
@@ -225,7 +234,11 @@ def env(tmp_path):
     mgr = TaskManager(st, clock=lambda: 1000.0, stop_hook=stop_hook)
     client = FakeClient()
     audit = FakeAudit()
-    skills = CharacterSkills(client, mgr, config=make_cfg(), audit=audit)
+    skills = CharacterSkills(
+        client, mgr,
+        config=make_cfg(regions=TASK_REGIONS, places=TASK_PLACES),
+        audit=audit,
+    )
     yield SimpleNamespace(skills=skills, client=client, mgr=mgr, st=st, stop_calls=stop_calls, audit=audit)
     st.close()
 
@@ -861,7 +874,9 @@ def test_submit_task_creates_root_binds_run_and_audits(env):
     assert row["run_id"] == "t1" and row["task_name"] == "woodcut.gather"
     assert row["task_params"] == '{"count":2,"region":"home_yard"}'
     assert row["intent_emitted"] == 1
-    assert ("task_run", "t1", "woodcut.gather", {"region": "home_yard", "count": 2}) in env.client.calls
+    assert ("task_run", "t1", "woodcut.gather", {"region": "home_yard", "count": 2}, {
+        "regions": [{"id": "home_yard", "min": {"x": -4.0, "y": 63.0, "z": -4.0}, "max": {"x": 4.0, "y": 67.0, "z": 4.0}}],
+    }) in env.client.calls
     assert env.audit.records[-1]["kind"] == "character.task.accepted"
     # 同号同目标且已运行：不重复提交
     again = run(env.skills.submit_task("woodcut.gather", {"region": "home_yard", "count": 2}, task_id="t1"))
@@ -935,3 +950,37 @@ def test_task_status_syncs_backend_result_and_handles_restart(env):
     assert env.mgr.get("t3")["status"] == "running"
 
     assert "未找到任务" in run(env.skills.task_status("ghost"))
+
+
+def test_submit_task_resolves_only_requested_scope_and_rejects_unregistered(env):
+    # 无 region/place 的语义参数不带 scope
+    out = run(env.skills.submit_task("terrain.flatten", {"target_y": 64}, task_id="tf1"))
+    assert "已提交任务 terrain.flatten" in out
+    call = [c for c in env.client.calls if c[0] == "task_run"][-1]
+    assert call[3] == {"target_y": 64} and call[4] is None
+    assert env.skills.stop("tf1").startswith("已叫停任务 tf1")
+
+    out = run(env.skills.submit_task("move.to", {"place": "station"}, task_id="mv1", requester="u1"))
+    assert "已提交任务 move.to" in out
+    call = [c for c in env.client.calls if c[0] == "task_run"][-1]
+    assert call[4] == {"places": [{"id": "station", "x": 3.0, "y": 64.0, "z": 4.0, "range": 2}]}
+    assert env.skills.stop("mv1").startswith("已叫停任务 mv1")
+
+    out = run(env.skills.submit_task("woodcut.gather", {"region": "home_yard", "count": 1}, task_id="wc1"))
+    assert "已提交任务 woodcut.gather" in out
+    call = [c for c in env.client.calls if c[0] == "task_run"][-1]
+    assert call[4] == {
+        "regions": [{"id": "home_yard", "min": {"x": -4.0, "y": 63.0, "z": -4.0}, "max": {"x": 4.0, "y": 67.0, "z": 4.0}}],
+    }
+    assert env.skills.stop("wc1").startswith("已叫停任务 wc1")
+
+    before = len(env.client.calls)
+    out = run(env.skills.submit_task("move.to", {"place": "ghost"}, task_id="mv2"))
+    assert "未登记地点 ghost" in out and "station" in out
+    assert env.mgr.get("mv2") is None
+    out = run(env.skills.submit_task("woodcut.gather", {"region": "ghost"}, task_id="wc2"))
+    assert "未登记区域 ghost" in out and "home_yard" in out
+    assert env.mgr.get("wc2") is None
+    out = run(env.skills.submit_task("move.to", {"place": 123}, task_id="mv3"))
+    assert "place 必须是登记地点 ID" in out
+    assert len(env.client.calls) == before
