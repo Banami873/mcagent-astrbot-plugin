@@ -89,7 +89,13 @@ class _LoopbackClient:
 
     # ------------------------------------------------------------------ transport
     def _request_sync(
-        self, method: str, path: str, payload: dict[str, Any] | None, timeout: float
+        self,
+        method: str,
+        path: str,
+        payload: dict[str, Any] | None,
+        timeout: float,
+        *,
+        raise_on_error: bool = True,
     ) -> dict[str, Any]:
         conn = http.client.HTTPConnection(self._host, self._port, timeout=timeout)
         try:
@@ -127,15 +133,23 @@ class _LoopbackClient:
         if resp.status >= 400:
             message = str(parsed.get("error") or parsed.get("message") or f"HTTP {resp.status}")
             raise PlayerClientError(message)
-        if parsed.get("ok") is False:
+        if parsed.get("ok") is False and raise_on_error:
             raise PlayerClientError(str(parsed.get("error") or "角色执行后端返回失败"))
         return parsed
 
     async def _request(
-        self, method: str, path: str, payload: dict[str, Any] | None = None, *, timeout: float | None = None
+        self,
+        method: str,
+        path: str,
+        payload: dict[str, Any] | None = None,
+        *,
+        timeout: float | None = None,
+        raise_on_error: bool = True,
     ) -> dict[str, Any]:
         limit = float(self.timeout_seconds if timeout is None else timeout)
-        return await asyncio.to_thread(self._request_sync, method, path, payload, limit)
+        return await asyncio.to_thread(
+            self._request_sync, method, path, payload, limit, raise_on_error=raise_on_error
+        )
 
     async def health(self) -> dict[str, Any]:
         return await self._request("GET", "/health")
@@ -372,6 +386,34 @@ class McagentBodyClient(_LoopbackClient):
     async def task_cancel(self, run_id: str, reason: str = "cancelled") -> dict[str, Any]:
         payload = {"run_id": str(run_id), "reason": str(reason)}
         return await self._request("POST", "/tasks/cancel", payload)
+
+    # ---------------------------------------------------------------- L2 routes (ADR 0002)
+    # L2 基本动作（人类底层步骤）由 sidecar 执行；Python 只转发语义参数并在 skills 层做授权范围解析。
+    async def l2_actions(self) -> dict[str, Any]:
+        return await self._request("GET", "/l2/actions")
+
+    async def l2_run(
+        self,
+        action: str,
+        params: dict[str, Any] | None = None,
+        *,
+        scope: dict[str, Any] | None = None,
+        timeout_ms: int | None = None,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        """Run one L2 action; returns its receipt (``ok: false`` is a normal outcome)."""
+
+        payload: dict[str, Any] = {"action": str(action), "params": dict(params or {})}
+        if scope:
+            payload["scope"] = scope
+        if timeout_ms is not None:
+            payload["timeout_ms"] = int(timeout_ms)
+        http_timeout = float(timeout) if timeout is not None else max(
+            self.timeout_seconds, int(timeout_ms or 0) / 1000.0 + 5.0
+        )
+        return await self._request(
+            "POST", "/l2/run", payload, timeout=http_timeout, raise_on_error=False
+        )
 
 
 def create_player_client(config: Any) -> _LoopbackClient:

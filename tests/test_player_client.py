@@ -229,6 +229,15 @@ def test_body_client_uses_only_whitelist_routes_and_payloads():
         )["ok"] is True
         assert asyncio.run(client.task_status())["ok"] is True
         assert asyncio.run(client.task_cancel("r1", "玩家叫停"))["ok"] is True
+        assert asyncio.run(client.l2_actions())["ok"] is True
+        assert asyncio.run(
+            client.l2_run(
+                "dig_block",
+                {"x": 0, "y": 64, "z": 0},
+                scope={"regions": [{"id": "yard", "min": {"x": -2, "y": 63, "z": -2}, "max": {"x": 2, "y": 67, "z": 2}}]},
+                timeout_ms=5000,
+            )
+        )["ok"] is True
         assert srv.calls == [
             ("GET", "/health", None),
             ("GET", "/status", None),
@@ -246,12 +255,46 @@ def test_body_client_uses_only_whitelist_routes_and_payloads():
             }),
             ("GET", "/tasks/status", None),
             ("POST", "/tasks/cancel", {"run_id": "r1", "reason": "玩家叫停"}),
+            ("GET", "/l2/actions", None),
+            ("POST", "/l2/run", {
+                "action": "dig_block",
+                "params": {"x": 0, "y": 64, "z": 0},
+                "scope": {"regions": [{"id": "yard", "min": {"x": -2, "y": 63, "z": -2}, "max": {"x": 2, "y": 67, "z": 2}}]},
+                "timeout_ms": 5000,
+            }),
         ]
         # 白名单只含已实现路由（Phase 2 + L1 首批 inventory/equip/toss/eat/interact + follow/flee
-        # + 主动下线 quit / 叫醒上线 login + T3 任务目录/提交/查询/取消）；
+        # + 主动下线 quit / 叫醒上线 login + T3 任务目录/提交/查询/取消 + ADR 0002 L2 动作目录/执行）；
         # 不冒称 /nav、/command、/host、截图等尚未实现的能力可用
         public = {name for name in dir(McagentBodyClient) if not name.startswith("_")}
-        assert public == {"health", "status", "chat", "move", "stop", "turn", "swim", "shield", "walk_through_door", "inventory", "sort_inventory", "equip", "toss", "eat", "interact", "follow", "flee", "quit", "login", "task_catalog", "task_run", "task_status", "task_cancel"}
+        assert public == {"health", "status", "chat", "move", "stop", "turn", "swim", "shield", "walk_through_door", "inventory", "sort_inventory", "equip", "toss", "eat", "interact", "follow", "flee", "quit", "login", "task_catalog", "task_run", "task_status", "task_cancel", "l2_actions", "l2_run"}
+    finally:
+        srv.close()
+
+
+def test_body_l2_run_returns_failure_receipt_and_keeps_http_errors():
+    def handler(method, path, payload):
+        if path == "/l2/run" and payload and payload.get("action") == "bad":
+            return 400, {"error": "unknown_action"}
+        return 200, {
+            "ok": False,
+            "action": "dig_block",
+            "status": "failed",
+            "summary": "dig_block 失败: out_of_scope",
+            "reason": "out_of_scope",
+            "at": 1,
+            "data": {"detail": "破坏 需要授权区域"},
+        }
+
+    srv = _Server(handler)
+    try:
+        client = McagentBodyClient(f"http://127.0.0.1:{srv.port}", timeout_seconds=2)
+        receipt = asyncio.run(client.l2_run("dig_block", {"x": 1, "y": 64, "z": 1}))
+        assert receipt["ok"] is False and receipt["reason"] == "out_of_scope"
+        # 未给 scope/timeout_ms 时不出现在 payload 中（最小请求体）
+        assert srv.calls[-1] == ("POST", "/l2/run", {"action": "dig_block", "params": {"x": 1, "y": 64, "z": 1}})
+        with pytest.raises(PlayerClientError, match="unknown_action"):
+            asyncio.run(client.l2_run("bad", {}))
     finally:
         srv.close()
 

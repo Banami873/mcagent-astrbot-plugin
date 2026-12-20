@@ -101,6 +101,26 @@ class FakeClient:
         self.task_status_result = {"runs": [], "active": None, "suspended": []}
         self.task_status_exc = None
         self.task_cancel_result = {"ok": True, "cancelled": True, "status": "cancelled"}
+        self.l2_actions_result = {
+            "actions": [
+                {"name": "go_to", "summary": "走到一个位置", "params": {"x": "number", "y": "number", "z": "number", "range": "number?"}},
+                {"name": "dig_block", "summary": "挖掉指定坐标的一个方块", "params": {"x": "number", "y": "number", "z": "number"}},
+                {"name": "place_block", "summary": "把背包里的方块放到指定坐标", "params": {"x": "number", "y": "number", "z": "number", "item": "string"}},
+                {"name": "open", "summary": "打开箱子/熔炉/工作台", "params": {"x": "number", "y": "number", "z": "number"}},
+                {"name": "craft", "summary": "合成物品", "params": {"item": "string", "count": "int?", "station": "{x,y,z}?"}},
+                {"name": "observe", "summary": "观察自身状态、背包与附近实体", "params": {"radius": "number?"}},
+            ]
+        }
+        self.l2_run_result = {
+            "ok": True,
+            "action": "dig_block",
+            "status": "succeeded",
+            "summary": "已挖掉方块 0,64,0",
+            "reason": None,
+            "at": 100,
+            "data": {"block": {"x": 0, "y": 64, "z": 0, "after": "air"}},
+        }
+        self.l2_run_exc = None
 
     async def status(self):
         if self.status_delay:
@@ -213,6 +233,20 @@ class FakeClient:
     async def task_cancel(self, run_id, reason="cancelled"):
         self.calls.append(("task_cancel", run_id, reason))
         return self.task_cancel_result
+
+    async def l2_actions(self):
+        self.calls.append(("l2_actions",))
+        if isinstance(self.l2_actions_result, Exception):
+            raise self.l2_actions_result
+        return self.l2_actions_result
+
+    async def l2_run(self, action, params=None, *, scope=None, timeout_ms=None, timeout=None):
+        self.calls.append(("l2_run", action, params, scope, timeout_ms))
+        if self.l2_run_exc is not None:
+            raise self.l2_run_exc
+        result = dict(self.l2_run_result)
+        result.setdefault("action", action)
+        return result
 
 
 class FakeAudit:
@@ -984,3 +1018,241 @@ def test_submit_task_resolves_only_requested_scope_and_rejects_unregistered(env)
     out = run(env.skills.submit_task("move.to", {"place": 123}, task_id="mv3"))
     assert "place 必须是登记地点 ID" in out
     assert len(env.client.calls) == before
+
+
+def test_l2_catalog_and_actions_catalog_combine_actions_and_tasks(env):
+    text = run(env.skills.l2_actions_text())
+    assert "基本动作" in text and "go_to" in text and "x:number" in text
+    assert env.client.calls[-1] == ("l2_actions",)
+
+    assert run(env.skills.actions_catalog("actions")) == text
+    tasks_only = run(env.skills.actions_catalog("tasks"))
+    assert "已注册任务" in tasks_only and "woodcut.gather" in tasks_only
+    both = run(env.skills.actions_catalog("all"))
+    assert "go_to" in both and "woodcut.gather" in both
+
+    env.client.l2_actions = None
+    assert "不支持基本动作目录" in run(env.skills.l2_actions_text())
+    assert "不支持基本动作目录" in run(env.skills.actions_catalog("all"))
+    assert "不支持基本动作" in run(env.skills.run_do("dig_block", {"x": 0, "y": 64, "z": 0}))
+
+
+def test_run_do_l2_dig_block_resolves_minimal_region_scope_and_root_task(env):
+    out = run(env.skills.run_do("dig_block", {"x": 0, "y": 65, "z": 0}, requester="u1"))
+    assert "动作 dig_block 成功" in out and "0,64,0" in out
+    call = [c for c in env.client.calls if c[0] == "l2_run"][-1]
+    assert call == ("l2_run", "dig_block", {"x": 0, "y": 65, "z": 0}, {
+        "regions": [{"id": "yard", "min": {"x": -2.0, "y": 63.0, "z": -2.0}, "max": {"x": 2.0, "y": 67.0, "z": 2.0}}],
+    }, 60000)
+    tasks = env.mgr.list_tasks()
+    assert len(tasks) == 1
+    row = tasks[0]
+    assert row["status"] == "completed" and row["action_scope"] == "l2:dig_block"
+    assert row["skill_version"] == SKILL_VERSIONS["l2"] and row["intent_emitted"] == 1
+    assert row["last_verified_step"] == "intent:l2.dig_block"
+    kinds = [r["kind"] for r in env.audit.records]
+    assert "character.l2.started" in kinds and "character.l2.completed" in kinds
+
+    # 只落在更大区域 home_yard 的坐标，只下发 home_yard
+    run(env.skills.run_do("place_block", {"x": 3, "y": 64, "z": 3, "item": "dirt"}))
+    call = [c for c in env.client.calls if c[0] == "l2_run"][-1]
+    assert call[2]["item"] == "dirt"
+    assert call[3] == {
+        "regions": [{"id": "home_yard", "min": {"x": -4.0, "y": 63.0, "z": -4.0}, "max": {"x": 4.0, "y": 67.0, "z": 4.0}}],
+    }
+
+
+def test_run_do_l2_rejects_bad_input_out_of_region_and_unknown_action(env):
+    before_calls = len(env.client.calls)
+    out = run(env.skills.run_do("dig_block", {"x": 20, "y": 64, "z": 0}))
+    assert "不在已登记授权区域内" in out and "yard" in out
+    assert not [c for c in env.client.calls[before_calls:] if c[0] == "l2_run"]
+    assert env.mgr.list_tasks() == []
+
+    assert "需要 x/y/z 坐标" in run(env.skills.run_do("dig_block", {"x": 1, "y": 64}))
+    assert "需要 x/y/z 坐标" in run(env.skills.run_do("open", {"x": "1", "y": 64, "z": 0}))
+    assert "不在已登记授权区域内" in run(
+        env.skills.run_do("craft", {"item": "stick", "station": {"x": 20, "y": 64, "z": 0}})
+    )
+    assert "station 必须是" in run(env.skills.run_do("craft", {"item": "stick", "station": "here"}))
+    out = run(env.skills.run_do("craft", {"item": "stick", "station": {"x": 1, "y": 64, "z": 1}}))
+    assert "成功" in out
+    call = [c for c in env.client.calls if c[0] == "l2_run"][-1]
+    assert call[3]["regions"][0]["id"] == "yard"
+    run(env.skills.run_do("craft", {"item": "stick"}))
+    assert [c for c in env.client.calls if c[0] == "l2_run"][-1][3] is None
+
+    assert "动作名/任务名无效" in run(env.skills.run_do("Bad Name", {}))
+    assert "params 必须是 JSON 对象" in run(env.skills.run_do("dig_block", ["x"]))
+    assert "params 过大" in run(env.skills.run_do("dig_block", {"x": 0, "pad": "x" * 2400}))
+    assert "未知基本动作 fly" in run(env.skills.run_do("fly", {}))
+
+
+def test_run_do_go_to_resolves_place_and_checks_distance(env):
+    env.client.l2_run_result = {
+        "ok": True, "action": "go_to", "status": "succeeded", "summary": "已到达 3,64,4",
+        "reason": None, "at": 1, "data": {"moved": {"x": 3.0, "y": 64.0, "z": 4.0}},
+    }
+    out = run(env.skills.run_do("go_to", {"place": "station"}))
+    assert "动作 go_to 成功" in out
+    call = [c for c in env.client.calls if c[0] == "l2_run"][-1]
+    assert call[1] == "go_to"
+    assert call[2] == {"x": 3.0, "y": 64.0, "z": 4.0, "range": 2}
+    assert call[3] is None and call[4] == 65000
+
+    run(env.skills.run_do("go_to", {"x": 1, "y": 64, "z": 2}))
+    call = [c for c in env.client.calls if c[0] == "l2_run"][-1]
+    assert call[2] == {"x": 1, "y": 64, "z": 2}
+
+    assert "只能提供一种" in run(env.skills.run_do("go_to", {"place": "station", "x": 1, "y": 64, "z": 1}))
+    assert "未登记地点 ghost" in run(env.skills.run_do("go_to", {"place": "ghost"}))
+    before = len([c for c in env.client.calls if c[0] == "l2_run"])
+    assert "距离超过上限" in run(env.skills.run_do("go_to", {"x": 500, "y": 64, "z": 0}))
+    assert "需要 x/y/z 坐标或 place" in run(env.skills.run_do("go_to", {}))
+    assert "range 必须为非负整数" in run(env.skills.run_do("go_to", {"x": 1, "y": 64, "z": 2, "range": -1}))
+    assert len([c for c in env.client.calls if c[0] == "l2_run"]) == before
+
+
+def test_run_do_serializes_world_changing_actions_and_observe_skips_slot(env):
+    active = env.mgr.submit(task_id="busy", source="user", requester="u", goal="g", action_scope="task")
+    assert active.ok
+    out = run(env.skills.run_do("dig_block", {"x": 0, "y": 64, "z": 0}))
+    assert "拒绝" in out and "正在执行其他任务" in out
+    assert not [c for c in env.client.calls if c[0] == "l2_run"]
+
+    env.client.l2_run_result = {
+        "ok": True, "action": "observe", "status": "succeeded", "summary": "观察到 0 个附近实体",
+        "reason": None, "at": 1,
+        "data": {"status": connected_status(1.0, 64.0, 2.0), "inventory": {"items": [], "total_count": 0}, "entities": []},
+    }
+    out = run(env.skills.run_do("observe", {"radius": 4}))
+    assert "角色状态" in out and "背包" in out and "附近实体（半径 4 格）" in out
+    assert len(env.mgr.list_tasks()) == 1
+
+
+def _only_new_task(env, before: set[str]) -> dict:
+    rows = [t for t in env.mgr.list_tasks() if t["task_id"] not in before]
+    assert len(rows) == 1, rows
+    return rows[0]
+
+
+def test_run_do_maps_failed_receipt_and_unknown_outcomes(env):
+    env.client.l2_run_result = {
+        "ok": False, "action": "dig_block", "status": "failed", "summary": "dig_block 失败: protected_block",
+        "reason": "protected_block", "at": 1,
+        "data": {"detail": "受保护方块不能破坏: bedrock", "code": "protected_block"},
+    }
+    before = {t["task_id"] for t in env.mgr.list_tasks()}
+    out = run(env.skills.run_do("dig_block", {"x": 0, "y": 64, "z": 0}))
+    assert "失败" in out and "protected_block" in out and "受保护方块" in out
+    row = _only_new_task(env, before)
+    assert row["status"] == "failed" and row["reason"] == "protected_block"
+
+    before = {t["task_id"] for t in env.mgr.list_tasks()}
+    env.client.l2_run_exc = PlayerClientTimeout("slow")
+    out = run(env.skills.run_do("dig_block", {"x": 0, "y": 64, "z": 0}))
+    assert "结果未知" in out and "不自动重发" in out
+    assert _only_new_task(env, before)["status"] == "unknown_result"
+    assert env.skills.stop().startswith("已叫停任务")
+    env.client.l2_run_exc = None
+
+    before = {t["task_id"] for t in env.mgr.list_tasks()}
+    env.client.l2_run_exc = PlayerClientUnavailable("down")
+    out = run(env.skills.run_do("place_block", {"x": 0, "y": 64, "z": 0, "item": "dirt"}))
+    assert "结果未知" in out
+    assert _only_new_task(env, before)["status"] == "unknown_result"
+    env.skills.stop()
+    env.client.l2_run_exc = None
+
+    before = {t["task_id"] for t in env.mgr.list_tasks()}
+    env.client.l2_run_exc = PlayerClientError("unknown_action")
+    out = run(env.skills.run_do("dig_block", {"x": 0, "y": 64, "z": 0}))
+    assert "被拒绝或执行失败" in out and "unknown_action" in out
+    assert _only_new_task(env, before)["status"] == "failed"
+    env.client.l2_run_exc = None
+
+    # 写类动作收到 timeout 回执 → 记结果未知而不是确定失败
+    env.client.l2_run_result = {
+        "ok": False, "action": "dig_block", "status": "failed", "summary": "dig_block 被中断",
+        "reason": "timeout", "at": 1, "data": {"detail": "原语超时"},
+    }
+    before = {t["task_id"] for t in env.mgr.list_tasks()}
+    out = run(env.skills.run_do("dig_block", {"x": 0, "y": 64, "z": 0}))
+    assert "结果未知" in out
+    assert _only_new_task(env, before)["status"] == "unknown_result"
+    env.skills.stop()
+
+
+def test_run_do_go_to_timeout_receipt_uses_position_verification(env):
+    env.client.l2_run_result = {
+        "ok": False, "action": "go_to", "status": "failed", "summary": "go_to 被中断",
+        "reason": "timeout", "at": 1, "data": {},
+    }
+    before = {t["task_id"] for t in env.mgr.list_tasks()}
+    out = run(env.skills.run_do("go_to", {"x": 0, "y": 111, "z": 0}))
+    assert "已核对：角色已到达目标附近" in out
+    assert _only_new_task(env, before)["status"] == "completed"
+
+    before = {t["task_id"] for t in env.mgr.list_tasks()}
+    out = run(env.skills.run_do("go_to", {"x": 0, "y": 64, "z": 0}))
+    assert "已核对：角色尚未到达目标" in out
+    assert _only_new_task(env, before)["status"] == "paused"
+    env.skills.stop()
+
+    env.client.l2_run_result = {
+        "ok": False, "action": "go_to", "status": "failed", "summary": "go_to 失败: no_path",
+        "reason": "no_path", "at": 1, "data": {"detail": "没有可行路径"},
+    }
+    before = {t["task_id"] for t in env.mgr.list_tasks()}
+    out = run(env.skills.run_do("go_to", {"x": 0, "y": 64, "z": 0}))
+    assert "失败" in out and "no_path" in out
+    assert _only_new_task(env, before)["status"] == "failed"
+
+
+def test_observe_formats_status_inventory_and_entities_without_root_task(env):
+    env.client.l2_run_result = {
+        "ok": True, "action": "observe", "status": "succeeded", "summary": "观察到 2 个附近实体",
+        "reason": None, "at": 1,
+        "data": {
+            "status": connected_status(1.0, 64.0, 2.0),
+            "inventory": {
+                "items": [{"name": "bread", "count": 3}], "total_count": 3,
+                "held_item": None, "held_slot": 0, "equipment": {},
+            },
+            "entities": [{"name": "zombie", "distance": 4.5, "health": 20}, {"name": "cow", "distance": 9.0}],
+        },
+    }
+    out = run(env.skills.observe(8))
+    assert "坐标：(1.00, 64.00, 2.00)" in out
+    assert "背包共 3 件物品" in out
+    assert "附近实体（半径 8 格）：2 个" in out
+    assert "zombie 距离 4.5 格（生命 20）" in out and "cow 距离 9.0 格" in out
+    call = [c for c in env.client.calls if c[0] == "l2_run"][-1]
+    assert call == ("l2_run", "observe", {"radius": 8.0}, None, 15000)
+    assert env.mgr.list_tasks() == []
+    assert any(r["kind"] == "character.observe" for r in env.audit.records)
+
+    for bad in (0, -1, 33, "far"):
+        assert "拒绝" in run(env.skills.observe(bad))
+    env.client.l2_run_result = {
+        "ok": False, "action": "observe", "status": "failed", "summary": "observe 失败: not_connected",
+        "reason": "not_connected", "at": 1, "data": {},
+    }
+    assert "观察失败：not_connected" in run(env.skills.observe())
+    env.client.l2_run_exc = PlayerClientTimeout("slow")
+    assert "观察超时" in run(env.skills.observe())
+
+
+def test_run_do_dispatches_registered_tasks_and_rejects_unknown_task(env):
+    out = run(env.skills.run_do("woodcut.gather", {"region": "yard", "count": 1}, requester="u1"))
+    assert "已提交任务 woodcut.gather" in out
+    call = [c for c in env.client.calls if c[0] == "task_run"][-1]
+    assert call[2] == "woodcut.gather" and call[4] == {
+        "regions": [{"id": "yard", "min": {"x": -2.0, "y": 63.0, "z": -2.0}, "max": {"x": 2.0, "y": 67.0, "z": 2.0}}],
+    }
+    env.skills.stop()
+
+    before = len(env.mgr.list_tasks())
+    out = run(env.skills.run_do("mine.collect", {"region": "yard"}))
+    assert "未注册或未启用的任务 mine.collect" in out and "woodcut.gather" in out
+    assert len(env.mgr.list_tasks()) == before

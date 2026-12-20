@@ -6,7 +6,8 @@ Responsibilities:
     (high-priority custom filter + ``stop_event``), routing them only to
     deterministic handlers: approval-code replies, QQ<->MC bridge, read-only
     admin diagnostics;
-  * expose three LLM tools (``mc_status`` / ``mc_character`` / ``mc_command_exec``)
+  * expose LLM tools (``mc_status`` / ``mc_character`` / ``mc_place`` / ``mc_actions`` /
+    ``mc_do`` / ``mc_observe`` / ``mc_task`` / ``mc_command_exec``)
     on ``adapters.llm``; non-admin requests and requests without character control
     have unavailable tools removed from ``req.func_tool`` before the model sees them;
   * entry methods only convert input/output; approval lifecycle is owned by
@@ -258,8 +259,32 @@ _CHARACTER_ACTION_NAMES = (
     "task_cancel",
 )
 
+# ADR 0002 §7 常驻元工具：mc_actions（目录）/ mc_do（统一执行）/ mc_observe（观察）/ mc_task（查询/取消）。
+_ACTION_CATEGORY_ALIASES = {
+    "all": "all",
+    "全部": "all",
+    "action": "actions",
+    "actions": "actions",
+    "动作": "actions",
+    "基本动作": "actions",
+    "task": "tasks",
+    "tasks": "tasks",
+    "任务": "tasks",
+}
+_TASK_ACTION_ALIASES = {
+    "state": "status",
+    "状态": "status",
+    "cancel": "cancel",
+    "stop": "cancel",
+    "取消": "cancel",
+    "叫停": "cancel",
+}
+_META_TOOL_NAMES = ("mc_actions", "mc_do", "mc_observe", "mc_task")
+_ALL_TOOL_NAMES = ("mc_status", "mc_character", "mc_place", *_META_TOOL_NAMES, "mc_command_exec")
+_CHARACTER_TOOL_NAMES = ("mc_character", "mc_place", *_META_TOOL_NAMES)
 
-def _parse_tool_args(raw: Any) -> tuple[dict[str, Any], str]:
+
+def _parse_tool_args(raw: Any, label: str = "args") -> tuple[dict[str, Any], str]:
     if raw is None:
         return {}, ""
     if isinstance(raw, str):
@@ -269,9 +294,9 @@ def _parse_tool_args(raw: Any) -> tuple[dict[str, Any], str]:
         try:
             raw = json.loads(text)
         except (TypeError, ValueError):
-            return {}, "拒绝：args 不是合法 JSON 对象"
+            return {}, f"拒绝：{label} 不是合法 JSON 对象"
     if not isinstance(raw, dict):
-        return {}, "拒绝：args 必须是 JSON 对象（键值对）"
+        return {}, f"拒绝：{label} 必须是 JSON 对象（键值对）"
     return raw, ""
 
 
@@ -1286,12 +1311,12 @@ class MCAgentPlugin(Star):
             func_tool = getattr(req, "func_tool", None)
             if func_tool is not None:
                 if not self.cfg.features.tools:
-                    for name in ("mc_status", "mc_character", "mc_place", "mc_command_exec"):
+                    for name in _ALL_TOOL_NAMES:
                         func_tool.remove_tool(name)
                 else:
                     if self.skills is None:
-                        func_tool.remove_tool("mc_character")
-                        func_tool.remove_tool("mc_place")
+                        for name in _CHARACTER_TOOL_NAMES:
+                            func_tool.remove_tool(name)
                     if actor.role != "admin":
                         func_tool.remove_tool("mc_command_exec")
             if self.conversation is not None:
@@ -1678,6 +1703,115 @@ class MCAgentPlugin(Star):
                 return _clean(str(result.get("message") or "已请求上线"))
             return _clean(str(result or "已请求上线"))
         return f"拒绝：未知 action {act}"
+
+    @filter.llm_tool(name="mc_actions")
+    async def mc_actions(self, event: AstrMessageEvent, category: str = "all") -> str:
+        """查看当前可用的基本动作（L2，人类底层步骤）和已注册任务目录（含参数说明）；用 mc_do 做动作或提交任务前先看这里。
+
+        Args:
+            category(string): all（默认，动作+任务）/ actions（只列基本动作）/ tasks（只列已注册任务）
+        """
+        actor, err = self._authorize_tool(event)
+        if actor is None:
+            return err
+        if self.skills is None:
+            return "角色控制未启用"
+        cat = str(category or "all").strip().lower()
+        cat = _ACTION_CATEGORY_ALIASES.get(cat, cat)
+        if cat not in ("all", "actions", "tasks"):
+            return "拒绝：未知 category（可用：all / actions / tasks）"
+        try:
+            return _clean(await self.skills.actions_catalog(cat))
+        except Exception as exc:  # noqa: BLE001
+            return _clean(f"读取动作目录失败：{sanitize_text(str(exc), 120)}")
+
+    @filter.llm_tool(name="mc_do")
+    async def mc_do(self, event: AstrMessageEvent, action: str = "", params: Any = None) -> str:
+        """对你自己在游戏里的 MC 角色执行一个基本动作，或提交一个已注册任务（先用 mc_actions 查看可用的动作/任务与参数）。
+
+        action 填基本动作名（go_to / dig_block / place_block / open / take / put / craft / equip / eat / close / observe）
+        或已注册任务名（如 woodcut.gather）。params 是参数 JSON 对象，无参数可省略或 {}。
+        go_to 可用 x/y/z 坐标或 place（已登记地点名）；写方块、打开容器、用工作台必须落在已登记授权区域内，越界会被拒绝；
+        任务只填区域、地点、物品、数量等语义参数，禁止逐块坐标清单。一次只能做一个改变世界的动作；
+        超时或结果未知时不要重发，先用 mc_observe 或 mc_task(action=status) 核对；做不到时如实说明原因。
+
+        Args:
+            action(string): 基本动作名或已注册任务名
+            params(object): 参数 JSON 对象（键值对），无参数可省略或 {}
+        """
+        actor, err = self._authorize_tool(event)
+        if actor is None:
+            return err
+        if self.skills is None:
+            return "角色控制未启用"
+        name, err = _tool_str_arg({"action": action}, "action", required=True)
+        if err:
+            return err
+        data, parse_err = _parse_tool_args(params, label="params")
+        if parse_err:
+            return parse_err
+        requester = str(actor.user_id or event.get_sender_id() or "")
+        try:
+            return _clean(await self.skills.run_do(name, data, requester=requester))
+        except Exception as exc:  # noqa: BLE001
+            return _clean(f"动作执行失败：{sanitize_text(str(exc), 120)}")
+
+    @filter.llm_tool(name="mc_observe")
+    async def mc_observe(self, event: AstrMessageEvent, radius: float = 6.0) -> str:
+        """观察你自己的 MC 角色当前状态、背包与附近实体（只读；不移动、不挖、不放）。
+
+        Args:
+            radius(number): 附近实体观察半径（0–32 格，默认 6）
+        """
+        actor, err = self._authorize_tool(event)
+        if actor is None:
+            return err
+        if self.skills is None:
+            return "角色控制未启用"
+        value, err = _tool_number_arg({"radius": radius}, "radius", required=False, default=6.0)
+        if err:
+            return err
+        if value is None or value <= 0 or value > 32:
+            return "拒绝：radius 必须在 0–32 之间"
+        try:
+            return _clean(await self.skills.observe(value))
+        except Exception as exc:  # noqa: BLE001
+            return _clean(f"观察失败：{sanitize_text(str(exc), 120)}")
+
+    @filter.llm_tool(name="mc_task")
+    async def mc_task(self, event: AstrMessageEvent, action: str = "status", task_id: str = "") -> str:
+        """查看或取消任务（任务由 mc_do 提交；也可查看基本动作的运行状态）。
+
+        Args:
+            action(string): status（默认，查看当前/最近任务的状态与原因）/ cancel（叫停任务）
+            task_id(string): 可选任务编号；留空表示当前或最近的任务
+        """
+        actor, err = self._authorize_tool(event)
+        if actor is None:
+            return err
+        if self.skills is None:
+            return "角色控制未启用"
+        act = str(action or "status").strip().lower()
+        act = _TASK_ACTION_ALIASES.get(act, act)
+        if act not in ("status", "cancel"):
+            return "拒绝：未知 action（可用：status / cancel）"
+        tid, err = _tool_str_arg({"task_id": task_id}, "task_id", required=False, default="")
+        if err:
+            return err
+        try:
+            if act == "status":
+                return _clean(await self.skills.task_status(tid or None))
+            out = _clean(self.skills.stop(tid or None))
+            pending = getattr(self, "_last_stop_task", None)
+            self._last_stop_task = None
+            if pending is not None:
+                try:
+                    await asyncio.wait_for(asyncio.shield(pending), timeout=5.0)
+                except Exception:  # noqa: BLE001
+                    out += "（取消信号可能仍在发送，请用 mc_task(action=status) 核对）"
+            return out
+        except Exception as exc:  # noqa: BLE001
+            return _clean(f"任务操作失败：{sanitize_text(str(exc), 120)}")
 
     @filter.llm_tool(name="mc_place")
     async def mc_place(

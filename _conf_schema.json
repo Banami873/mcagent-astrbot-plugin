@@ -1,4 +1,4 @@
-﻿{
+{
   "link": {
     "description": "模组连接（默认 client：插件主动连接模组 WS 服务端）",
     "type": "object",

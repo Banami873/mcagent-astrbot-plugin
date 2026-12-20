@@ -16,7 +16,16 @@ from test_wake_flow import FakeEvent, _load_plugin_main
 from astrbot.core.agent.tool import FunctionTool, ToolSet
 from astrbot.core.provider.register import llm_tools
 
-CORE_TOOLS = ("mc_status", "mc_character", "mc_command_exec")
+CORE_TOOLS = (
+    "mc_status",
+    "mc_character",
+    "mc_place",
+    "mc_actions",
+    "mc_do",
+    "mc_observe",
+    "mc_task",
+    "mc_command_exec",
+)
 
 
 def _actor(role="member", mc_names=("Mono",)):
@@ -160,6 +169,18 @@ class FakeSkills:
         self.calls.append(("task_status", task_id))
         return "任务状态：running"
 
+    async def actions_catalog(self, category="all"):
+        self.calls.append(("actions_catalog", category))
+        return f"动作目录（{category}）"
+
+    async def run_do(self, action, params=None, *, requester=""):
+        self.calls.append(("run_do", action, params, requester))
+        return f"已执行动作 {action}"
+
+    async def observe(self, radius=6):
+        self.calls.append(("observe", radius))
+        return "观察结果：在线"
+
 
 def _plugin(
     *,
@@ -211,7 +232,7 @@ def _toolset(*names):
     return toolset
 
 
-def test_only_three_core_tools_are_registered_with_compact_schemas():
+def test_core_tools_are_registered_with_compact_schemas():
     main = _load_plugin_main()
     for name in CORE_TOOLS:
         assert hasattr(main.MCAgentPlugin, name)
@@ -258,6 +279,27 @@ def test_only_three_core_tools_are_registered_with_compact_schemas():
 
     command_props = llm_tools.get_func("mc_command_exec").parameters["properties"]
     assert set(command_props) == {"command"}
+
+    place_props = llm_tools.get_func("mc_place").parameters["properties"]
+    assert set(place_props) == {"action", "name", "x", "y", "z", "player", "range", "stay_seconds"}
+
+    actions_props = llm_tools.get_func("mc_actions").parameters["properties"]
+    assert set(actions_props) == {"category"}
+    assert actions_props["category"]["type"] == "string"
+
+    do_props = llm_tools.get_func("mc_do").parameters["properties"]
+    assert set(do_props) == {"action", "params"}
+    assert do_props["action"]["type"] == "string"
+    assert do_props["params"]["type"] == "object"
+
+    observe_props = llm_tools.get_func("mc_observe").parameters["properties"]
+    assert set(observe_props) == {"radius"}
+    assert observe_props["radius"]["type"] == "number"
+
+    task_props = llm_tools.get_func("mc_task").parameters["properties"]
+    assert set(task_props) == {"action", "task_id"}
+    assert task_props["action"]["type"] == "string"
+    assert task_props["task_id"]["type"] == "string"
 
 
 def test_mc_status_overview_and_single_queries():
@@ -529,20 +571,29 @@ def test_on_llm_request_hides_unavailable_tools_per_request():
         plugin = _plugin(actor=actor, skills=skills_obj, tools_enabled=tools_enabled)
         req = SimpleNamespace(
             system_prompt="BASE",
-            func_tool=_toolset("mc_status", "mc_character", "mc_command_exec", "other_tool"),
+            func_tool=_toolset(
+                "mc_status", "mc_character", "mc_place", "mc_actions", "mc_do",
+                "mc_observe", "mc_task", "mc_command_exec", "other_tool",
+            ),
         )
         asyncio.run(plugin.on_llm_request(event, req))
         names = {t.name for t in req.func_tool.tools}
         return names, req.system_prompt
 
     names, prompt = run(_actor(role="admin"), skills_obj=skills)
-    assert names == {"mc_status", "mc_character", "mc_command_exec", "other_tool"}
+    assert names == {
+        "mc_status", "mc_character", "mc_place", "mc_actions", "mc_do", "mc_observe",
+        "mc_task", "mc_command_exec", "other_tool",
+    }
     assert prompt.startswith("BASE")
     assert "角色控制已启用" in prompt
     assert "离线叫醒" in prompt
 
     names, prompt = run(_actor(role="member"), skills_obj=skills)
-    assert names == {"mc_status", "mc_character", "other_tool"}
+    assert names == {
+        "mc_status", "mc_character", "mc_place", "mc_actions", "mc_do", "mc_observe",
+        "mc_task", "other_tool",
+    }
     assert "只有管理员" not in prompt
     assert "角色控制已启用" in prompt
 
@@ -637,3 +688,99 @@ def test_stop_hook_prefers_task_cancel_route_and_falls_back_to_stop():
     plugin.player_client.task_cancel = boom
     asyncio.run(run_hook("t1"))
     assert calls == [("task_cancel", "r1", "cancelled"), ("stop", "t1")]
+
+
+def test_mc_actions_category_dispatch_and_validation():
+    skills = FakeSkills()
+    plugin = _plugin(skills=skills)
+    event = FakeEvent()
+
+    assert asyncio.run(plugin.mc_actions(event)) == "动作目录（all）"
+    assert skills.calls[-1] == ("actions_catalog", "all")
+    assert asyncio.run(plugin.mc_actions(event, category="动作")) == "动作目录（actions）"
+    assert skills.calls[-1] == ("actions_catalog", "actions")
+    assert asyncio.run(plugin.mc_actions(event, category="TASKS")) == "动作目录（tasks）"
+    assert skills.calls[-1] == ("actions_catalog", "tasks")
+    assert "未知 category" in asyncio.run(plugin.mc_actions(event, category="map"))
+    assert skills.calls[-1] == ("actions_catalog", "tasks")
+
+
+def test_mc_do_validates_and_dispatches():
+    skills = FakeSkills()
+    plugin = _plugin(skills=skills)
+    event = FakeEvent()
+
+    missing = asyncio.run(plugin.mc_do(event))
+    assert "缺少必需参数 action" in missing
+    assert "params 不是合法 JSON 对象" in asyncio.run(
+        plugin.mc_do(event, action="go_to", params="{bad")
+    )
+    assert "params 必须是 JSON 对象" in asyncio.run(
+        plugin.mc_do(event, action="go_to", params=["x"])
+    )
+    assert skills.calls == []
+
+    out = asyncio.run(plugin.mc_do(event, action="dig_block", params={"x": 1, "y": 64, "z": 2}))
+    assert out == "已执行动作 dig_block"
+    assert skills.calls[-1] == ("run_do", "dig_block", {"x": 1, "y": 64, "z": 2}, "u-alice")
+
+    out = asyncio.run(plugin.mc_do(event, action="go_to", params=json.dumps({"place": "松林站"})))
+    assert out == "已执行动作 go_to"
+    assert skills.calls[-1] == ("run_do", "go_to", {"place": "松林站"}, "u-alice")
+
+    out = asyncio.run(plugin.mc_do(event, action="observe"))
+    assert out == "已执行动作 observe"
+    assert skills.calls[-1] == ("run_do", "observe", {}, "u-alice")
+
+
+def test_mc_observe_validates_radius_and_dispatches():
+    skills = FakeSkills()
+    plugin = _plugin(skills=skills)
+    event = FakeEvent()
+
+    assert asyncio.run(plugin.mc_observe(event)) == "观察结果：在线"
+    assert skills.calls[-1] == ("observe", 6.0)
+    assert asyncio.run(plugin.mc_observe(event, radius=10)) == "观察结果：在线"
+    assert skills.calls[-1] == ("observe", 10.0)
+    assert "0–32" in asyncio.run(plugin.mc_observe(event, radius=0))
+    assert "0–32" in asyncio.run(plugin.mc_observe(event, radius=33))
+    assert "必须是数字" in asyncio.run(plugin.mc_observe(event, radius="far"))
+    assert len(skills.calls) == 2
+
+
+def test_mc_task_status_and_cancel_dispatch():
+    skills = FakeSkills()
+    plugin = _plugin(skills=skills)
+    event = FakeEvent()
+
+    assert asyncio.run(plugin.mc_task(event)) == "任务状态：running"
+    assert skills.calls[-1] == ("task_status", None)
+    assert asyncio.run(plugin.mc_task(event, action="status", task_id="t1")) == "任务状态：running"
+    assert skills.calls[-1] == ("task_status", "t1")
+    assert asyncio.run(plugin.mc_task(event, action="cancel", task_id="t1")) == "已叫停"
+    assert skills.calls[-1] == ("stop", "t1")
+    assert "未知 action" in asyncio.run(plugin.mc_task(event, action="explode"))
+    assert skills.calls[-1] == ("stop", "t1")
+
+    async def run_cancel_with_failing_signal():
+        async def failing_signal():
+            raise RuntimeError("send failed")
+
+        plugin._last_stop_task = asyncio.create_task(failing_signal())
+        return await plugin.mc_task(event, action="cancel")
+
+    out = asyncio.run(run_cancel_with_failing_signal())
+    assert "已叫停" in out and "请用 mc_task(action=status) 核对" in out
+
+
+def test_meta_tools_require_enabled_tools_and_character_control():
+    event = FakeEvent()
+    calls = (
+        lambda p: asyncio.run(p.mc_actions(event)),
+        lambda p: asyncio.run(p.mc_do(event, action="go_to", params={})),
+        lambda p: asyncio.run(p.mc_observe(event)),
+        lambda p: asyncio.run(p.mc_task(event)),
+    )
+    for call in calls:
+        assert call(_plugin(skills=None)) == "角色控制未启用"
+        assert call(_plugin(skills=FakeSkills(), tools_enabled=False)) == "MC Agent 工具已关闭"

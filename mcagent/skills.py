@@ -54,11 +54,15 @@ SKILL_VERSIONS = {
     "online": "character.online@1",
     "task": "character.task@1",
     "task_status": "character.task.status@1",
+    "l2": "character.l2@1",
 }
 TASK_NAME_RE = re.compile(r"^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)*$")
 SKILLS = tuple(SKILL_VERSIONS.values())
 EQUIP_DESTINATIONS = ("hand", "head", "torso", "legs", "feet", "offhand")
 WAKE_CONNECT_TIMEOUT_SECONDS = 15.0
+_L2_DEFAULT_TIMEOUT_MS = 60000
+_L2_BLOCK_SCOPE_ACTIONS = ("dig_block", "place_block", "open")
+_L2_MUTATING_ACTIONS = frozenset({"dig_block", "place_block", "take", "put", "craft", "equip", "eat"})
 STATE_LABELS = {
     "connected": "在线",
     "connecting": "连接中",
@@ -1362,3 +1366,396 @@ class CharacterSkills:
         if result.message:
             return f"已标记任务 {task['task_id']} 停止，但{result.message}"
         return f"已叫停任务 {task['task_id']}"
+
+    # ------------------------------------------------------------------ L2 actions（ADR 0002 M3：LLM 到执行层）
+    def _l2_client(self) -> Any | None:
+        client = self.client
+        for name in ("l2_actions", "l2_run"):
+            if not callable(getattr(client, name, None)):
+                return None
+        return client
+
+    async def l2_actions_text(self) -> str:
+        client = self._l2_client()
+        if client is None:
+            return "当前执行后端不支持基本动作目录（需要 mcagent-body）"
+        try:
+            data = await client.l2_actions()
+        except PlayerClientError as exc:
+            return f"基本动作目录不可用：{exc}"
+        actions = data.get("actions") if isinstance(data, dict) else None
+        if not isinstance(actions, list) or not actions:
+            return "暂无可用基本动作"
+        lines = ["基本动作（用 mc_do(action=动作名, params={...}) 调用）："]
+        for item in actions[:32]:
+            if not isinstance(item, dict) or not item.get("name"):
+                continue
+            params = item.get("params") if isinstance(item.get("params"), dict) else {}
+            ptext = "、".join(f"{k}:{v}" for k, v in params.items()) or "无"
+            lines.append(f"- {item['name']}：{item.get('summary') or ''}；参数：{ptext}")
+        return "\n".join(lines)
+
+    async def actions_catalog(self, category: str = "all") -> str:
+        cat = str(category or "all").strip().lower()
+        if cat == "actions":
+            return await self.l2_actions_text()
+        if cat == "tasks":
+            return await self.task_catalog()
+        parts = [await self.l2_actions_text(), "", await self.task_catalog()]
+        return "\n".join(parts)
+
+    @staticmethod
+    def _xyz_point(raw: Any) -> tuple[float, float, float] | None:
+        if not isinstance(raw, dict):
+            return None
+        values: list[float] = []
+        for key in ("x", "y", "z"):
+            value = raw.get(key)
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                return None
+            number = float(value)
+            if not math.isfinite(number):
+                return None
+            values.append(number)
+        return values[0], values[1], values[2]
+
+    def _region_scope_for_point(self, x: float, y: float, z: float) -> tuple[dict[str, Any] | None, str | None]:
+        """为写/交互目标找最小覆盖的已登记区域，只下发这一块区域（fail-closed）。"""
+        pc = getattr(self.config, "player_client", None)
+        regions = list(getattr(pc, "regions", []) or [])
+        px, py, pz = math.floor(x), math.floor(y), math.floor(z)
+        hits: list[tuple[float, dict[str, Any]]] = []
+        for region in regions:
+            try:
+                lo, hi = region["min"], region["max"]
+                lx, ly, lz = float(lo["x"]), float(lo["y"]), float(lo["z"])
+                hx, hy, hz = float(hi["x"]), float(hi["y"]), float(hi["z"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if lx <= px <= hx and ly <= py <= hy and lz <= pz <= hz:
+                volume = (hx - lx + 1) * (hy - ly + 1) * (hz - lz + 1)
+                hits.append((volume, region))
+        if not hits:
+            available = "、".join(str(r.get("name")) for r in regions if isinstance(r, dict)) or "无"
+            return None, (
+                f"拒绝：目标 ({px}, {py}, {pz}) 不在已登记授权区域内（已登记区域：{available}），未执行动作"
+            )
+        hits.sort(key=lambda item: (item[0], str(item[1].get("name"))))
+        region = hits[0][1]
+        lo, hi = region["min"], region["max"]
+        return {
+            "regions": [{
+                "id": str(region.get("name")),
+                "min": {"x": float(lo["x"]), "y": float(lo["y"]), "z": float(lo["z"])},
+                "max": {"x": float(hi["x"]), "y": float(hi["y"]), "z": float(hi["z"])},
+            }]
+        }, None
+
+    async def _normalize_go_to_params(self, params: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
+        has_xyz = any(key in params for key in ("x", "y", "z"))
+        place_name = params.get("place")
+        if place_name is not None and has_xyz:
+            return params, "拒绝：place 与 x/y/z 只能提供一种"
+        out = dict(params)
+        if place_name is not None:
+            if not isinstance(place_name, str) or not place_name.strip():
+                return params, "拒绝：place 必须是已登记地点名"
+            name = place_name.strip()
+            places = await self.all_places()
+            found = next((p for p in places if str(p.get("name")) == name), None)
+            if found is None:
+                available = "、".join(str(p.get("name")) for p in places) or "无"
+                return params, f"拒绝：未登记地点 {name}；已登记地点：{available}"
+            point = self._xyz_point(found)
+            if point is None:
+                return params, f"拒绝：地点 {name} 坐标无效"
+            out.pop("place", None)
+            out.update({"x": point[0], "y": point[1], "z": point[2]})
+            if "range" not in out:
+                try:
+                    rng = int(found.get("range", 1))
+                except (TypeError, ValueError):
+                    rng = 1
+                out["range"] = max(1, rng)
+        else:
+            if not has_xyz or self._xyz_point(out) is None:
+                return params, "拒绝：go_to 需要 x/y/z 坐标或 place（已登记地点）"
+        if "range" in out:
+            rng = out["range"]
+            if isinstance(rng, bool) or not isinstance(rng, (int, float)) or rng != int(rng) or rng < 0:
+                return params, "拒绝：range 必须为非负整数"
+        return out, None
+
+    async def _prepare_l2_call(
+        self, action: str, params: dict[str, Any], status: dict[str, Any] | None
+    ) -> tuple[dict[str, Any], dict[str, Any] | None, int | None, str | None]:
+        """返回 (params, scope, timeout_ms, error)。写/交互目标必须在已登记授权区域内。"""
+        call_params = dict(params)
+        if action == "go_to":
+            call_params, err = await self._normalize_go_to_params(call_params)
+            if err:
+                return call_params, None, None, err
+            pc = getattr(self.config, "player_client", None)
+            wait_ms = int(float(getattr(pc, "nav_timeout_seconds", 65.0)) * 1000)
+            wait_ms = max(1000, min(600000, wait_ms))
+            pos = self_position(status) if isinstance(status, dict) else None
+            target = (float(call_params["x"]), float(call_params["y"]), float(call_params["z"]))
+            max_distance = float(getattr(pc, "max_move_distance", 256.0))
+            if pos is not None and distance(pos, target) > max_distance:
+                return call_params, None, wait_ms, f"拒绝：目标距离超过上限 {max_distance:g} 格"
+            return call_params, None, wait_ms, None
+        if action in _L2_BLOCK_SCOPE_ACTIONS:
+            raw = call_params.get("target") if isinstance(call_params.get("target"), dict) else call_params
+            point = self._xyz_point(raw)
+            if point is None:
+                return call_params, None, None, f"拒绝：{action} 需要 x/y/z 坐标（且必须是数字）"
+            scope, err = self._region_scope_for_point(point[0], point[1], point[2])
+            if err:
+                return call_params, None, None, err
+            return call_params, scope, None, None
+        if action == "craft":
+            station = call_params.get("station")
+            if station is not None:
+                if not isinstance(station, dict):
+                    return call_params, None, None, "拒绝：station 必须是 {x,y,z} 对象"
+                point = self._xyz_point(station)
+                if point is None:
+                    return call_params, None, None, "拒绝：station 需要 x/y/z 坐标（且必须是数字）"
+                scope, err = self._region_scope_for_point(point[0], point[1], point[2])
+                if err:
+                    return call_params, None, None, err
+                return call_params, scope, None, None
+        return call_params, None, None, None
+
+    async def run_do(self, action: Any, params: Any = None, *, requester: str = "") -> str:
+        """Unified LLM entry (mc_do): run one L2 basic action, or submit a registered task."""
+
+        name = str(action or "").strip()
+        if not name or len(name) > 64 or not TASK_NAME_RE.match(name):
+            return "拒绝：动作名/任务名无效（先用 mc_actions 查看可用动作与任务）"
+        payload = {} if params is None else params
+        if not isinstance(payload, dict):
+            return "拒绝：params 必须是 JSON 对象"
+        try:
+            canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        except (TypeError, ValueError):
+            return "拒绝：params 不能序列化为 JSON"
+        if len(canonical) > 2000:
+            return "拒绝：params 过大"
+        if "." in name:
+            return await self._submit_registered_task(name, payload, requester)
+        client = self._l2_client()
+        if client is None:
+            return "当前执行后端不支持基本动作（需要 mcagent-body）"
+        try:
+            data = await client.l2_actions()
+        except PlayerClientError as exc:
+            return f"基本动作目录不可用：{exc}"
+        actions = data.get("actions") if isinstance(data, dict) else None
+        names = [
+            str(item.get("name"))
+            for item in (actions if isinstance(actions, list) else [])
+            if isinstance(item, dict) and item.get("name")
+        ]
+        if name not in names:
+            # 无点任务名（防御性）：若在任务目录里也允许提交
+            task_client = self._task_client()
+            if task_client is not None:
+                task_names, _ = await self._task_names(task_client)
+                if task_names and name in task_names:
+                    return await self.submit_task(name, payload, requester=requester)
+            available = "、".join(names) or "无"
+            return f"拒绝：未知基本动作 {name}（可用动作：{available}）；任务名带点，如 woodcut.gather"
+        if name == "observe":
+            return await self.observe(payload.get("radius", 6))
+        status = await self._read_status()
+        if status is None or connection_state(status) != "connected":
+            return "角色当前不在线，未执行动作"
+        if status.get("dead") is True:
+            return "角色已死亡、尚未复活完成；复活并核对位置与背包前不接受新动作"
+        prepared, scope, timeout_ms, prep_err = await self._prepare_l2_call(name, payload, status)
+        if prep_err:
+            return prep_err
+        wait_ms = int(timeout_ms if timeout_ms is not None else _L2_DEFAULT_TIMEOUT_MS)
+        wait_ms = max(1000, min(600000, wait_ms))
+        verify: tuple[tuple[float, float, float], int] | None = None
+        if name == "go_to":
+            verify = (
+                (float(prepared["x"]), float(prepared["y"]), float(prepared["z"])),
+                int(prepared.get("range", 1)),
+            )
+        tid = f"char-do-{uuid.uuid4().hex[:8]}"
+        goal = f"l2:{name}" + (f" {canonical[:480]}" if canonical != "{}" else "")
+        submitted = self.tasks.submit(
+            task_id=tid,
+            source="user",
+            requester=requester or "unknown",
+            goal=goal,
+            action_scope=f"l2:{name}",
+            quantity=1,
+        )
+        if not submitted.ok:
+            return f"拒绝：{submitted.message}"
+        started = self.tasks.start(tid, skill_version=SKILL_VERSIONS["l2"])
+        if not started.ok:
+            return f"拒绝：{started.message}"
+        self.tasks.mark_step(tid, f"intent:l2.{name}", intent_emitted=True)
+        self._audit({"kind": "character.l2.started", "task_id": tid, "action": name})
+        try:
+            receipt = await client.l2_run(
+                name, prepared, scope=scope, timeout_ms=wait_ms, timeout=wait_ms / 1000.0 + 5.0
+            )
+        except PlayerClientTimeout:
+            return await self._l2_unknown_result(tid, name, "后端响应超时", verify)
+        except PlayerClientUnavailable as exc:
+            return await self._l2_unknown_result(tid, name, f"执行后端不可达：{exc}", verify)
+        except PlayerClientError as exc:
+            self.tasks.fail(tid, str(exc))
+            self._audit({"kind": "character.l2.failed", "task_id": tid, "action": name, "reason": str(exc)[:120]})
+            return f"动作 {name} 被拒绝或执行失败：{exc}"
+        return await self._handle_l2_receipt(tid, name, receipt, verify)
+
+    async def _submit_registered_task(self, name: str, payload: dict[str, Any], requester: str) -> str:
+        client = self._task_client()
+        if client is None:
+            return "当前执行后端不支持任务（需要 mcagent-body）"
+        task_names, err = await self._task_names(client)
+        if err:
+            return err
+        if name not in (task_names or []):
+            available = "、".join(task_names or []) or "无"
+            return f"拒绝：未注册或未启用的任务 {name}（当前可用任务：{available}）"
+        return await self.submit_task(name, payload, requester=requester)
+
+    async def _task_names(self, client: Any) -> tuple[list[str] | None, str]:
+        try:
+            data = await client.task_catalog()
+        except PlayerClientError as exc:
+            return None, f"任务目录不可用：{exc}"
+        tasks = data.get("tasks") if isinstance(data, dict) else None
+        if not isinstance(tasks, list):
+            return [], ""
+        return [str(item.get("name")) for item in tasks if isinstance(item, dict) and item.get("name")], ""
+
+    async def _l2_unknown_result(
+        self,
+        task_id: str,
+        action: str,
+        reason: str,
+        verify: tuple[tuple[float, float, float], int] | None = None,
+    ) -> str:
+        marked = self.tasks.mark_unknown(task_id, reason[:160])
+        self._audit({"kind": "character.l2.unknown", "task_id": task_id, "action": action, "reason": reason[:120]})
+        if not marked.ok:
+            return f"动作 {action} 已被叫停或结束（任务 {task_id}）：{marked.message}"
+        if verify is not None:
+            return await self._verify_unknown(task_id, verify[0], verify[1])
+        return (
+            f"动作 {action} 结果未知（{reason}，任务 {task_id}）；不自动重发，"
+            "请先用 mc_observe 或 mc_task(action=status) 核对实际状态再决定"
+        )
+
+    async def _handle_l2_receipt(
+        self,
+        task_id: str,
+        action: str,
+        receipt: Any,
+        verify: tuple[tuple[float, float, float], int] | None = None,
+    ) -> str:
+        if not isinstance(receipt, dict):
+            self.tasks.fail(task_id, "invalid_receipt")
+            return f"动作 {action} 返回了无法识别的结果（任务 {task_id}）"
+        task = self.tasks.get(task_id)
+        stopped = task is not None and task["status"] == "stopped"
+        ok = receipt.get("ok") is True
+        summary = str(receipt.get("summary") or "").strip()
+        reason = str(receipt.get("reason") or "").strip() or "unknown_error"
+        data = receipt.get("data")
+        if ok:
+            if stopped:
+                self._audit({"kind": "character.l2.stopped", "task_id": task_id, "action": action})
+                return f"动作 {action} 已被叫停（任务 {task_id}）"
+            self.tasks.complete(task_id, completed=1, remaining=0)
+            self._audit({"kind": "character.l2.completed", "task_id": task_id, "action": action})
+            head = f"动作 {action} 成功：{summary}" if summary else f"动作 {action} 成功"
+            detail = self._compact_l2_data(data)
+            return f"{head}（任务 {task_id}）" + (f"\n{detail}" if detail else "")
+        if stopped or (reason == "interrupted" and action not in _L2_MUTATING_ACTIONS):
+            if not stopped:
+                self.tasks.fail(task_id, reason)
+            self._audit({"kind": "character.l2.interrupted", "task_id": task_id, "action": action, "reason": reason})
+            return f"动作 {action} 被中断（{reason}，任务 {task_id}）" + (f"：{summary}" if summary else "")
+        if reason in ("timeout", "interrupted") and action in _L2_MUTATING_ACTIONS:
+            return await self._l2_unknown_result(task_id, action, reason)
+        if action == "go_to" and reason == "timeout":
+            return await self._l2_unknown_result(task_id, action, reason, verify)
+        self.tasks.fail(task_id, reason)
+        self._audit({"kind": "character.l2.failed", "task_id": task_id, "action": action, "reason": reason[:120]})
+        extra = ""
+        if isinstance(data, dict):
+            bits = []
+            if data.get("detail"):
+                bits.append(str(data["detail"])[:200])
+            if isinstance(data.get("extra"), dict):
+                bits.append(self._compact_l2_data(data["extra"], limit=200))
+            extra = "；".join(bit for bit in bits if bit)
+        tail = f"（{extra}）" if extra else ""
+        return f"动作 {action} 失败（原因 {reason}，任务 {task_id}）：{summary or action}{tail}"
+
+    @staticmethod
+    def _compact_l2_data(data: Any, limit: int = 1200) -> str:
+        if data is None:
+            return ""
+        try:
+            text = json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        except (TypeError, ValueError):
+            return ""
+        if text in ("{}", "[]", "null"):
+            return ""
+        if len(text) > limit:
+            return text[: limit - 1] + "…"
+        return text
+
+    async def observe(self, radius: Any = 6) -> str:
+        """Read-only observation (L2 observe): status, inventory and nearby entities."""
+
+        try:
+            r = float(radius)
+        except (TypeError, ValueError):
+            return "拒绝：radius 必须是数字"
+        if not math.isfinite(r) or r <= 0 or r > 32:
+            return "拒绝：radius 必须在 0–32 之间"
+        client = self._l2_client()
+        if client is None:
+            return "当前执行后端不支持 L2 观察（需要 mcagent-body）"
+        try:
+            receipt = await client.l2_run("observe", {"radius": r}, timeout_ms=15000, timeout=20.0)
+        except PlayerClientTimeout:
+            return "观察超时，未拿到当前状态，请稍后再试"
+        except PlayerClientUnavailable as exc:
+            return f"观察失败：执行后端不可达（{exc}）"
+        except PlayerClientError as exc:
+            return f"观察失败：{exc}"
+        if not isinstance(receipt, dict) or receipt.get("ok") is not True:
+            reason = receipt.get("reason") if isinstance(receipt, dict) else None
+            return f"观察失败：{reason or 'unknown_error'}"
+        data = receipt.get("data") if isinstance(receipt.get("data"), dict) else {}
+        status = data.get("status") if isinstance(data.get("status"), dict) else {}
+        inventory = data.get("inventory") if isinstance(data.get("inventory"), dict) else {}
+        entities = data.get("entities") if isinstance(data.get("entities"), list) else []
+        lines = [format_status(status), format_inventory(inventory)]
+        lines.append(f"附近实体（半径 {r:g} 格）：{len(entities)} 个")
+        for ent in entities[:12]:
+            if not isinstance(ent, dict):
+                continue
+            ent_name = str(ent.get("name") or "unknown")
+            dist = ent.get("distance")
+            health = ent.get("health")
+            tail = ""
+            if isinstance(health, (int, float)) and not isinstance(health, bool):
+                tail = f"（生命 {health}）"
+            lines.append(f"- {ent_name} 距离 {dist if dist is not None else '未知'} 格{tail}")
+        if len(entities) > 12:
+            lines.append(f"…共 {len(entities)} 个，只列最近 12 个")
+        self._audit({"kind": "character.observe", "radius": r, "entities": len(entities)})
+        return "\n".join(lines)

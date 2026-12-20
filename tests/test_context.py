@@ -75,6 +75,8 @@ def test_embodiment_note_only_when_enabled():
     assert "超时后不要重发" in on
     assert "未授权或缺少条件会被拒绝" in on
     assert "主动下线" in on and "叫醒上线" in on
+    assert "mc_actions" in on and "mc_do" in on and "mc_observe" in on and "mc_task" in on
+    assert "不填逐块坐标" in on
     # Stage 2: the context note no longer enumerates tool names or repeats their schemas;
     # actions live in the tool description itself.
     for stale in (
