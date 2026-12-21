@@ -73,11 +73,22 @@ def test_task_states_pause_unknown_and_persistence(tmp_path):
     assert mgr2.start("t2", skill_version="walk@1").ok
     assert mgr2.pause("t2", "monster nearby").ok
     assert mgr2.get("t2")["status"] == "paused"
-    # second world-changing task still rejected while paused
-    assert not submit(mgr2, "t3", "walk").ok
-    assert mgr2.resume("t2", allowed=True).ok
-    assert mgr2.get("t2")["status"] == "running"
-    assert not mgr2.resume("t2", allowed=False).ok
+    # paused 不占根任务槽：暂停期间可以提交新任务，暂停的任务仍留在表里
+    assert mgr2.active_task() is None
+    assert submit(mgr2, "t3", "place torch").ok
+    assert mgr2.active_task()["task_id"] == "t3"
+    # 旧的 paused 任务仍可查询与叫停
+    assert mgr2.get("t2")["status"] == "paused"
+    assert mgr2.stop("t2").ok
+    assert mgr2.get("t2")["status"] == "stopped"
+    assert mgr2.stop("t3").ok
+    # 槽位空闲后暂停/继续照常工作
+    assert submit(mgr2, "t4", "walk").ok
+    assert mgr2.start("t4", skill_version="walk@1").ok
+    assert mgr2.pause("t4", "monster nearby").ok
+    assert mgr2.resume("t4", allowed=True).ok
+    assert mgr2.get("t4")["status"] == "running"
+    assert not mgr2.resume("t4", allowed=False).ok
     st2.close()
 
 

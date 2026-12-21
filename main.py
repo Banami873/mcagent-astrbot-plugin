@@ -1730,9 +1730,13 @@ class MCAgentPlugin(Star):
         """对你自己在游戏里的 MC 角色执行一个基本动作，或提交一个已注册任务（先用 mc_actions 查看可用的动作/任务与参数）。
 
         action 填基本动作名（go_to / dig_block / place_block / open / take / put / craft / equip / eat / close / observe）
-        或已注册任务名（如 woodcut.gather）。params 是参数 JSON 对象，无参数可省略或 {}。
+        或已注册任务名（如 woodcut.gather / terrain.flatten / build.structure / craft.item）。params 是参数 JSON 对象，无参数可省略或 {}。
         go_to 可用 x/y/z 坐标或 place（已登记地点名）；写方块、打开容器、用工作台必须落在已登记授权区域内，越界会被拒绝；
-        任务只填区域、地点、物品、数量等语义参数，禁止逐块坐标清单。一次只能做一个改变世界的动作；
+        terrain.flatten 还可用 option（auto/gravel/sponge/hand，缺省 auto）指定排水填坑方案，dry_run=true 只勘察并返回备货报价（不动方块）；
+        缺料或方案不适用时任务会停下，用 mc_task(action=status) 能看到备货报价和缺口：把报价告诉用户让其备料，或用 option 换方案后重新提交。
+        任务只填区域、地点、物品、数量、尺寸等语义参数（例如 terrain.flatten 填 region 与可选 height/fill，
+        build.structure 填 region、shape、width/height/length 与可选 material/anchor，craft.item 填 item 与可选 count/region），
+        禁止逐块坐标清单。一次只能做一个改变世界的动作；
         超时或结果未知时不要重发，先用 mc_observe 或 mc_task(action=status) 核对；做不到时如实说明原因。
 
         Args:
@@ -1757,11 +1761,12 @@ class MCAgentPlugin(Star):
             return _clean(f"动作执行失败：{sanitize_text(str(exc), 120)}")
 
     @filter.llm_tool(name="mc_observe")
-    async def mc_observe(self, event: AstrMessageEvent, radius: float = 6.0) -> str:
-        """观察你自己的 MC 角色当前状态、背包与附近实体（只读；不移动、不挖、不放）。
+    async def mc_observe(self, event: AstrMessageEvent, radius: float = 6.0, block: str = "") -> str:
+        """观察你自己的 MC 角色：状态、背包、脚边与周围可见方块、附近地标和可见实体（只读；不移动、不挖、不放）。
 
         Args:
-            radius(number): 附近实体观察半径（0–32 格，默认 6）
+            radius(number): 观察半径（0–32 格，默认 6），决定可见方块与实体的范围
+            block(string): 可选，只看某一种方块（方块名，如 oak_log）；留空看全部
         """
         actor, err = self._authorize_tool(event)
         if actor is None:
@@ -1773,8 +1778,14 @@ class MCAgentPlugin(Star):
             return err
         if value is None or value <= 0 or value > 32:
             return "拒绝：radius 必须在 0–32 之间"
+        block_name, err = _tool_str_arg({"block": block}, "block", required=False, default="")
+        if err:
+            return err
+        block_name = (block_name or "").strip().lower()
+        if block_name and not re.fullmatch(r"[a-z0-9_]{1,64}", block_name):
+            return "拒绝：block 必须是方块名（如 oak_log）"
         try:
-            return _clean(await self.skills.observe(value))
+            return _clean(await self.skills.observe(value, block=block_name or None))
         except Exception as exc:  # noqa: BLE001
             return _clean(f"观察失败：{sanitize_text(str(exc), 120)}")
 
@@ -1782,8 +1793,10 @@ class MCAgentPlugin(Star):
     async def mc_task(self, event: AstrMessageEvent, action: str = "status", task_id: str = "") -> str:
         """查看或取消任务（任务由 mc_do 提交；也可查看基本动作的运行状态）。
 
+        status 会显示任务状态、原因和结果摘要；缺料或勘察类任务会带备货报价（各方案物料、缺口、推荐方案）。
+
         Args:
-            action(string): status（默认，查看当前/最近任务的状态与原因）/ cancel（叫停任务）
+            action(string): status（默认，查看当前/最近任务的状态、原因、结果与备货报价）/ cancel（叫停任务）
             task_id(string): 可选任务编号；留空表示当前或最近的任务
         """
         actor, err = self._authorize_tool(event)

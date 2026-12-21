@@ -194,6 +194,130 @@ def format_inventory(data: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+# observe 文本的硬上限（HIGH-LEVEL-TOOLS-PLAN 第 4 节）：任意输入不超过 22 行、1200 字符。
+OBSERVE_MAX_CHARS = 1200
+OBSERVE_MAX_LINES = 22
+OBSERVE_MAX_BLOCKS = 8
+OBSERVE_MAX_ENTITIES = 8
+OBSERVE_MAX_ITEMS = 12
+OBSERVE_BLOCK_NAME_RE = re.compile(r"^[a-z0-9_]{1,64}$")
+LANDMARK_LABELS = {
+    "tree": "树",
+    "iron_ore": "铁矿",
+    "coal_ore": "煤矿",
+    "water": "水",
+    "crafting_table": "工作台",
+    "furnace": "熔炉",
+    "bed": "床",
+    "chest": "箱子",
+}
+
+
+def format_observe_inventory(data: dict[str, Any], max_kinds: int = OBSERVE_MAX_ITEMS) -> list[str]:
+    """Compact inventory lines for the observe text: one summary line plus up to ``max_kinds`` kinds."""
+
+    if not isinstance(data, dict):
+        return ["背包信息不可用"]
+    raw_items = data.get("items") if isinstance(data.get("items"), list) else []
+    items = [entry for entry in raw_items if isinstance(entry, dict)]
+
+    def _label(entry: Any) -> str:
+        if not isinstance(entry, dict):
+            return "无"
+        return f"{entry.get('name')} ×{entry.get('count')}"
+
+    total = data.get("total_count")
+    if total is None:
+        total = sum(int(entry.get("count") or 0) for entry in items)
+    held = data.get("held_item")
+    held_text = _label(held) + (f"（快捷栏槽 {data.get('held_slot')}）" if data.get("held_slot") is not None else "")
+    equip = data.get("equipment") if isinstance(data.get("equipment"), dict) else {}
+    lines = [
+        f"背包共 {total} 件物品；主手：{held_text}；装备：头 {_label(equip.get('head'))} / 胸 {_label(equip.get('torso'))}"
+        f" / 腿 {_label(equip.get('legs'))} / 脚 {_label(equip.get('feet'))} / 副手 {_label(equip.get('offhand'))}"
+    ]
+    if items:
+        shown = items[:max_kinds]
+        parts = [f"{entry.get('name')} ×{entry.get('count')}" for entry in shown]
+        tail = f"…共 {len(items)} 种" if len(items) > max_kinds else ""
+        lines.append("物品：" + "、".join(parts) + tail)
+    else:
+        lines.append("物品：空")
+    return lines
+
+
+def clamp_observe_text(
+    lines: list[str], max_lines: int = OBSERVE_MAX_LINES, max_chars: int = OBSERVE_MAX_CHARS
+) -> str:
+    """Hard caps for the observe text: at most ``max_lines`` lines and ``max_chars`` characters."""
+
+    rows: list[str] = []
+    for chunk in lines:
+        rows.extend(str(chunk).split("\n"))
+    if len(rows) > max_lines:
+        rows = rows[: max_lines - 1] + ["…（内容超出行数上限，已截断）"]
+    text = "\n".join(rows)
+    if len(text) > max_chars:
+        text = text[: max_chars - 1] + "…"
+    return text
+
+
+TASK_RESULT_MAX_CHARS = 900
+
+
+def format_task_result_data(data: Any, reason: str = "") -> str:
+    """把侧车任务结果里的结构化数据（勘察摘要、备货报价、缺口）转成给 LLM 的紧凑文本。"""
+
+    if not isinstance(data, dict) or not data:
+        return ""
+    lines: list[str] = []
+    water = data.get("water") if isinstance(data.get("water"), dict) else None
+    if data.get("dry_run") is True:
+        head = (
+            f"勘察（未施工）：基准面 y={data.get('walking_y')}，待挖 {data.get('cut_cells')} 格，"
+            f"待填 {data.get('fill_cells')} 格"
+        )
+        if water:
+            head += f"，水格 {water.get('total', 0)}（最深 {water.get('max_depth', 0)} 格）"
+        lines.append(head)
+    missing = data.get("missing")
+    if isinstance(missing, list) and missing:
+        parts: list[str] = []
+        for item in missing:
+            if not isinstance(item, dict):
+                continue
+            parts.append(f"{item.get('item')} 缺 {item.get('shortfall')}（有 {item.get('have')}，需 {item.get('need')}）")
+        if parts:
+            lines.append("缺口：" + "、".join(parts))
+    quote_text = data.get("quote_text")
+    if isinstance(quote_text, str) and quote_text.strip():
+        lines.append("备货报价：\n" + quote_text.strip())
+    recommended = data.get("recommended")
+    closest = data.get("closest")
+    if recommended or closest:
+        lines.append(f"推荐方案：{recommended or '无（都缺料）'}；缺口最少：{closest or '无'}")
+    note = data.get("note")
+    if isinstance(note, str) and note.strip():
+        lines.append(f"说明：{note.strip()}")
+    if reason in ("missing_materials", "option_not_applicable", "invalid_option"):
+        lines.append("可按报价告知用户备料，或用 option 换方案后重新提交；dry_run=true 只勘察不施工。")
+    if data.get("dry_run") is not True and any(k in data for k in ("cut", "filled", "drained")):
+        parts = []
+        for key, label in (("cut", "挖"), ("filled", "填"), ("drained", "排水")):
+            if data.get(key) is not None:
+                parts.append(f"{label} {data.get(key)}")
+        if data.get("option"):
+            parts.append(f"方案 {data.get('option')}")
+        if data.get("wet_sponge"):
+            parts.append(f"湿海绵 {data.get('wet_sponge')}")
+        if parts:
+            lines.append("结果：" + "，".join(parts))
+    text = "\n".join(lines)
+    if len(text) > TASK_RESULT_MAX_CHARS:
+        text = text[: TASK_RESULT_MAX_CHARS - 1] + "…"
+    return text
+
+
 class CharacterSkills:
     """Thin skill facade over ``player_client`` + ``TaskManager``.
 
@@ -1154,18 +1278,50 @@ class CharacterSkills:
             if not isinstance(item, dict) or not item.get("name"):
                 continue
             params = item.get("params") if isinstance(item.get("params"), dict) else {}
-            ptext = "，".join(f"{k}:{v}" for k, v in params.items()) or "无"
+            ptext = "，".join(f"{k}:{self._param_hint(v)}" for k, v in params.items()) or "无"
             lines.append(f"- {item['name']}（{item.get('title') or '未命名'}）参数：{ptext}")
         if len(tasks) > 20:
             lines.append(f"…共 {len(tasks)} 个，请按名称选择")
+        lines.append("参数带（可选）可省略；enum 只能取列出的值。用 mc_do(action=任务名, params={...}) 提交，结果与缺料报价用 mc_task(action=status) 查看。")
         return "\n".join(lines)
 
+    @staticmethod
+    def _param_hint(kind: Any) -> str:
+        """把侧车参数类型描述转成 LLM 好读的短提示（保留 region:region_id 这类原名）。"""
+
+        text = str(kind or "").strip()
+        optional = text.endswith("?")
+        if optional:
+            text = text[:-1]
+        if text.startswith("enum:"):
+            text = "可选 " + "/".join(part for part in text[5:].split("|") if part)
+        elif text == "bool":
+            text = "true/false"
+        return f"{text}（可选）" if optional else text
+
+    @staticmethod
+    def _scope_summary(scope: dict[str, Any] | None) -> dict[str, Any] | None:
+        if not isinstance(scope, dict) or not scope:
+            return None
+        summary: dict[str, Any] = {}
+        regions = scope.get("regions")
+        if isinstance(regions, list):
+            summary["regions"] = [str(r.get("id")) for r in regions if isinstance(r, dict)]
+        places = scope.get("places")
+        if isinstance(places, list):
+            summary["places"] = [str(p.get("id")) for p in places if isinstance(p, dict)]
+        return summary or None
+
     def _resolve_task_scope(
-        self, payload: dict[str, Any], place_list: list[dict[str, Any]] | None = None
+        self,
+        payload: dict[str, Any],
+        place_list: list[dict[str, Any]] | None = None,
+        task: str | None = None,
     ) -> tuple[dict[str, Any] | None, str | None]:
-        """把语义参数中的 region/place ID 解析为只含被申请项的授权范围。"""
+        """把语义参数中的 region/place（以及 build.structure 的 place 型 anchor）解析为只含被申请项的授权范围。"""
         pc = getattr(self.config, "player_client", None)
         scope: dict[str, Any] = {}
+        region_bounds: tuple[float, float, float, float, float, float] | None = None
         if "region" in payload:
             region = payload.get("region")
             if not isinstance(region, str) or not region.strip():
@@ -1180,22 +1336,52 @@ class CharacterSkills:
                 "min": dict(found["min"]),
                 "max": dict(found["max"]),
             }]
-        if "place" in payload:
-            place = payload.get("place")
-            if not isinstance(place, str) or not place.strip():
-                return None, "拒绝：place 必须是登记地点 ID"
+            try:
+                region_bounds = (
+                    float(found["min"]["x"]), float(found["min"]["y"]), float(found["min"]["z"]),
+                    float(found["max"]["x"]), float(found["max"]["y"]), float(found["max"]["z"]),
+                )
+            except (KeyError, TypeError, ValueError):
+                region_bounds = None
+
+        def _resolve_place(raw_place: Any, label: str) -> tuple[dict[str, Any] | None, str | None]:
+            if not isinstance(raw_place, str) or not raw_place.strip():
+                return None, f"拒绝：{label} 必须是登记地点 ID"
             places = list(place_list) if place_list is not None else list(getattr(pc, "places", []) or [])
-            found = next((p for p in places if str(p.get("name")) == place), None)
+            found = next((p for p in places if str(p.get("name")) == raw_place), None)
             if found is None:
                 available = "、".join(str(p.get("name")) for p in places) or "无"
-                return None, f"拒绝：未登记地点 {place}；已登记地点：{available}"
-            scope["places"] = [{
+                return None, f"拒绝：未登记地点 {raw_place}；已登记地点：{available}"
+            return {
                 "id": str(found["name"]),
                 "x": found["x"],
                 "y": found["y"],
                 "z": found["z"],
                 "range": max(1, int(found.get("range", 2))),
-            }]
+            }, None
+
+        if "place" in payload:
+            entry, err = _resolve_place(payload.get("place"), "place")
+            if err:
+                return None, err
+            scope["places"] = [entry]
+        elif task == "build.structure" and "anchor" in payload:
+            anchor = payload.get("anchor")
+            if not isinstance(anchor, str) or not anchor.strip():
+                return None, "拒绝：anchor 必须是 center / corner 或登记地点 ID"
+            if anchor not in ("center", "corner"):
+                entry, err = _resolve_place(anchor, "anchor")
+                if err:
+                    return None, err
+                if region_bounds is not None:
+                    px, py, pz = float(entry["x"]), float(entry["y"]), float(entry["z"])
+                    if not (
+                        region_bounds[0] <= px <= region_bounds[3]
+                        and region_bounds[1] <= py <= region_bounds[4]
+                        and region_bounds[2] <= pz <= region_bounds[5]
+                    ):
+                        return None, f"拒绝：锚点地点 {anchor} 不在区域 {payload.get('region')} 内"
+                scope["places"] = [entry]
         return (scope or None), None
 
     async def submit_task(
@@ -1221,8 +1407,12 @@ class CharacterSkills:
             return "拒绝：params 不能序列化为 JSON"
         if len(canonical) > 2000:
             return "拒绝：params 过大"
-        place_list = await self.all_places() if "place" in payload else None
-        scope, scope_error = self._resolve_task_scope(payload, place_list=place_list)
+        anchor = payload.get("anchor")
+        need_places = "place" in payload or (
+            isinstance(anchor, str) and anchor.strip() not in ("", "center", "corner")
+        )
+        place_list = await self.all_places() if need_places else None
+        scope, scope_error = self._resolve_task_scope(payload, place_list=place_list, task=name)
         if scope_error:
             return scope_error
         tid = str(task_id or f"char-task-{uuid.uuid4().hex[:8]}").strip()
@@ -1259,7 +1449,14 @@ class CharacterSkills:
         if not attached.ok:
             self.tasks.fail(tid, attached.message or "绑定运行失败")
             return f"拒绝：{attached.message}"
-        self._audit({"kind": "character.task.started", "task_id": tid, "run_id": tid, "task": name})
+        self._audit({
+            "kind": "character.task.started",
+            "task_id": tid,
+            "run_id": tid,
+            "task": name,
+            "params": canonical[:200],
+            "scope": self._scope_summary(scope),
+        })
         try:
             result = await client.task_run(run_id=tid, task=name, params=payload, scope=scope)
         except PlayerClientTimeout:
@@ -1277,11 +1474,45 @@ class CharacterSkills:
         if isinstance(result, dict) and result.get("ok") is True:
             run_status = str(result.get("status") or "running")
             self.tasks.set_run_status(tid, run_status)
-            self._audit({"kind": "character.task.accepted", "task_id": tid, "run_id": tid, "task": name})
-            return f"已提交任务 {name}（任务 {tid}，运行 {tid}）；用 task_status 查看进度，task_cancel 取消"
+            self._audit({
+                "kind": "character.task.accepted",
+                "task_id": tid,
+                "run_id": tid,
+                "task": name,
+                "params": canonical[:200],
+                "scope": self._scope_summary(scope),
+            })
+            if payload.get("dry_run") is True:
+                # 勘察类任务（dry_run）只读且通常瞬间结束：短暂等结果，把备货报价直接返回给 LLM。
+                if await self._wait_run_finished(client, tid):
+                    return await self.task_status(tid)
+                return f"已提交勘察任务 {name}（任务 {tid}）；用 mc_task(action=status) 查看备货报价"
+            return (
+                f"已提交任务 {name}（任务 {tid}，运行 {tid}）；用 task_status 查看进度与结果"
+                "（缺料或方案不适用会停下并给出备货报价），task_cancel 取消"
+            )
         self.tasks.apply_run_result(tid, status="failed", reason="侧车未受理")
         self._audit({"kind": "character.task.failed", "task_id": tid, "reason": "not_accepted"})
         return f"任务提交失败：侧车未受理 {name}"
+
+    async def _wait_run_finished(self, client: Any, run_id: str, timeout: float = 2.0, interval: float = 0.1) -> bool:
+        """轮询后端运行状态，直到该运行结束或超时；用于 dry_run 勘察把报价即时带回。"""
+
+        deadline = time.monotonic() + max(0.0, timeout)
+        while True:
+            try:
+                data = await client.task_status()
+            except PlayerClientError:
+                return False
+            runs = data.get("runs") if isinstance(data, dict) else None
+            run = None
+            if isinstance(runs, list):
+                run = next((r for r in runs if isinstance(r, dict) and r.get("run_id") == run_id), None)
+            if run is not None and run.get("state") == "finished":
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            await asyncio.sleep(interval)
 
     async def _task_unknown(self, task_id: str, reason: str) -> str:
         task = self.tasks.get(task_id)
@@ -1303,6 +1534,7 @@ class CharacterSkills:
                 return "当前没有任务记录"
         tid = task["task_id"]
         notes: list[str] = []
+        result_text = ""
         run_id = str(task.get("run_id") or "")
         if run_id:
             client = self._task_client()
@@ -1317,24 +1549,38 @@ class CharacterSkills:
                         run = next((r for r in runs if isinstance(r, dict) and r.get("run_id") == run_id), None)
                     if run is None:
                         notes.append("后端未找到该运行（可能已重启），不自动重发；请核对实际状态")
-                    elif task["status"] in ACTIVE_STATUSES:
-                        if run.get("state") == "finished" and run.get("result_status"):
-                            applied = self.tasks.apply_run_result(
-                                tid, status=str(run.get("result_status")), reason=str(run.get("cancelled") or "")
-                            )
-                            if not applied.ok:
-                                notes.append(f"状态回写未生效：{applied.message}")
-                            self._audit(
-                                {
-                                    "kind": "character.task.finished",
-                                    "task_id": tid,
-                                    "run_id": run_id,
-                                    "status": run.get("result_status"),
-                                }
-                            )
-                        else:
-                            self.tasks.set_run_status(tid, str(run.get("state") or "running"))
-                    task = self.tasks.get(tid) or task
+                    else:
+                        run_reason = str(run.get("result_reason") or run.get("cancelled") or "")
+                        if task["status"] in ACTIVE_STATUSES:
+                            if run.get("state") == "finished" and run.get("result_status"):
+                                # 已回写过的结果（例如 blocked → paused）不再重复回写，避免再次查询把 paused 改成 failed
+                                synced = (
+                                    task["status"] != "running"
+                                    and str(task.get("run_status") or "") == str(run.get("result_status"))
+                                )
+                                if not synced:
+                                    applied = self.tasks.apply_run_result(
+                                        tid,
+                                        status=str(run.get("result_status")),
+                                        reason=run_reason,
+                                    )
+                                    if not applied.ok:
+                                        notes.append(f"状态回写未生效：{applied.message}")
+                                    self._audit(
+                                        {
+                                            "kind": "character.task.finished",
+                                            "task_id": tid,
+                                            "run_id": run_id,
+                                            "task": task.get("task_name"),
+                                            "status": run.get("result_status"),
+                                            "reason": run_reason,
+                                            "progress": run.get("progress"),
+                                        }
+                                    )
+                            else:
+                                self.tasks.set_run_status(tid, str(run.get("state") or "running"))
+                        result_text = format_task_result_data(run.get("result_data"), run_reason)
+                        task = self.tasks.get(tid) or task
                 except PlayerClientError as exc:
                     notes.append(f"后端状态查询失败：{exc}")
         parts = [f"任务 {tid}：状态 {task['status']}"]
@@ -1349,6 +1595,8 @@ class CharacterSkills:
         if task.get("last_verified_step"):
             parts.append(f"步骤 {task['last_verified_step']}")
         text = "；".join(parts)
+        if result_text:
+            text += "\n" + result_text
         if notes:
             text += "\n" + "；".join(notes)
         return text
@@ -1567,7 +1815,7 @@ class CharacterSkills:
             available = "、".join(names) or "无"
             return f"拒绝：未知基本动作 {name}（可用动作：{available}）；任务名带点，如 woodcut.gather"
         if name == "observe":
-            return await self.observe(payload.get("radius", 6))
+            return await self.observe(payload.get("radius", 6), payload.get("block"))
         status = await self._read_status()
         if status is None or connection_state(status) != "connected":
             return "角色当前不在线，未执行动作"
@@ -1716,8 +1964,8 @@ class CharacterSkills:
             return text[: limit - 1] + "…"
         return text
 
-    async def observe(self, radius: Any = 6) -> str:
-        """Read-only observation (L2 observe): status, inventory and nearby entities."""
+    async def observe(self, radius: Any = 6, block: Any = None) -> str:
+        """Read-only observation (L2 observe): status, inventory, nearby blocks/landmarks and entities."""
 
         try:
             r = float(radius)
@@ -1725,11 +1973,21 @@ class CharacterSkills:
             return "拒绝：radius 必须是数字"
         if not math.isfinite(r) or r <= 0 or r > 32:
             return "拒绝：radius 必须在 0–32 之间"
+        filter_name = ""
+        if block is not None and not isinstance(block, bool) and str(block).strip() != "":
+            if not isinstance(block, str):
+                return "拒绝：block 必须是方块名（如 oak_log）"
+            filter_name = block.strip().lower()
+            if not OBSERVE_BLOCK_NAME_RE.match(filter_name):
+                return "拒绝：block 必须是方块名（如 oak_log）"
         client = self._l2_client()
         if client is None:
             return "当前执行后端不支持 L2 观察（需要 mcagent-body）"
+        payload: dict[str, Any] = {"radius": r}
+        if filter_name:
+            payload["block"] = filter_name
         try:
-            receipt = await client.l2_run("observe", {"radius": r}, timeout_ms=15000, timeout=20.0)
+            receipt = await client.l2_run("observe", payload, timeout_ms=15000, timeout=20.0)
         except PlayerClientTimeout:
             return "观察超时，未拿到当前状态，请稍后再试"
         except PlayerClientUnavailable as exc:
@@ -1743,19 +2001,64 @@ class CharacterSkills:
         status = data.get("status") if isinstance(data.get("status"), dict) else {}
         inventory = data.get("inventory") if isinstance(data.get("inventory"), dict) else {}
         entities = data.get("entities") if isinstance(data.get("entities"), list) else []
-        lines = [format_status(status), format_inventory(inventory)]
+        near = data.get("near") if isinstance(data.get("near"), dict) else None
+        visible_blocks = data.get("visible_blocks") if isinstance(data.get("visible_blocks"), list) else None
+        raw_kinds = data.get("visible_kinds")
+        visible_kinds = raw_kinds if isinstance(raw_kinds, int) and not isinstance(raw_kinds, bool) else None
+        landmarks = data.get("landmarks") if isinstance(data.get("landmarks"), list) else None
+        truncated = data.get("truncated") is True
+
+        lines: list[str] = [format_status(status)]
+        if near is not None:
+            lines.append(
+                f"脚边：下 {near.get('below', '未知')}，腿 {near.get('legs', '未知')}，头 {near.get('head', '未知')}"
+            )
+        if visible_blocks is not None:
+            kinds = visible_kinds if visible_kinds is not None else len(visible_blocks)
+            scope = f"半径 {r:g} 格" + (f"，只看 {filter_name}" if filter_name else "")
+            title = f"可见方块（{scope}，共 {kinds} 种）："
+            entries = []
+            for entry in visible_blocks[:OBSERVE_MAX_BLOCKS]:
+                if not isinstance(entry, dict):
+                    continue
+                nearest = entry.get("nearest")
+                entries.append(
+                    f"{entry.get('name', 'unknown')} ×{entry.get('count', 0)}"
+                    f"（最近 {nearest if nearest is not None else '未知'} 格）"
+                )
+            if entries:
+                more = f"…共 {kinds} 种" if kinds > len(entries) else ""
+                lines.append(title + "；".join(entries) + more)
+            else:
+                lines.append(title + "未看到")
+        if landmarks is not None:
+            labels = [LANDMARK_LABELS.get(str(item), str(item)) for item in landmarks]
+            lines.append("附近地标（32 格内）：" + ("、".join(labels) if labels else "未看到"))
+        lines.extend(format_observe_inventory(inventory))
         lines.append(f"附近实体（半径 {r:g} 格）：{len(entities)} 个")
-        for ent in entities[:12]:
-            if not isinstance(ent, dict):
-                continue
-            ent_name = str(ent.get("name") or "unknown")
-            dist = ent.get("distance")
-            health = ent.get("health")
-            tail = ""
-            if isinstance(health, (int, float)) and not isinstance(health, bool):
-                tail = f"（生命 {health}）"
-            lines.append(f"- {ent_name} 距离 {dist if dist is not None else '未知'} 格{tail}")
-        if len(entities) > 12:
-            lines.append(f"…共 {len(entities)} 个，只列最近 12 个")
-        self._audit({"kind": "character.observe", "radius": r, "entities": len(entities)})
-        return "\n".join(lines)
+        if entities:
+            parts = []
+            for ent in entities[:OBSERVE_MAX_ENTITIES]:
+                if not isinstance(ent, dict):
+                    continue
+                ent_name = str(ent.get("name") or "unknown")
+                dist = ent.get("distance")
+                health = ent.get("health")
+                tail = ""
+                if isinstance(health, (int, float)) and not isinstance(health, bool):
+                    tail = f"（生命 {health}）"
+                parts.append(f"{ent_name} 距离 {dist if dist is not None else '未知'} 格{tail}")
+            if parts:
+                more = f"…共 {len(entities)} 个" if len(entities) > OBSERVE_MAX_ENTITIES else ""
+                lines.append("- " + "；".join(parts) + more)
+        if truncated:
+            lines.append("（部分内容超出上限，已截断）")
+        block_kinds = visible_kinds if visible_kinds is not None else len(visible_blocks or [])
+        self._audit({
+            "kind": "character.observe",
+            "radius": r,
+            "entities": len(entities),
+            "block_kinds": block_kinds,
+            "truncated": truncated,
+        })
+        return clamp_observe_text(lines)

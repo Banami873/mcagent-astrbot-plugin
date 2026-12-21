@@ -177,8 +177,8 @@ class FakeSkills:
         self.calls.append(("run_do", action, params, requester))
         return f"已执行动作 {action}"
 
-    async def observe(self, radius=6):
-        self.calls.append(("observe", radius))
+    async def observe(self, radius=6, block=None):
+        self.calls.append(("observe", radius, block))
         return "观察结果：在线"
 
 
@@ -293,8 +293,9 @@ def test_core_tools_are_registered_with_compact_schemas():
     assert do_props["params"]["type"] == "object"
 
     observe_props = llm_tools.get_func("mc_observe").parameters["properties"]
-    assert set(observe_props) == {"radius"}
+    assert set(observe_props) == {"radius", "block"}
     assert observe_props["radius"]["type"] == "number"
+    assert observe_props["block"]["type"] == "string"
 
     task_props = llm_tools.get_func("mc_task").parameters["properties"]
     assert set(task_props) == {"action", "task_id"}
@@ -739,13 +740,18 @@ def test_mc_observe_validates_radius_and_dispatches():
     event = FakeEvent()
 
     assert asyncio.run(plugin.mc_observe(event)) == "观察结果：在线"
-    assert skills.calls[-1] == ("observe", 6.0)
+    assert skills.calls[-1] == ("observe", 6.0, None)
     assert asyncio.run(plugin.mc_observe(event, radius=10)) == "观察结果：在线"
-    assert skills.calls[-1] == ("observe", 10.0)
+    assert skills.calls[-1] == ("observe", 10.0, None)
+    assert asyncio.run(plugin.mc_observe(event, radius=10, block="Oak_Log")) == "观察结果：在线"
+    assert skills.calls[-1] == ("observe", 10.0, "oak_log")
     assert "0–32" in asyncio.run(plugin.mc_observe(event, radius=0))
     assert "0–32" in asyncio.run(plugin.mc_observe(event, radius=33))
     assert "必须是数字" in asyncio.run(plugin.mc_observe(event, radius="far"))
-    assert len(skills.calls) == 2
+    assert "方块名" in asyncio.run(plugin.mc_observe(event, block="oak log!"))
+    assert "方块名" in asyncio.run(plugin.mc_observe(event, block="x" * 65))
+    assert "必须是字符串" in asyncio.run(plugin.mc_observe(event, block=["oak_log"]))
+    assert len(skills.calls) == 3
 
 
 def test_mc_task_status_and_cancel_dispatch():

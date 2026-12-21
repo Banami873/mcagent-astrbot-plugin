@@ -479,6 +479,20 @@ def test_go_stuck_pauses_and_explains(env):
     assert "卡住" in task["reason"]
 
 
+def test_paused_task_does_not_block_new_submission(env):
+    env.client.move_result = {"result": "stuck", "replans": 2, "elapsed_ms": 15000}
+    out = run(env.skills.go(20.5, 125, 5.5, task_id="t-stuck"))
+    assert "已暂停" in out and env.mgr.get("t-stuck")["status"] == "paused"
+    # paused 不占根任务槽：可以提交新任务；旧的 paused 任务仍在表里，可查可停
+    out = run(env.skills.submit_task("woodcut.gather", {"region": "yard"}, task_id="t-new"))
+    assert "已提交任务 woodcut.gather" in out
+    assert env.mgr.get("t-new")["status"] == "running"
+    assert env.mgr.get("t-stuck")["status"] == "paused"
+    assert "t-stuck" in run(env.skills.task_status("t-stuck"))
+    assert env.skills.stop("t-stuck").startswith("已叫停任务 t-stuck")
+    assert env.mgr.get("t-stuck")["status"] == "stopped"
+
+
 def test_go_death_fails_task_and_mentions_respawn_check(env):
     env.client.move_result = {"result": "died", "elapsed_ms": 5000}
     out = run(env.skills.go(20.5, 111, 5.5, task_id="t-died"))
@@ -1209,6 +1223,128 @@ def test_run_do_go_to_timeout_receipt_uses_position_verification(env):
     assert _only_new_task(env, before)["status"] == "failed"
 
 
+def _observe_payload(**data):
+    base = {
+        "status": connected_status(1.0, 64.0, 2.0),
+        "inventory": {"items": [], "total_count": 0, "held_item": None, "held_slot": 0, "equipment": {}},
+        "entities": [],
+    }
+    base.update(data)
+    return {
+        "ok": True, "action": "observe", "status": "succeeded", "summary": "观察到 0 个附近实体",
+        "reason": None, "at": 1, "data": base,
+    }
+
+
+def test_observe_renders_near_blocks_landmarks_and_block_filter(env):
+    env.client.l2_run_result = _observe_payload(
+        near={"below": "grass_block", "legs": "air", "head": "air"},
+        visible_blocks=[
+            {"name": "oak_log", "count": 2, "nearest": 2.6},
+            {"name": "stone", "count": 12, "nearest": 0.9},
+        ],
+        visible_kinds=2,
+        landmarks=["tree", "water", "crafting_table"],
+        entities=[{"name": "cow", "distance": 3.5, "health": 10}],
+        truncated=False,
+    )
+    out = run(env.skills.observe(6))
+    assert "脚边：下 grass_block，腿 air，头 air" in out
+    assert "可见方块（半径 6 格，共 2 种）：oak_log ×2（最近 2.6 格）；stone ×12（最近 0.9 格）" in out
+    assert "附近地标（32 格内）：树、水、工作台" in out
+    assert "- cow 距离 3.5 格（生命 10）" in out
+    assert len(out.splitlines()) <= 22
+    audit = env.audit.records[-1]
+    assert audit["kind"] == "character.observe" and audit["block_kinds"] == 2 and audit["truncated"] is False
+
+    out = run(env.skills.observe(8, block="Oak_Log"))
+    call = [c for c in env.client.calls if c[0] == "l2_run"][-1]
+    assert call == ("l2_run", "observe", {"radius": 8.0, "block": "oak_log"}, None, 15000)
+    assert "只看 oak_log" in out
+    for bad in ("oak log", "x" * 65, 123, ["oak_log"]):
+        assert "拒绝" in run(env.skills.observe(6, block=bad))
+
+
+def test_observe_limits_blocks_items_entities_and_marks_truncated(env):
+    blocks = [{"name": f"block_{i}", "count": i + 1, "nearest": float(i)} for i in range(16)]
+    items = [{"name": f"item_{i}", "count": i + 1, "slot": 9 + i} for i in range(20)]
+    env.client.l2_run_result = _observe_payload(
+        near={"below": "stone", "legs": "air", "head": "air"},
+        visible_blocks=blocks,
+        visible_kinds=16,
+        landmarks=["tree"],
+        entities=[{"name": f"mob_{i}", "distance": float(i + 1)} for i in range(20)],
+        inventory={
+            "items": items, "total_count": 210,
+            "held_item": {"name": "item_0", "count": 1}, "held_slot": 0, "equipment": {},
+        },
+        truncated=True,
+    )
+    out = run(env.skills.observe(6))
+    lines = out.splitlines()
+    assert len(lines) <= 22 and len(out) <= 1200
+    assert "block_7 ×8" in out and "block_8 ×9" not in out
+    assert "…共 16 种" in out
+    assert "item_11 ×12" in out and "item_12 ×13" not in out
+    assert "…共 20 种" in out
+    assert "mob_7 距离 8.0 格" in out and "mob_8" not in out
+    assert "…共 20 个" in out
+    assert "部分内容超出上限" in out
+    audit = env.audit.records[-1]
+    assert audit["block_kinds"] == 16 and audit["truncated"] is True and audit["entities"] == 20
+
+
+def test_observe_text_char_budgets_for_empty_and_full_inventory(env):
+    env.client.l2_run_result = _observe_payload(
+        near={"below": "stone", "legs": "air", "head": "air"},
+        visible_blocks=[{"name": "stone", "count": 12, "nearest": 0.9}, {"name": "oak_log", "count": 2, "nearest": 2.6}],
+        visible_kinds=2,
+        landmarks=["tree", "water"],
+    )
+    empty = run(env.skills.observe(6))
+    assert len(empty) <= 500 and len(empty.splitlines()) <= 22
+
+    names = [
+        "cobblestone", "oak_planks", "oak_log", "stick", "coal", "torch",
+        "iron_pickaxe", "bread", "dirt", "gravel", "sand", "glass",
+    ]
+    items = [{"name": name, "count": 64, "slot": 9 + i} for i, name in enumerate(names)]
+    env.client.l2_run_result = _observe_payload(
+        near={"below": "stone", "legs": "air", "head": "air"},
+        visible_blocks=[{"name": "stone", "count": 12, "nearest": 0.9}],
+        visible_kinds=1,
+        landmarks=["tree"],
+        inventory={
+            "items": items, "total_count": 768,
+            "held_item": {"name": "iron_pickaxe", "count": 1}, "held_slot": 0,
+            "equipment": {"head": None, "torso": None, "legs": None, "feet": None, "offhand": None},
+        },
+        entities=[{"name": "cow", "distance": 4.0, "health": 10}],
+    )
+    full = run(env.skills.observe(6))
+    assert len(full) <= 700 and len(full.splitlines()) <= 22
+    assert "cobblestone ×64" in full and "glass ×64" in full
+    assert "…共" not in full
+
+
+def test_observe_text_clamped_for_pathological_input(env):
+    blocks = [{"name": "b" * 60, "count": 999, "nearest": 1.0} for _ in range(16)]
+    entities = [{"name": "e" * 60, "distance": 1.0, "health": 20} for _ in range(40)]
+    items = [{"name": "i" * 60, "count": 64, "slot": 9} for _ in range(40)]
+    env.client.l2_run_result = _observe_payload(
+        near={"below": "stone", "legs": "air", "head": "air"},
+        visible_blocks=blocks, visible_kinds=16, landmarks=["tree"],
+        entities=entities,
+        inventory={
+            "items": items, "total_count": 2560,
+            "held_item": {"name": "i" * 60, "count": 1}, "held_slot": 0, "equipment": {},
+        },
+        truncated=True,
+    )
+    out = run(env.skills.observe(6))
+    assert len(out) <= 1200 and len(out.splitlines()) <= 22
+
+
 def test_observe_formats_status_inventory_and_entities_without_root_task(env):
     env.client.l2_run_result = {
         "ok": True, "action": "observe", "status": "succeeded", "summary": "观察到 2 个附近实体",
@@ -1256,3 +1392,195 @@ def test_run_do_dispatches_registered_tasks_and_rejects_unknown_task(env):
     out = run(env.skills.run_do("mine.collect", {"region": "yard"}))
     assert "未注册或未启用的任务 mine.collect" in out and "woodcut.gather" in out
     assert len(env.mgr.list_tasks()) == before
+
+
+HOME_YARD_SCOPE = {
+    "regions": [
+        {"id": "home_yard", "min": {"x": -4.0, "y": 63.0, "z": -4.0}, "max": {"x": 4.0, "y": 67.0, "z": 4.0}},
+    ]
+}
+STATION_SCOPE = {"id": "station", "x": 3.0, "y": 64.0, "z": 4.0, "range": 2}
+
+
+def test_build_structure_anchor_resolves_place_scope_inside_region(env):
+    # 地点型 anchor：region 与 anchor 都进 scope，后端据此同时拿到区域与锚点
+    out = run(env.skills.submit_task(
+        "build.structure",
+        {"region": "home_yard", "anchor": "station", "shape": "wall", "width": 3, "height": 2, "length": 1},
+        task_id="bs1",
+        requester="u1",
+    ))
+    assert "已提交任务 build.structure" in out
+    call = [c for c in env.client.calls if c[0] == "task_run"][-1]
+    assert call[4] == {"regions": HOME_YARD_SCOPE["regions"], "places": [STATION_SCOPE]}
+
+    # 审计里 params 是规范化 JSON（键排序、无空格），scope 只留 id
+    params = '{"anchor":"station","height":2,"length":1,"region":"home_yard","shape":"wall","width":3}'
+    started = next(r for r in env.audit.records if r["kind"] == "character.task.started")
+    accepted = next(r for r in env.audit.records if r["kind"] == "character.task.accepted")
+    assert started["params"] == params
+    assert started["scope"] == {"regions": ["home_yard"], "places": ["station"]}
+    assert started["task"] == "build.structure" and started["task_id"] == "bs1"
+    assert accepted["params"] == params and accepted["scope"] == started["scope"]
+    assert accepted["run_id"] == "bs1"
+    assert env.skills.stop("bs1").startswith("已叫停任务 bs1")
+
+    # center/corner 是相对区域的位置，不额外申请地点授权
+    for anchor in ("center", "corner"):
+        tid = f"bs-{anchor}"
+        out = run(env.skills.submit_task(
+            "build.structure",
+            {"region": "home_yard", "anchor": anchor, "shape": "tower", "width": 2, "height": 3, "length": 2},
+            task_id=tid,
+        ))
+        assert "已提交任务 build.structure" in out
+        call = [c for c in env.client.calls if c[0] == "task_run"][-1]
+        assert call[4] == {"regions": HOME_YARD_SCOPE["regions"]}
+        assert env.skills.stop(tid).startswith(f"已叫停任务 {tid}")
+
+
+def test_build_structure_anchor_rejects_unregistered_bad_type_and_outside_region(env):
+    before = len(env.mgr.list_tasks())
+
+    out = run(env.skills.submit_task("build.structure", {"region": "home_yard", "anchor": "ghost"}, task_id="bs3"))
+    assert "未登记地点 ghost" in out and "station" in out
+    assert env.mgr.get("bs3") is None
+
+    out = run(env.skills.submit_task("build.structure", {"region": "home_yard", "anchor": 123}, task_id="bs4"))
+    assert "anchor 必须是 center / corner 或登记地点 ID" in out
+    assert env.mgr.get("bs4") is None
+
+    # station 在 home_yard 内、但在更小的 yard 之外
+    out = run(env.skills.submit_task("build.structure", {"region": "yard", "anchor": "station"}, task_id="bs5"))
+    assert "锚点地点 station 不在区域 yard 内" in out
+    assert env.mgr.get("bs5") is None
+
+    assert len(env.mgr.list_tasks()) == before
+    assert not [c for c in env.client.calls if c[0] == "task_run"]
+
+
+def test_task_status_audits_finished_with_reason_and_progress(env):
+    run(env.skills.submit_task("woodcut.gather", {"region": "home_yard", "count": 2}, task_id="ts1"))
+    env.client.task_status_result = {
+        "runs": [{
+            "run_id": "ts1", "state": "finished", "result_status": "succeeded",
+            "result_reason": None, "progress": {"done": 2, "total": 2},
+        }],
+        "active": None,
+        "suspended": [],
+    }
+    out = run(env.skills.task_status("ts1"))
+    assert "状态 completed" in out
+    rec = env.audit.records[-1]
+    assert rec["kind"] == "character.task.finished"
+    assert rec["task_id"] == "ts1" and rec["run_id"] == "ts1"
+    assert rec["task"] == "woodcut.gather"
+    assert rec["status"] == "succeeded" and rec["reason"] == ""
+    assert rec["progress"] == {"done": 2, "total": 2}
+
+    # 没有 result_reason 时，reason 取 cancelled 字段
+    run(env.skills.submit_task("terrain.flatten", {"region": "yard"}, task_id="ts2"))
+    env.client.task_status_result = {
+        "runs": [{
+            "run_id": "ts2", "state": "finished", "result_status": "cancelled",
+            "cancelled": "user_cancel", "progress": {"done": 0, "total": 4},
+        }],
+        "active": None,
+        "suspended": [],
+    }
+    out = run(env.skills.task_status("ts2"))
+    assert "状态 stopped" in out and "user_cancel" in out
+    rec = env.audit.records[-1]
+    assert rec["kind"] == "character.task.finished" and rec["task_id"] == "ts2"
+    assert rec["status"] == "cancelled" and rec["reason"] == "user_cancel"
+    assert rec["progress"] == {"done": 0, "total": 4}
+
+
+def test_task_catalog_renders_enum_and_optional_params(env):
+    env.client.task_catalog_result = {
+        "tasks": [{
+            "name": "terrain.flatten", "title": "整平",
+            "params": {
+                "region": "region_id", "height": "int?", "fill": "block_id?",
+                "option": "enum:auto|gravel|sponge|hand?", "dry_run": "bool?",
+            },
+        }]
+    }
+    text = run(env.skills.task_catalog())
+    assert "region:region_id" in text
+    assert "height:int（可选）" in text
+    assert "option:可选 auto/gravel/sponge/hand（可选）" in text
+    assert "dry_run:true/false（可选）" in text
+    assert "mc_task(action=status)" in text
+
+
+def test_task_status_shows_dry_run_quote(env):
+    run(env.skills.submit_task("terrain.flatten", {"region": "yard"}, task_id="tq1"))
+    env.client.task_status_result = {
+        "runs": [{
+            "run_id": "tq1", "state": "finished", "result_status": "succeeded",
+            "result_data": {
+                "dry_run": True, "walking_y": 63, "cut_cells": 9, "fill_cells": 2,
+                "water": {"total": 4, "max_depth": 2},
+                "recommended": "gravel", "closest": "gravel",
+                "quote_text": "gravel(砂砾): dirt 2/2 [可开工]\nhand(手填): dirt 2/2 [可开工]",
+            },
+        }],
+        "active": None,
+        "suspended": [],
+    }
+    out = run(env.skills.task_status("tq1"))
+    assert "状态 completed" in out
+    assert "勘察（未施工）" in out and "待挖 9 格" in out and "水格 4（最深 2 格）" in out
+    assert "备货报价：" in out and "gravel(砂砾): dirt 2/2 [可开工]" in out
+    assert "推荐方案：gravel" in out
+
+
+def test_task_status_missing_materials_shows_gap_quote_and_hint(env):
+    run(env.skills.submit_task("terrain.flatten", {"region": "yard"}, task_id="tq2"))
+    env.client.task_status_result = {
+        "runs": [{
+            "run_id": "tq2", "state": "finished", "result_status": "blocked",
+            "result_reason": "missing_materials",
+            "result_data": {
+                "option": None,
+                "missing": [{"item": "dirt", "need": 2, "have": 0, "shortfall": 2}],
+                "recommended": None, "closest": "hand",
+                "quote_text": "gravel(砂砾): dirt 0/2(缺 2)\nhand(手填): dirt 0/2(缺 2)",
+            },
+        }],
+        "active": None,
+        "suspended": [],
+    }
+    out = run(env.skills.task_status("tq2"))
+    assert "状态 paused" in out and "missing_materials" in out
+    assert "缺口：dirt 缺 2（有 0，需 2）" in out
+    assert "备货报价：" in out and "dirt 0/2(缺 2)" in out
+    assert "推荐方案：无（都缺料）" in out
+    assert "dry_run=true" in out and "option" in out
+    # 再次查询（任务已暂停）仍能看到报价与缺口，不重复回写状态
+    again = run(env.skills.task_status("tq2"))
+    assert "备货报价" in again and "缺口：dirt 缺 2" in again
+    assert again.count("状态 paused") == 1
+
+
+def test_submit_task_dry_run_waits_for_quote(env):
+    env.client.task_status_result = {
+        "runs": [{
+            "run_id": "td1", "state": "finished", "result_status": "succeeded",
+            "result_data": {
+                "dry_run": True, "walking_y": 63, "cut_cells": 3, "fill_cells": 1,
+                "water": {"total": 0, "max_depth": 0},
+                "recommended": "hand", "closest": "hand",
+                "quote_text": "hand(手填): dirt 1/1 [可开工]",
+            },
+        }],
+        "active": None,
+        "suspended": [],
+    }
+    out = run(env.skills.submit_task("terrain.flatten", {"region": "yard", "dry_run": True}, task_id="td1"))
+    assert "状态 completed" in out
+    assert "勘察（未施工）" in out and "备货报价" in out and "hand(手填): dirt 1/1 [可开工]" in out
+    call = [c for c in env.client.calls if c[0] == "task_run"][-1]
+    assert call[3] == {"region": "yard", "dry_run": True}
+    assert env.mgr.get("td1")["status"] == "completed"

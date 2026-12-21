@@ -14,6 +14,8 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 ACTIVE_STATUSES = ("pending", "running", "paused", "unknown_result")
+# 占根任务槽的状态：paused 不占槽（暂停的任务留在表里，仍可查询和叫停，但不阻止提交新任务）。
+SLOT_STATUSES = ("pending", "running", "unknown_result")
 FINAL_STATUSES = ("completed", "stopped", "rejected", "missing_skill", "failed")
 
 
@@ -42,8 +44,10 @@ class TaskManager:
         return [dict(r) for r in self.state.query("SELECT * FROM task ORDER BY created_at, task_id")]
 
     def active_task(self) -> dict[str, Any] | None:
+        placeholders = ",".join("?" for _ in SLOT_STATUSES)
         rows = self.state.query(
-            "SELECT * FROM task WHERE status IN ('pending','running','paused','unknown_result') LIMIT 1"
+            f"SELECT * FROM task WHERE status IN ({placeholders}) LIMIT 1",
+            SLOT_STATUSES,
         )
         return dict(rows[0]) if rows else None
 
