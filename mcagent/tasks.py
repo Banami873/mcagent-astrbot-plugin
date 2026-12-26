@@ -267,7 +267,7 @@ class TaskManager:
         )
 
     def set_run_status(self, task_id: str, run_status: str) -> TaskResult:
-        return self._update(task_id, ACTIVE_STATUSES, run_status=str(run_status))
+        return self._update(task_id, ACTIVE_STATUSES + ("stopped",), run_status=str(run_status))
 
     def apply_run_result(self, task_id: str, *, status: str, reason: str = "") -> TaskResult:
         """Map a sidecar run result onto the single root task state machine."""

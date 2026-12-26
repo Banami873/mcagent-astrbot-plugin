@@ -1652,6 +1652,11 @@ class CharacterSkills:
         run_id = str(task.get("run_id") or "")
         run_reason = str(run.get("result_reason") or run.get("cancelled") or "")
         if task["status"] not in ACTIVE_STATUSES:
+            # 已叫停的任务只同步后端状态（running → cancelled），不改根任务状态
+            if task["status"] == "stopped" and run.get("state") == "finished" and run.get("result_status"):
+                result_status = str(run.get("result_status"))
+                if str(task.get("run_status") or "") != result_status:
+                    self.tasks.set_run_status(tid, result_status)
             return ""
         run_state = str(run.get("state") or "")
         if run_state == "suspended":
@@ -1730,7 +1735,7 @@ class CharacterSkills:
                     by_id[str(run["run_id"])] = run
         for task in self.tasks.list_tasks():
             run_id = str(task.get("run_id") or "")
-            if not run_id or task["status"] not in ACTIVE_STATUSES:
+            if not run_id or task["status"] not in ACTIVE_STATUSES + ("stopped",):
                 continue
             run = by_id.get(run_id)
             if run is not None:

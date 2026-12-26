@@ -271,6 +271,33 @@ def test_user_stopped_task_is_not_notified(tmp_path):
     env.st.close()
 
 
+def test_stopped_task_run_status_syncs_to_cancelled_via_poll(tmp_path):
+    env = make_env(tmp_path)
+    submit(env, task_id="s2")
+    assert env.mgr.get("s2")["run_status"] == "running"
+    assert "已叫停" in env.skills.stop("s2")
+    assert env.mgr.get("s2")["status"] == "stopped"
+    finish(env, "s2", "cancelled", reason="cancelled")
+    asyncio.run(env.skills.poll_task_runs())
+    row = env.mgr.get("s2")
+    assert row["status"] == "stopped" and row["run_status"] == "cancelled"
+    out = asyncio.run(env.skills.task_status("s2"))
+    assert "后端 cancelled" in out and "后端 running" not in out
+    assert asyncio.run(env.notifier.poll_once()) == []
+    env.st.close()
+
+
+def test_stopped_task_task_status_syncs_backend_status(tmp_path):
+    env = make_env(tmp_path)
+    submit(env, task_id="s3")
+    assert "已叫停" in env.skills.stop("s3")
+    finish(env, "s3", "cancelled", reason="cancelled")
+    out = asyncio.run(env.skills.task_status("s3"))
+    assert "后端 cancelled" in out and "后端 running" not in out
+    assert env.mgr.get("s3")["run_status"] == "cancelled"
+    env.st.close()
+
+
 def test_qq_send_failure_is_audited_and_not_retried(tmp_path):
     calls = []
 
