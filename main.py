@@ -110,6 +110,8 @@ AUTONOMY_TURN_TIMEOUT = 120.0
 # 同一 MC 公屏会话的模型回合串行执行，避免 AstrBot 会话提交冲突。
 MC_TURN_WAIT_TIMEOUT = 180.0
 MC_TURN_STALE_SECONDS = 240.0
+# 插件先于平台管理器加载平台实例，启动初期的“平台实例缺失”告警先等宽限期结束。
+PLATFORM_LOAD_GRACE_SECONDS = 120.0
 
 # The custom filter runs in the waking stage, before the plugin instance is
 # guaranteed to be reachable from the filter, so the active ops adapter ids live
@@ -454,6 +456,7 @@ class MCAgentPlugin(Star):
         self._mc_turn_started = 0.0
         self._mc_turn_idle = asyncio.Event()
         self._mc_turn_idle.set()
+        self._started_at = 0.0
         self._last_stop_task: asyncio.Task | None = None
         self._mc_connected = False
         self._tasks: set[asyncio.Task] = set()
@@ -704,6 +707,7 @@ class MCAgentPlugin(Star):
         try:
             await self.link.start()
             self._started = True
+            self._started_at = time.monotonic()
             if self.cfg.link.mode == "client":
                 logger.info(
                     f"[mcagent] WS 客户端已启动，正在连接模组："
@@ -756,6 +760,10 @@ class MCAgentPlugin(Star):
         except Exception:  # noqa: BLE001
             logger.exception("[mcagent] 任务通知轮询出错")
 
+    def _platform_load_pending(self) -> bool:
+        started_at = float(getattr(self, "_started_at", 0.0) or 0.0)
+        return started_at <= 0 or time.monotonic() - started_at < PLATFORM_LOAD_GRACE_SECONDS
+
     def _check_mc_chat_platform(self) -> None:
         cfg = self.cfg
         if cfg is None or not cfg.mc_chat.bot_names:
@@ -763,6 +771,8 @@ class MCAgentPlugin(Star):
         if MC_PLATFORM_ID not in cfg.adapters.llm:
             return
         if mc_platform.current_mc_platform() is None:
+            if self._platform_load_pending():
+                return
             self._warn_mc_chat_once(
                 "platform_missing",
                 f"AstrBot 中没有启用的 {MC_PLATFORM_ID} 平台实例：MC 公屏消息入口不生效（QQ 对话不受影响）",
@@ -982,10 +992,11 @@ class MCAgentPlugin(Star):
             )
             return
         if mc_platform.current_mc_platform() is None:
-            self._warn_mc_chat_once(
-                "autonomy_platform_missing",
-                f"AstrBot 中没有启用的 {MC_PLATFORM_ID} 平台实例：自主活动不生效",
-            )
+            if not self._platform_load_pending():
+                self._warn_mc_chat_once(
+                    "autonomy_platform_missing",
+                    f"AstrBot 中没有启用的 {MC_PLATFORM_ID} 平台实例：自主活动不生效",
+                )
             return
         if self.tasks.active_task() is not None or self._has_suspended_task():
             return
