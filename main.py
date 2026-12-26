@@ -2480,7 +2480,7 @@ class MCAgentPlugin(Star):
         place_block 必须显式给 item；craft 合成 3×3 配方需显式给 station 或 station_radius（2×2 手搓不需要）；eat 不传 item 时自动选背包食物；
         terrain.flatten 还可用 option（auto/gravel/sponge/hand，缺省 auto）指定排水填坑方案，dry_run=true 只勘察并返回备货报价（不动方块）；
         缺料或方案不适用时任务会停下，用 mc_task(action=status) 能看到备货报价和缺口：把报价告诉用户让其备料，或用 option 换方案后重新提交。
-        任务只填区域、地点、物品、数量、尺寸等语义参数（例如 terrain.flatten 填 region 与可选 height/fill，
+        任务只填区域、地点、物品、数量、尺寸等语义参数（region 填 mc_actions 任务目录里列出的已登记区域名，按用户自然语言与角色位置自行选择，不要让用户点任务名或区域 ID；例如 terrain.flatten 填 region 与可选 height/fill，
         build.structure 填 region、shape、width/height/length 与可选 material/anchor，craft.item 填 item 与可选 count/region），
         禁止逐块坐标清单。一次只能做一个改变世界的动作；
         超时或结果未知时不要重发，先用 mc_observe 或 mc_task(action=status) 核对；做不到时如实说明原因。

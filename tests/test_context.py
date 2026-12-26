@@ -77,6 +77,7 @@ def test_embodiment_note_only_when_enabled():
     assert "主动下线" in on and "叫醒上线" in on
     assert "mc_actions" in on and "mc_do" in on and "mc_observe" in on and "mc_task" in on
     assert "不填逐块坐标" in on
+    assert "不要让用户点任务名或区域 ID" in on
     # Stage 2: the context note no longer enumerates tool names or repeats their schemas;
     # actions live in the tool description itself.
     for stale in (

@@ -1295,8 +1295,35 @@ class CharacterSkills:
             lines.append(f"- {item['name']}（{item.get('title') or '未命名'}）参数：{ptext}")
         if len(tasks) > 20:
             lines.append(f"…共 {len(tasks)} 个，请按名称选择")
+        regions_line = self._regions_text()
+        if regions_line:
+            lines.append(regions_line)
         lines.append("参数带（可选）可省略；enum 只能取列出的值。用 mc_do(action=任务名, params={...}) 提交，结果与缺料报价用 mc_task(action=status) 查看。")
         return "\n".join(lines)
+
+    def _regions_text(self) -> str:
+        """把已登记授权区域列给模型，供它按自然语言与角色位置自行选择，不必让用户报区域 ID。"""
+
+        regions = list(getattr(getattr(self.config, "player_client", None), "regions", []) or [])
+        parts: list[str] = []
+        for r in regions:
+            if not isinstance(r, dict) or not r.get("name"):
+                continue
+            lo = r.get("min") if isinstance(r.get("min"), dict) else {}
+            hi = r.get("max") if isinstance(r.get("max"), dict) else {}
+            try:
+                parts.append(
+                    f"{r['name']}（x {float(lo['x']):g}..{float(hi['x']):g}，"
+                    f"y {float(lo['y']):g}..{float(hi['y']):g}，z {float(lo['z']):g}..{float(hi['z']):g}）"
+                )
+            except (KeyError, TypeError, ValueError):
+                parts.append(str(r["name"]))
+        if not parts:
+            return ""
+        return (
+            "已登记授权区域（任务参数 region 填区域名；用户用自然语言说范围时，由你按角色位置或用户所指范围自行选区域，"
+            "多个区域都覆盖时选范围最小的，不要让用户点区域 ID）：" + "、".join(parts)
+        )
 
     @staticmethod
     def _param_hint(kind: Any) -> str:

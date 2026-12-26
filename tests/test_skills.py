@@ -914,6 +914,14 @@ def test_task_catalog_formats_and_reports_unsupported(env):
     assert "不支持任务目录" in run(env.skills.task_catalog())
 
 
+def test_task_catalog_lists_registered_regions_for_natural_language(env):
+    text = run(env.skills.task_catalog())
+    assert "已登记授权区域" in text
+    assert "home_yard（x -4..4，y 63..67，z -4..4）" in text
+    assert "yard（x -2..2，y 63..67，z -2..2）" in text
+    assert "不要让用户点区域 ID" in text
+
+
 def test_submit_task_creates_root_binds_run_and_audits(env):
     out = run(env.skills.submit_task("woodcut.gather", {"region": "home_yard", "count": 2}, task_id="t1", requester="u1"))
     assert "已提交任务 woodcut.gather" in out and "t1" in out
