@@ -1732,6 +1732,8 @@ class MCAgentPlugin(Star):
         action 填基本动作名（go_to / dig_block / place_block / open / take / put / craft / equip / eat / close / observe）
         或已注册任务名（如 woodcut.gather / terrain.flatten / build.structure / craft.item）。params 是参数 JSON 对象，无参数可省略或 {}。
         go_to 可用 x/y/z 坐标或 place（已登记地点名）；写方块、打开容器、用工作台必须落在已登记授权区域内，越界会被拒绝；
+        容器操作必须先 open 拿到返回里的 window_id，再把同一个 window_id 传给 take/put/close（不传或编号不符会失败）；
+        place_block 必须显式给 item；craft 合成 3×3 配方需显式给 station 或 station_radius（2×2 手搓不需要）；eat 不传 item 时自动选背包食物；
         terrain.flatten 还可用 option（auto/gravel/sponge/hand，缺省 auto）指定排水填坑方案，dry_run=true 只勘察并返回备货报价（不动方块）；
         缺料或方案不适用时任务会停下，用 mc_task(action=status) 能看到备货报价和缺口：把报价告诉用户让其备料，或用 option 换方案后重新提交。
         任务只填区域、地点、物品、数量、尺寸等语义参数（例如 terrain.flatten 填 region 与可选 height/fill，
