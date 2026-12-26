@@ -436,6 +436,49 @@
       }
     }
   },
+  "autonomy": {
+    "description": "自主活动",
+    "type": "object",
+    "hint": "角色在没有用户指令时按事件触发一次自主回合。默认关闭；必须由服主显式打开。用户任务优先，自主不会抢占用户任务。",
+    "items": {
+      "enabled": {
+        "description": "启用自主活动",
+        "type": "bool",
+        "default": false,
+        "hint": "总开关。关闭时不触发任何自主回合，行为与未配置完全一致。"
+      },
+      "require_players": {
+        "description": "需要有真人玩家在线",
+        "type": "bool",
+        "default": true,
+        "hint": "开启时只有 MC 服务器里至少有一名真人玩家在线才触发（角色自己不算）；关闭时只要角色在线就随时可能触发。"
+      },
+      "idle_minutes": {
+        "description": "空闲触发阈值（分钟）",
+        "type": "int",
+        "default": 10,
+        "hint": "角色空闲达到该时长触发一次自主回合，同时也是两次自主回合之间的最小间隔。范围 1–1440。"
+      },
+      "allowed_tasks": {
+        "description": "允许自主提交的任务名列表",
+        "type": "list",
+        "default": [],
+        "hint": "只能填已注册任务名（如 woodcut.gather）。留空时自主只能说话或去已登记地点，不能提交任务；基础移动不受该白名单限制。"
+      },
+      "speak_mc": {
+        "description": "自主发言在 MC 公屏说出",
+        "type": "bool",
+        "default": true,
+        "hint": "开启时角色自主决定说的话会在 Minecraft 公屏说出。"
+      },
+      "speak_qq": {
+        "description": "自主发言同步到服主 QQ 私聊",
+        "type": "bool",
+        "default": false,
+        "hint": "开启时自主发言和自主任务完成的模板通知会同时发到服主 QQ 私聊；关闭时只按 speak_mc 处理。"
+      }
+    }
+  },
   "player_client": {
     "description": "角色执行后端（默认 mcagent-body，L1；MCC 仅降级）",
     "type": "object",
