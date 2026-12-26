@@ -64,7 +64,12 @@ class FakeLink:
             }
         if method == "player.get":
             name = (params or {}).get("player", "")
-            return {"name": name, "is_bot": name == "Mono", "health": 20}
+            return {
+                "name": name,
+                "is_bot": name == "Mono",
+                "health": 20,
+                "position": {"x": 1.0, "y": 64.0, "z": 2.0},
+            }
         raise AssertionError(f"unexpected method {method}")
 
 
@@ -311,8 +316,9 @@ def test_mc_status_overview_and_single_queries():
     overview = asyncio.run(plugin.mc_status(event))
     assert "【服务器】" in overview and "测试服" in overview
     assert "【在线玩家】" in overview and "Mono" in overview and "Alex" in overview
+    assert "位置=(1.00, 64.00, 2.00)" in overview
     assert "【你的角色】" in overview and skills.status_text in overview
-    assert [c[0] for c in plugin.link.calls] == ["status.get", "players.list"]
+    assert [c[0] for c in plugin.link.calls] == ["status.get", "players.list", "player.get", "player.get"]
     assert skills.calls == [("status",)]
 
     plugin.link.calls.clear()
@@ -323,7 +329,8 @@ def test_mc_status_overview_and_single_queries():
     plugin.link.calls.clear()
     players = asyncio.run(plugin.mc_status(event, what="在线玩家"))
     assert "Mono" in players and "服务器：" not in players
-    assert [c[0] for c in plugin.link.calls] == ["players.list"]
+    assert "位置=(1.00, 64.00, 2.00)" in players
+    assert [c[0] for c in plugin.link.calls] == ["players.list", "player.get", "player.get"]
 
     plugin.link.calls.clear()
     mine = asyncio.run(plugin.mc_status(event, what="player"))

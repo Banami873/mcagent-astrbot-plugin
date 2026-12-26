@@ -8,6 +8,7 @@ data is reported as unknown, never filled from stale assumptions.
 from __future__ import annotations
 
 import json
+import math
 from typing import Any
 
 PUBLIC_PLAYER_FIELDS = ("name", "is_bot", "online")
@@ -34,6 +35,19 @@ def format_status_for_llm(raw: Any) -> str:
     return "\n".join(lines)
 
 
+def format_position(pos: Any) -> str:
+    """Format an ``{x,y,z}`` position as ``(x, y, z)``; empty when missing/invalid."""
+    if not isinstance(pos, dict):
+        return ""
+    try:
+        x, y, z = float(pos["x"]), float(pos["y"]), float(pos["z"])
+    except (KeyError, TypeError, ValueError):
+        return ""
+    if not all(math.isfinite(v) for v in (x, y, z)):
+        return ""
+    return f"({x:.2f}, {y:.2f}, {z:.2f})"
+
+
 def format_players_for_llm(raw: Any) -> str:
     players = raw.get("players") if isinstance(raw, dict) else raw
     if not isinstance(players, list):
@@ -51,6 +65,9 @@ def format_players_for_llm(raw: Any) -> str:
             else "真人玩家"
         )
         extra = []
+        position = format_position(p.get("position"))
+        if position:
+            extra.append(f"位置={position}")
         if p.get("ping") is not None:
             extra.append(f"ping={p.get('ping')}")
         if p.get("dimension"):

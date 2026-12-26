@@ -84,7 +84,12 @@ from .mcagent.ingress import (
 from .mcagent.privacy import Audience, ConsentStore
 from .mcagent.protocol import has_capability
 from .mcagent.unified_id import load_unified_api
-from .mcagent.queries import format_player_for_llm, format_players_for_llm, format_status_for_llm
+from .mcagent.queries import (
+    format_player_for_llm,
+    format_players_for_llm,
+    format_position,
+    format_status_for_llm,
+)
 from .mcagent.state import StateStore
 from .mcagent.link.outbound import OutboundLink
 from .mcagent.link.server import (
@@ -94,7 +99,7 @@ from .mcagent.link.server import (
     LinkTimeout,
 )
 from .mcagent.pipeline import PolicyEngine
-from .mcagent.player_client import connection_state, create_player_client
+from .mcagent.player_client import connection_state, create_player_client, self_position
 from .mcagent.notifications import TaskNotifier, character_name_from_status
 from .mcagent.rules import CommandPolicy
 from .mcagent.skills import CharacterSkills
@@ -195,6 +200,18 @@ def _clean(text: Any, limit: int = TOOL_OUTPUT_LIMIT) -> str:
     if len(text) > limit:
         text = text[: limit - 1] + "…"
     return text
+
+
+async def _lookup_player_detail(link: Any, name: str, timeout: float) -> dict[str, Any] | None:
+    """Best-effort read-only player.get lookup; None when unavailable, offline or failed."""
+
+    if link is None or not link.is_connected():
+        return None
+    try:
+        result = await link.request("player.get", {"player": name}, timeout=timeout)
+    except Exception:  # noqa: BLE001
+        return None
+    return result if isinstance(result, dict) else None
 
 
 def safe_mc_name(name: Any) -> str:
@@ -2030,6 +2047,32 @@ class MCAgentPlugin(Star):
             mc_server = str(event.get_extra("mcagent_mc_server", "") or "")
             if autonomy_turn and not mc_server:
                 mc_server = self._mc_server()[1]
+            caller_mc_name = ""
+            caller_position = ""
+            character_position = ""
+            if not autonomy_turn and getattr(actor, "mc_names", None):
+                timeout = min(
+                    float(getattr(getattr(self.cfg, "link", None), "request_timeout_seconds", 5.0)), 2.0
+                )
+                for mc_name in list(actor.mc_names or []):
+                    detail = await _lookup_player_detail(
+                        getattr(self, "link", None), str(mc_name), timeout=timeout
+                    )
+                    position_text = format_position((detail or {}).get("position"))
+                    if position_text:
+                        caller_mc_name = str(mc_name)
+                        caller_position = position_text
+                        break
+            if is_mc_chat and self.skills is not None and getattr(self.cfg.features, "tools", False):
+                probe = getattr(self.skills, "probe_status", None)
+                if callable(probe):
+                    try:
+                        status = await probe(timeout=1.0)
+                    except Exception:  # noqa: BLE001
+                        status = None
+                    pos = self_position(status) if isinstance(status, dict) else None
+                    if pos:
+                        character_position = format_position({"x": pos[0], "y": pos[1], "z": pos[2]})
             note = build_llm_context(
                 is_private=bool(event.is_private_chat()),
                 group_id=str(event.get_group_id() or ""),
@@ -2043,6 +2086,9 @@ class MCAgentPlugin(Star):
                 mc_chat=is_mc_chat,
                 mc_server=mc_server,
                 autonomy=bool(autonomy_turn),
+                caller_mc_name=caller_mc_name,
+                caller_position=caller_position,
+                character_position=character_position,
             )
             wake_note = build_wake_note(event.get_extra("mcagent_wake"))
             if wake_note:
@@ -2092,7 +2138,7 @@ class MCAgentPlugin(Star):
     async def mc_status(self, event: AstrMessageEvent, what: str = "overview", player: str = "") -> str:
         """查看 Minecraft 服务器与角色状态（只读查询，默认概况）。
 
-        默认 what=overview 一次返回服务器状态、在线玩家名单（标出你自己的角色）和你的角色状态（若已启用角色控制）。
+        默认 what=overview 一次返回服务器状态、在线玩家名单（带在线玩家位置，标出你自己的角色）和你的角色状态（若已启用角色控制）。
         单项可用 what：server / players / player（配 player 参数）/ character。
         player 留空或填“我/自己/本人”表示当前在线的绑定角色；普通成员只能查询自己绑定的玩家。
 
@@ -2150,6 +2196,22 @@ class MCAgentPlugin(Star):
             return f"查询失败：{_clean(exc.message, 200)}"
         except Exception as exc:  # noqa: BLE001
             return f"查询失败：{sanitize_text(str(exc), 120)}"
+        players = result.get("players") if isinstance(result, dict) else None
+        if isinstance(players, list) and players:
+            timeout = min(float(self.cfg.link.request_timeout_seconds), 2.0)
+
+            async def _fill_position(player: Any) -> None:
+                if not isinstance(player, dict) or player.get("position") is not None:
+                    return
+                name = str(player.get("name") or "").strip()
+                if not name:
+                    return
+                detail = await _lookup_player_detail(self.link, name, timeout)
+                position = detail.get("position") if isinstance(detail, dict) else None
+                if isinstance(position, dict):
+                    player["position"] = position
+
+            await asyncio.gather(*(_fill_position(p) for p in players))
         return _clean(format_players_for_llm(result))
 
     async def _query_player_detail(self, _event: AstrMessageEvent, actor: Actor, player: str = "") -> str:
@@ -2199,7 +2261,7 @@ class MCAgentPlugin(Star):
         offline: {"reason":"可选原因"}（主动下线休息；有未完成任务或正在移动时拒绝；之后可再主动 online，QQ 呼叫也会由程序叫醒上线）。
         online: 无参数（休息够了主动重新上线；仅对主动下线状态有效，已在线会直接说明；意外断线不接管；最多等 15 秒确认连接）。
         task_catalog: 无参数（查看已注册任务名、用途与语义参数；只显示已实现且已启用的任务）。
-        task_submit: {"task":"已注册任务名","params":{...},"task_id":"可选编号"}（提交复杂任务；params 只填区域/地点/物品等语义参数，禁止逐块坐标列表）。
+        task_submit: {"task":"已注册任务名","params":{...},"task_id":"可选编号"}（提交复杂任务；params 只填区域/地点/物品等语义参数，region/place 可填已登记名称或坐标，禁止逐块坐标列表）。
         task_status: {"task_id":"可选编号"}（查看当前/指定根任务状态与后端运行状态、进度、原因）。
         task_cancel: {"task_id":"可选编号"}（叫停当前/指定任务并通知后端取消；已停止任务不会自动恢复）。
 
@@ -2475,12 +2537,15 @@ class MCAgentPlugin(Star):
 
         action 填基本动作名（go_to / dig_block / place_block / open / take / put / craft / equip / eat / close / observe）
         或已注册任务名（如 woodcut.gather / terrain.flatten / build.structure / craft.item）。params 是参数 JSON 对象，无参数可省略或 {}。
-        go_to 可用 x/y/z 坐标或 place（已登记地点名）；写方块、打开容器、用工作台必须落在已登记授权区域内，越界会被拒绝；
+        go_to 可用 x/y/z 坐标或 place（已登记地点名）；写方块、打开容器、用工作台必须落在授权范围内，越界会被拒绝；
         容器操作必须先 open 拿到返回里的 window_id，再把同一个 window_id 传给 take/put/close（不传或编号不符会失败）；
         place_block 必须显式给 item；craft 合成 3×3 配方需显式给 station 或 station_radius（2×2 手搓不需要）；eat 不传 item 时自动选背包食物；
         terrain.flatten 还可用 option（auto/gravel/sponge/hand，缺省 auto）指定排水填坑方案，dry_run=true 只勘察并返回备货报价（不动方块）；
         缺料或方案不适用时任务会停下，用 mc_task(action=status) 能看到备货报价和缺口：把报价告诉用户让其备料，或用 option 换方案后重新提交。
-        任务只填区域、地点、物品、数量、尺寸等语义参数（region 填 mc_actions 任务目录里列出的已登记区域名，按用户自然语言与角色位置自行选择，不要让用户点任务名或区域 ID；例如 terrain.flatten 填 region 与可选 height/fill，
+        任务只填区域、地点、物品、数量、尺寸等语义参数：region 可填 mc_actions 任务目录里列出的已登记区域名，也可直接填坐标
+        {min:[x,y,z], max:[x,y,z]}、{center:[x,y,z], radius} 或 "x1,y1,z1,x2,y2,z2"；place/anchor 可填已登记地点名或坐标 {x,y,z,range}；
+        坐标是否允许受配置的区域白名单/黑名单约束，越界会被拒绝。用户用自然语言说范围时，按上下文里的调用方/角色位置和用户所指自行选区域或坐标，
+        不要让用户点任务名或区域 ID；例如 terrain.flatten 填 region 与可选 height/fill，
         build.structure 填 region、shape、width/height/length 与可选 material/anchor，craft.item 填 item 与可选 count/region），
         禁止逐块坐标清单。一次只能做一个改变世界的动作；
         超时或结果未知时不要重发，先用 mc_observe 或 mc_task(action=status) 核对；做不到时如实说明原因。

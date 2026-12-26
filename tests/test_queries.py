@@ -125,3 +125,19 @@ def test_format_player_detail_adds_self_note_only_for_bot():
     assert "不是假人" in own and '"health": 20.0' in own
     other = format_player_for_llm(detail("Alice"))
     assert "你自己" not in other and other.startswith("{")
+
+
+def test_format_players_shows_positions_when_present():
+    from mcagent.queries import format_players_for_llm, format_position
+
+    text = format_players_for_llm({"players": [
+        {"name": "Mono", "is_bot": True, "position": {"x": 1.0, "y": 64.0, "z": 2.5}},
+        {"name": "Alice", "is_bot": False},
+    ]})
+    mono_line = next(line for line in text.splitlines() if "Mono" in line)
+    assert "位置=(1.00, 64.00, 2.50)" in mono_line
+    alice_line = next(line for line in text.splitlines() if "Alice" in line)
+    assert "位置=" not in alice_line
+    assert format_position({"x": 1, "y": 2, "z": 3}) == "(1.00, 2.00, 3.00)"
+    assert format_position(None) == ""
+    assert format_position({"x": "bad", "y": 2, "z": 3}) == ""

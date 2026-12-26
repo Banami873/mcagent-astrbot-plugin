@@ -73,6 +73,131 @@ STATE_LABELS = {
 }
 
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
+_COORD_SPLIT_RE = re.compile(r"[,\s]+")
+
+
+def _coord_number(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    return number if math.isfinite(number) else None
+
+
+def _parse_coord_vec(raw: Any) -> tuple[float, float, float] | None:
+    """Parse ``[x,y,z]`` / ``{x,y,z}`` / ``"x,y,z"`` into a finite 3-tuple."""
+    if isinstance(raw, str):
+        parts = [p for p in _COORD_SPLIT_RE.split(raw.strip()) if p]
+        if len(parts) != 3:
+            return None
+        try:
+            values = tuple(float(p) for p in parts)
+        except ValueError:
+            return None
+        return values if all(math.isfinite(v) for v in values) else None  # type: ignore[return-value]
+    if isinstance(raw, (list, tuple)) and len(raw) == 3:
+        values = tuple(_coord_number(v) for v in raw)
+        if any(v is None for v in values):
+            return None
+        return values  # type: ignore[return-value]
+    if isinstance(raw, dict):
+        values = tuple(_coord_number(raw.get(k)) for k in ("x", "y", "z"))
+        if any(v is None for v in values):
+            return None
+        return values  # type: ignore[return-value]
+    return None
+
+
+def _region_box(
+    a: tuple[float, float, float], b: tuple[float, float, float]
+) -> dict[str, dict[str, float]]:
+    return {
+        "min": {"x": min(a[0], b[0]), "y": min(a[1], b[1]), "z": min(a[2], b[2])},
+        "max": {"x": max(a[0], b[0]), "y": max(a[1], b[1]), "z": max(a[2], b[2])},
+    }
+
+
+def _parse_region_coords(raw: Any) -> tuple[dict[str, dict[str, float]] | None, str | None]:
+    """Parse a coordinate region spec into ``{min:{x,y,z}, max:{x,y,z}}``."""
+    if isinstance(raw, str):
+        parts = [p for p in _COORD_SPLIT_RE.split(raw.strip()) if p]
+        if len(parts) != 6:
+            return None, "region 坐标字符串格式应为 x1,y1,z1,x2,y2,z2"
+        try:
+            values = [float(p) for p in parts]
+        except ValueError:
+            return None, "region 坐标必须是数字"
+        if not all(math.isfinite(v) for v in values):
+            return None, "region 坐标必须是有限数字"
+        return _region_box(tuple(values[:3]), tuple(values[3:])), None  # type: ignore[arg-type]
+    if isinstance(raw, (list, tuple)) and len(raw) == 6:
+        values = [_coord_number(v) for v in raw]
+        if any(v is None for v in values):
+            return None, "region 坐标必须是有限数字"
+        return _region_box(tuple(values[:3]), tuple(values[3:])), None  # type: ignore[arg-type]
+    if isinstance(raw, dict):
+        if any(k in raw for k in ("min", "max", "from", "to")):
+            a = _parse_coord_vec(raw.get("min", raw.get("from")))
+            b = _parse_coord_vec(raw.get("max", raw.get("to")))
+            if a is None or b is None:
+                return None, "region.min/max 必须是 x,y,z 坐标"
+            return _region_box(a, b), None
+        if "center" in raw or "radius" in raw:
+            center = _parse_coord_vec(raw.get("center"))
+            radius = _coord_number(raw.get("radius"))
+            if center is None or radius is None or radius <= 0 or radius > 64:
+                return None, "region.center 必须是 x,y,z 坐标，radius 必须是 0–64 的正数"
+            return _region_box(
+                (center[0] - radius, center[1] - radius, center[2] - radius),
+                (center[0] + radius, center[1] + radius, center[2] + radius),
+            ), None
+    return None, (
+        "region 必须是已登记区域名，或坐标 {min:[x,y,z], max:[x,y,z]}、"
+        '{center:[x,y,z], radius}、"x1,y1,z1,x2,y2,z2"'
+    )
+
+
+def _parse_place_coords(raw: Any) -> tuple[dict[str, Any] | None, str | None]:
+    """Parse a coordinate place spec into ``{x,y,z,range}``."""
+    values: list[Any] | None = None
+    range_raw: Any = None
+    if isinstance(raw, str):
+        parts = [p for p in _COORD_SPLIT_RE.split(raw.strip()) if p]
+        if len(parts) not in (3, 4):
+            return None, "地点坐标字符串格式应为 x,y,z 或 x,y,z,range"
+        try:
+            numbers = [float(p) for p in parts]
+        except ValueError:
+            return None, "地点坐标必须是数字"
+        if not all(math.isfinite(v) for v in numbers):
+            return None, "地点坐标必须是有限数字"
+        values = numbers[:3]
+        if len(numbers) == 4:
+            range_raw = numbers[3]
+    elif isinstance(raw, (list, tuple)) and len(raw) in (3, 4):
+        numbers = [_coord_number(v) for v in raw]
+        if any(v is None for v in numbers):
+            return None, "地点坐标必须是有限数字"
+        values = numbers[:3]
+        if len(numbers) == 4:
+            range_raw = numbers[3]
+    elif isinstance(raw, dict):
+        numbers = [_coord_number(raw.get(k)) for k in ("x", "y", "z")]
+        if any(v is None for v in numbers):
+            return None, "地点坐标 {x,y,z} 必须是有限数字"
+        values = numbers
+        range_raw = raw.get("range")
+    if values is None:
+        return None, 'place 必须是已登记地点名，或坐标 {x,y,z,range}、[x,y,z]、"x,y,z"'
+    if range_raw is None:
+        range_value = 2
+    else:
+        number = _coord_number(range_raw)
+        if number is None or not float(number).is_integer():
+            return None, "place.range 必须是 1–64 的整数"
+        range_value = int(number)
+    if range_value < 1 or range_value > 64:
+        return None, "place.range 必须是 1–64 的整数"
+    return {"x": values[0], "y": values[1], "z": values[2], "range": range_value}, None
 
 
 def clean_chat(text: Any, max_length: int = 256) -> str:
@@ -1302,9 +1427,11 @@ class CharacterSkills:
         return "\n".join(lines)
 
     def _regions_text(self) -> str:
-        """把已登记授权区域列给模型，供它按自然语言与角色位置自行选择，不必让用户报区域 ID。"""
+        """按白名单/黑名单模式把已登记区域列给模型，供它自行选择或换算坐标。"""
 
-        regions = list(getattr(getattr(self.config, "player_client", None), "regions", []) or [])
+        pc = getattr(self.config, "player_client", None)
+        regions = list(getattr(pc, "regions", []) or [])
+        whitelist = bool(getattr(pc, "regions_whitelist", True))
         parts: list[str] = []
         for r in regions:
             if not isinstance(r, dict) or not r.get("name"):
@@ -1318,11 +1445,27 @@ class CharacterSkills:
                 )
             except (KeyError, TypeError, ValueError):
                 parts.append(str(r["name"]))
+        if whitelist:
+            if not parts:
+                return (
+                    "当前没有登记任何授权区域（白名单模式）：不能按坐标指定任务范围，"
+                    "只有不需要区域的任务可以提交；需要范围时请服主登记区域。"
+                )
+            return (
+                "已登记授权区域（任务参数 region 可填区域名，也可填坐标 {min:[x,y,z], max:[x,y,z]}、"
+                '{center:[x,y,z], radius} 或 "x1,y1,z1,x2,y2,z2"，坐标范围须完整落在授权区域内；'
+                "place/anchor 可填地点名或坐标 {x,y,z,range}，坐标点须落在授权区域内；"
+                "用户用自然语言说范围时，按上下文里的调用方/角色位置和用户所指自行选区域或坐标，"
+                "不要让用户点任务名或区域 ID）：" + "、".join(parts)
+            )
         if not parts:
-            return ""
+            return (
+                "当前没有登记禁区（黑名单模式）：任务参数 region 用坐标指定任意范围，"
+                "place/anchor 可填地点名或坐标 {x,y,z,range}。"
+            )
         return (
-            "已登记授权区域（任务参数 region 填区域名；用户用自然语言说范围时，由你按角色位置或用户所指范围自行选区域，"
-            "多个区域都覆盖时选范围最小的，不要让用户点区域 ID）：" + "、".join(parts)
+            "已登记禁区（黑名单模式：这些区域不能操作，region 不能用区域名，也不能用与禁区重叠的坐标；"
+            "place/anchor 坐标点不得在禁区内；请用坐标指定禁区以外的范围）：" + "、".join(parts)
         )
 
     @staticmethod
@@ -1358,70 +1501,194 @@ class CharacterSkills:
         place_list: list[dict[str, Any]] | None = None,
         task: str | None = None,
     ) -> tuple[dict[str, Any] | None, str | None]:
-        """把语义参数中的 region/place（以及 build.structure 的 place 型 anchor）解析为只含被申请项的授权范围。"""
+        """把语义参数中的 region/place（以及 build.structure 的 place 型 anchor）解析为只含被申请项的授权范围。
+
+        region/place/anchor 既接受已登记名称，也接受坐标；坐标会生成自定义 scope 项，并把 payload 里的
+        对应字段改写为该项 id，供侧车任务按 id 匹配。坐标是否允许由 player_client.regions_whitelist 决定。
+        """
         pc = getattr(self.config, "player_client", None)
         scope: dict[str, Any] = {}
+        regions = list(getattr(pc, "regions", []) or [])
+        whitelist = bool(getattr(pc, "regions_whitelist", True))
         region_bounds: tuple[float, float, float, float, float, float] | None = None
+        region_label = ""
+
+        def _bounds(box: dict[str, Any]) -> tuple[float, float, float, float, float, float]:
+            return (
+                float(box["min"]["x"]), float(box["min"]["y"]), float(box["min"]["z"]),
+                float(box["max"]["x"]), float(box["max"]["y"]), float(box["max"]["z"]),
+            )
+
+        def _contains(outer: tuple[float, ...], inner: tuple[float, ...]) -> bool:
+            return (
+                outer[0] <= inner[0] and outer[1] <= inner[1] and outer[2] <= inner[2]
+                and outer[3] >= inner[3] and outer[4] >= inner[4] and outer[5] >= inner[5]
+            )
+
+        def _intersects(a: tuple[float, ...], b: tuple[float, ...]) -> bool:
+            return (
+                a[0] <= b[3] and a[3] >= b[0]
+                and a[1] <= b[4] and a[4] >= b[1]
+                and a[2] <= b[5] and a[5] >= b[2]
+            )
+
+        def _point_in_box(point: tuple[float, float, float], box: tuple[float, ...]) -> bool:
+            return (
+                box[0] <= point[0] <= box[3]
+                and box[1] <= point[1] <= box[4]
+                and box[2] <= point[2] <= box[5]
+            )
+
+        def _available_regions() -> str:
+            return "、".join(str(r.get("name")) for r in regions if isinstance(r, dict) and r.get("name")) or "无"
+
+        def _check_coord_region(box: dict[str, Any]) -> str | None:
+            bounds = _bounds(box)
+            if whitelist:
+                if not any(_contains(_bounds(r), bounds) for r in regions if isinstance(r, dict)):
+                    return (
+                        f"拒绝：坐标区域 x {bounds[0]:g}..{bounds[3]:g}，y {bounds[1]:g}..{bounds[4]:g}，"
+                        f"z {bounds[2]:g}..{bounds[5]:g} 不在任何已登记授权区域内"
+                        f"（白名单模式；已登记区域：{_available_regions()}）"
+                    )
+                return None
+            hits = [
+                str(r.get("name"))
+                for r in regions
+                if isinstance(r, dict) and _intersects(_bounds(r), bounds)
+            ]
+            if hits:
+                return f"拒绝：坐标区域与禁区 {'、'.join(hits)} 重叠（黑名单模式）"
+            return None
+
+        def _check_coord_point(point: tuple[float, float, float], label: str) -> str | None:
+            if whitelist:
+                if not any(_point_in_box(point, _bounds(r)) for r in regions if isinstance(r, dict)):
+                    return (
+                        f"拒绝：{label} 坐标 ({point[0]:g}, {point[1]:g}, {point[2]:g}) 不在任何已登记授权区域内"
+                        f"（白名单模式；已登记区域：{_available_regions()}）"
+                    )
+                return None
+            hits = [
+                str(r.get("name"))
+                for r in regions
+                if isinstance(r, dict) and _point_in_box(point, _bounds(r))
+            ]
+            if hits:
+                return (
+                    f"拒绝：{label} 坐标 ({point[0]:g}, {point[1]:g}, {point[2]:g}) "
+                    f"位于禁区 {'、'.join(hits)} 内（黑名单模式）"
+                )
+            return None
+
         if "region" in payload:
             region = payload.get("region")
-            if not isinstance(region, str) or not region.strip():
-                return None, "拒绝：region 必须是登记区域 ID"
-            regions = list(getattr(pc, "regions", []) or [])
-            found = next((r for r in regions if str(r.get("name")) == region), None)
-            if found is None:
-                available = "、".join(str(r.get("name")) for r in regions) or "无"
-                return None, f"拒绝：未登记区域 {region}；已登记区域：{available}"
-            scope["regions"] = [{
-                "id": str(found["name"]),
-                "min": dict(found["min"]),
-                "max": dict(found["max"]),
-            }]
-            try:
-                region_bounds = (
-                    float(found["min"]["x"]), float(found["min"]["y"]), float(found["min"]["z"]),
-                    float(found["max"]["x"]), float(found["max"]["y"]), float(found["max"]["z"]),
+            found = (
+                next(
+                    (r for r in regions if isinstance(r, dict) and str(r.get("name")) == region),
+                    None,
                 )
-            except (KeyError, TypeError, ValueError):
-                region_bounds = None
+                if isinstance(region, str)
+                else None
+            )
+            if found is not None:
+                if not whitelist:
+                    return None, (
+                        f"拒绝：区域 {region} 在黑名单模式下是禁区，不能按名称选用；"
+                        "请用坐标指定禁区以外的范围"
+                    )
+                box = {"id": str(found["name"]), "min": dict(found["min"]), "max": dict(found["max"])}
+                scope["regions"] = [box]
+                region_label = str(found["name"])
+                try:
+                    region_bounds = _bounds(box)
+                except (KeyError, TypeError, ValueError):
+                    region_bounds = None
+            else:
+                if isinstance(region, str) and region.strip() and not _COORD_SPLIT_RE.search(region.strip()):
+                    return None, (
+                        f"拒绝：未登记区域 {region}；已登记区域：{_available_regions()}；也可直接填坐标范围"
+                    )
+                box, err = _parse_region_coords(region)
+                if err:
+                    return None, f"拒绝：{err}"
+                policy_err = _check_coord_region(box)
+                if policy_err:
+                    return None, policy_err
+                taken = {str(r.get("name")) for r in regions if isinstance(r, dict)}
+                index = 1
+                rid = f"custom_region_{index}"
+                while rid in taken:
+                    index += 1
+                    rid = f"custom_region_{index}"
+                scope["regions"] = [{"id": rid, "min": box["min"], "max": box["max"]}]
+                payload["region"] = rid
+                region_label = rid
+                region_bounds = _bounds(box)
 
         def _resolve_place(raw_place: Any, label: str) -> tuple[dict[str, Any] | None, str | None]:
-            if not isinstance(raw_place, str) or not raw_place.strip():
-                return None, f"拒绝：{label} 必须是登记地点 ID"
             places = list(place_list) if place_list is not None else list(getattr(pc, "places", []) or [])
-            found = next((p for p in places if str(p.get("name")) == raw_place), None)
-            if found is None:
-                available = "、".join(str(p.get("name")) for p in places) or "无"
-                return None, f"拒绝：未登记地点 {raw_place}；已登记地点：{available}"
-            return {
-                "id": str(found["name"]),
-                "x": found["x"],
-                "y": found["y"],
-                "z": found["z"],
-                "range": max(1, int(found.get("range", 2))),
-            }, None
+            if isinstance(raw_place, str):
+                found = next(
+                    (p for p in places if isinstance(p, dict) and str(p.get("name")) == raw_place),
+                    None,
+                )
+                if found is not None:
+                    return {
+                        "id": str(found["name"]),
+                        "x": found["x"],
+                        "y": found["y"],
+                        "z": found["z"],
+                        "range": max(1, int(found.get("range", 2))),
+                    }, None
+                if not raw_place.strip() or not _COORD_SPLIT_RE.search(raw_place.strip()):
+                    if not raw_place.strip():
+                        if label == "anchor":
+                            return None, "拒绝：anchor 必须是 center / corner 或登记地点 ID"
+                        return None, f"拒绝：{label} 必须是登记地点 ID"
+                    available = "、".join(str(p.get("name")) for p in places if isinstance(p, dict)) or "无"
+                    return None, (
+                        f"拒绝：未登记地点 {raw_place}；已登记地点：{available}；也可直接填坐标 {{x,y,z,range}}"
+                    )
+            elif not isinstance(raw_place, (dict, list, tuple)):
+                if label == "anchor":
+                    return None, "拒绝：anchor 必须是 center / corner 或登记地点 ID"
+                return None, f"拒绝：{label} 必须是登记地点 ID"
+            spec, err = _parse_place_coords(raw_place)
+            if err:
+                return None, f"拒绝：{err.replace('place', label, 1)}"
+            policy_err = _check_coord_point((spec["x"], spec["y"], spec["z"]), label)
+            if policy_err:
+                return None, policy_err
+            taken = {str(p.get("name")) for p in places if isinstance(p, dict)}
+            taken.update(str(e.get("id")) for e in (scope.get("places") or []) if isinstance(e, dict))
+            index = 1
+            pid = f"custom_place_{index}"
+            while pid in taken:
+                index += 1
+                pid = f"custom_place_{index}"
+            return {"id": pid, "x": spec["x"], "y": spec["y"], "z": spec["z"], "range": spec["range"]}, None
 
         if "place" in payload:
             entry, err = _resolve_place(payload.get("place"), "place")
             if err:
                 return None, err
             scope["places"] = [entry]
+            if str(entry["id"]).startswith("custom_place_"):
+                payload["place"] = entry["id"]
         elif task == "build.structure" and "anchor" in payload:
             anchor = payload.get("anchor")
-            if not isinstance(anchor, str) or not anchor.strip():
-                return None, "拒绝：anchor 必须是 center / corner 或登记地点 ID"
-            if anchor not in ("center", "corner"):
+            if not (isinstance(anchor, str) and anchor.strip() in ("center", "corner")):
                 entry, err = _resolve_place(anchor, "anchor")
                 if err:
                     return None, err
                 if region_bounds is not None:
                     px, py, pz = float(entry["x"]), float(entry["y"]), float(entry["z"])
-                    if not (
-                        region_bounds[0] <= px <= region_bounds[3]
-                        and region_bounds[1] <= py <= region_bounds[4]
-                        and region_bounds[2] <= pz <= region_bounds[5]
-                    ):
-                        return None, f"拒绝：锚点地点 {anchor} 不在区域 {payload.get('region')} 内"
+                    if not _point_in_box((px, py, pz), region_bounds):
+                        return None, f"拒绝：锚点地点 {anchor} 不在区域 {region_label} 内"
                 scope["places"] = [entry]
+                if str(entry["id"]).startswith("custom_place_"):
+                    payload["anchor"] = entry["id"]
         return (scope or None), None
 
     async def submit_task(
@@ -1455,11 +1722,13 @@ class CharacterSkills:
         if len(canonical) > 2000:
             return "拒绝：params 过大"
         anchor = payload.get("anchor")
-        need_places = "place" in payload or (
-            isinstance(anchor, str) and anchor.strip() not in ("", "center", "corner")
-        )
+        anchor_is_relative = isinstance(anchor, str) and anchor.strip() in ("", "center", "corner")
+        need_places = "place" in payload or ("anchor" in payload and not anchor_is_relative)
         place_list = await self.all_places() if need_places else None
-        scope, scope_error = self._resolve_task_scope(payload, place_list=place_list, task=name)
+        # 坐标型 region/place/anchor 会在这里被规范成自定义 scope 项并改写为对应 id；
+        # goal / task_params / 审计仍保留模型传入的原始参数。
+        exec_payload = dict(payload)
+        scope, scope_error = self._resolve_task_scope(exec_payload, place_list=place_list, task=name)
         if scope_error:
             return scope_error
         tid = str(task_id or f"char-task-{uuid.uuid4().hex[:8]}").strip()
@@ -1507,7 +1776,7 @@ class CharacterSkills:
             "scope": self._scope_summary(scope),
         })
         try:
-            run_kwargs: dict[str, Any] = {"run_id": tid, "task": name, "params": payload, "scope": scope}
+            run_kwargs: dict[str, Any] = {"run_id": tid, "task": name, "params": exec_payload, "scope": scope}
             if priority is not None:
                 run_kwargs["priority"] = priority
             result = await client.task_run(**run_kwargs)

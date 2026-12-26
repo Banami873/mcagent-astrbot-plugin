@@ -109,6 +109,8 @@ class PlayerClientConfig:
     places: list[dict[str, Any]] = field(default_factory=list)
     # 任务框架授权区域（name/min/max）；只向任务下发明确登记且被申请的语义区域。
     regions: list[dict[str, Any]] = field(default_factory=list)
+    # 区域列表模式：True=白名单（坐标必须落在已登记区域内）；False=黑名单（已登记区域是禁区）。
+    regions_whitelist: bool = True
 
 
 @dataclass
@@ -411,6 +413,7 @@ def load_config(raw: Mapping[str, Any] | None, env: Mapping[str, str] | None = N
             interact_targets=_parse_interact_targets(player_raw.get("interact_targets")),
             places=_parse_places(player_raw.get("places")),
             regions=_parse_regions(player_raw.get("regions")),
+            regions_whitelist=_as_bool(player_raw.get("regions_whitelist"), True),
         ),
         command_table_path=str(raw.get("command_table_path") or "").strip(),
         data_dir=str(raw.get("data_dir") or "").strip(),

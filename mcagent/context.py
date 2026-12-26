@@ -25,10 +25,11 @@ _EMBODIMENT_LINE = (
     "一次只能有一个改变世界的任务；会等待的动作超时后不要重发（结果未知时也一样），"
     "先查看角色状态核对；未授权或缺少条件会被拒绝，做不到时如实说明。"
     "做游戏里的具体操作前先用 mc_actions 看可用基本动作与任务，再用 mc_do 执行"
-    "（只填语义参数：区域、地点、物品、数量、尺寸、形状等，不填逐块坐标）；"
-    "用户用自然语言提要求时，任务、区域和地点由你从 mc_actions 列出的已注册任务、授权区域与已登记地点里自行选择"
-    "（区域选包含角色当前位置或用户所说范围的那个，多个都包含时选范围最小的），不要让用户点任务名或区域 ID；"
-    "已登记范围都不合适或没有对应任务时，才如实说明并建议请服主登记或开启；"
+    "（只填语义参数：区域、地点、物品、数量、尺寸、形状等；区域和地点既可填已登记名称，也可填坐标，不要填逐块方块清单）；"
+    "用户用自然语言提要求时，任务、区域和地点由你从 mc_actions 列出的已注册任务、授权区域与已登记地点里自行选择，"
+    "也可以按上下文里调用方玩家或角色自身的位置用坐标指定区域/地点"
+    "（比如“周围/这里”就以对方或角色位置为中心取范围，注意任务自身尺寸上限），不要让用户点任务名或区域 ID；"
+    "坐标越界、没有对应任务或没有合适范围时，才如实说明并建议请服主登记或开启；"
     "mc_observe 可只读观察状态、背包、脚边方块、周围可见方块、"
     "附近地标和可见实体（隔墙看不到，可加 block 只看一种方块）；"
     "mc_task 查看或叫停任务：状态里会带结果摘要和备货报价；"
@@ -53,6 +54,9 @@ def build_llm_context(
     mc_chat: bool = False,
     mc_server: str = "",
     autonomy: bool = False,
+    caller_mc_name: str = "",
+    caller_position: str = "",
+    character_position: str = "",
 ) -> str:
     who = (actor_name or sender_name or "").strip() or "对方"
     owner = (owner_name or "").strip()
@@ -81,6 +85,12 @@ def build_llm_context(
         )
         if owner:
             lines.append(f"- 服主是 {owner}；当前在公屏和你说话的是 {who}。")
+        else:
+            lines.append(f"- 当前在公屏和你说话的是 {who}。")
+        if caller_position:
+            lines.append(f"- {who} 在游戏中的位置：{caller_position}。")
+        if character_position:
+            lines.append(f"- 你的角色当前在游戏中的位置：{character_position}。")
         role_line = "管理员（与 QQ 管理员同权）" if actor_role == "admin" else "普通玩家"
         lines.append(f"- 对方身份：{who}，{role_line}。")
         lines.append(SELF_ROLE_LINE)
@@ -102,6 +112,12 @@ def build_llm_context(
             lines.append(f"- 对方 {who} 就是服主 {owner}{approver}。")
         else:
             lines.append(f"- 服主是 {owner}{approver}；当前和你说话的是 {who}。")
+
+    if caller_position:
+        label = f"对方绑定的 MC 玩家 {caller_mc_name}" if caller_mc_name else "对方"
+        lines.append(f"- {label} 在游戏中的位置：{caller_position}。")
+    if character_position:
+        lines.append(f"- 你的角色当前在游戏中的位置：{character_position}。")
 
     if approval_enabled and owner:
         if is_owner_here:

@@ -919,7 +919,15 @@ def test_task_catalog_lists_registered_regions_for_natural_language(env):
     assert "已登记授权区域" in text
     assert "home_yard（x -4..4，y 63..67，z -4..4）" in text
     assert "yard（x -2..2，y 63..67，z -2..2）" in text
-    assert "不要让用户点区域 ID" in text
+    assert "不要让用户点任务名或区域 ID" in text
+    assert "min:[x,y,z]" in text
+
+
+def test_task_catalog_in_blacklist_mode_marks_regions_as_forbidden(env):
+    env.skills.config = make_cfg(regions=TASK_REGIONS, places=TASK_PLACES, regions_whitelist=False)
+    text = run(env.skills.task_catalog())
+    assert "已登记禁区" in text and "黑名单模式" in text
+    assert "已登记授权区域" not in text
 
 
 def test_submit_task_creates_root_binds_run_and_audits(env):
@@ -1780,3 +1788,142 @@ def test_task_status_without_new_fields_output_is_unchanged(env):
     # 只读展示：不触发任何 ack/取消等写动作
     assert {c[0] for c in env.client.calls} <= {"task_run", "task_status", "status"}
 
+
+
+def test_coordinate_region_and_place_resolve_to_custom_scope(env):
+    # 坐标区域落在已登记授权区域内：生成 custom_region_1，发给侧车的参数改写为该项 id
+    out = run(env.skills.submit_task(
+        "terrain.flatten",
+        {"region": {"min": [0, 63, 0], "max": [4, 67, 4]}},
+        task_id="tf-coord",
+        requester="u1",
+    ))
+    assert "已提交任务 terrain.flatten" in out
+    call = [c for c in env.client.calls if c[0] == "task_run"][-1]
+    assert call[3] == {"region": "custom_region_1"}
+    assert call[4] == {"regions": [{
+        "id": "custom_region_1",
+        "min": {"x": 0.0, "y": 63.0, "z": 0.0},
+        "max": {"x": 4.0, "y": 67.0, "z": 4.0},
+    }]}
+    # 审计保留模型传入的原始坐标参数
+    started = next(r for r in env.audit.records if r["kind"] == "character.task.started")
+    assert started["params"] == '{"region":{"max":[4,67,4],"min":[0,63,0]}}'
+    assert env.skills.stop("tf-coord").startswith("已叫停任务 tf-coord")
+
+    # 字符串坐标形式
+    out = run(env.skills.submit_task(
+        "woodcut.gather",
+        {"region": "-2,63,-2,2,67,2", "count": 1},
+        task_id="wc-coord",
+    ))
+    assert "已提交任务 woodcut.gather" in out
+    call = [c for c in env.client.calls if c[0] == "task_run"][-1]
+    assert call[3]["region"] == "custom_region_1"
+    assert call[4]["regions"][0]["min"] == {"x": -2.0, "y": 63.0, "z": -2.0}
+    env.skills.stop("wc-coord")
+
+    # center + radius 形式
+    out = run(env.skills.submit_task(
+        "terrain.flatten",
+        {"region": {"center": [0, 65, 0], "radius": 2}},
+        task_id="tf-center",
+    ))
+    assert "已提交任务 terrain.flatten" in out
+    call = [c for c in env.client.calls if c[0] == "task_run"][-1]
+    assert call[3] == {"region": "custom_region_1"}
+    assert call[4]["regions"][0]["min"] == {"x": -2.0, "y": 63.0, "z": -2.0}
+    assert call[4]["regions"][0]["max"] == {"x": 2.0, "y": 67.0, "z": 2.0}
+    env.skills.stop("tf-center")
+
+    # 坐标地点：move.to 生成 custom_place_1 并改写参数
+    out = run(env.skills.submit_task(
+        "move.to",
+        {"place": {"x": 1, "y": 64, "z": 2, "range": 3}},
+        task_id="mv-coord",
+    ))
+    assert "已提交任务 move.to" in out
+    call = [c for c in env.client.calls if c[0] == "task_run"][-1]
+    assert call[3] == {"place": "custom_place_1"}
+    assert call[4] == {"places": [{"id": "custom_place_1", "x": 1.0, "y": 64.0, "z": 2.0, "range": 3}]}
+    env.skills.stop("mv-coord")
+
+    # 坐标型 build.structure anchor：改写为自定义地点 id，并核对在区域内
+    out = run(env.skills.submit_task(
+        "build.structure",
+        {"region": "home_yard", "anchor": {"x": 1, "y": 64, "z": 1, "range": 1},
+         "shape": "wall", "width": 3, "height": 2, "length": 1},
+        task_id="bs-coord",
+    ))
+    assert "已提交任务 build.structure" in out
+    call = [c for c in env.client.calls if c[0] == "task_run"][-1]
+    assert call[3]["anchor"] == "custom_place_1" and call[3]["region"] == "home_yard"
+    assert call[4]["places"][0]["id"] == "custom_place_1"
+    env.skills.stop("bs-coord")
+
+    # 锚点坐标必须在给定区域内
+    out = run(env.skills.submit_task(
+        "build.structure",
+        {"region": "yard", "anchor": {"x": 3, "y": 64, "z": 4}, "shape": "wall", "width": 3, "height": 2, "length": 1},
+        task_id="bs-coord-out",
+    ))
+    assert "不在区域 yard 内" in out
+    assert env.mgr.get("bs-coord-out") is None
+
+
+def test_coordinate_scope_rejects_outside_whitelist_and_invalid_specs(env):
+    before = len(env.mgr.list_tasks())
+    out = run(env.skills.submit_task(
+        "terrain.flatten", {"region": {"min": [5, 63, 5], "max": [9, 67, 9]}}, task_id="tf-out"
+    ))
+    assert "不在任何已登记授权区域内" in out and "白名单模式" in out
+    out = run(env.skills.submit_task(
+        "terrain.flatten", {"region": {"min": [0, 63, 0], "max": [9, 67, 9]}}, task_id="tf-straddle"
+    ))
+    assert "不在任何已登记授权区域内" in out
+    out = run(env.skills.submit_task("move.to", {"place": [10, 64, 10]}, task_id="mv-out"))
+    assert "不在任何已登记授权区域内" in out
+    out = run(env.skills.submit_task(
+        "terrain.flatten", {"region": {"center": [0, 65, 0]}}, task_id="tf-bad-center"
+    ))
+    assert "拒绝" in out
+    out = run(env.skills.submit_task("terrain.flatten", {"region": "1,2,3"}, task_id="tf-bad-region"))
+    assert "拒绝" in out and "x1,y1,z1,x2,y2,z2" in out
+    out = run(env.skills.submit_task("move.to", {"place": "1,2,3,999"}, task_id="mv-bad-range"))
+    assert "拒绝" in out and "1–64" in out
+    assert len(env.mgr.list_tasks()) == before
+
+
+def test_coordinate_scope_fail_closed_when_whitelist_has_no_regions(env):
+    env.skills.config = make_cfg(regions=[], places=[], regions_whitelist=True)
+    out = run(env.skills.submit_task(
+        "terrain.flatten", {"region": {"min": [0, 63, 0], "max": [4, 67, 4]}}, task_id="tf-empty"
+    ))
+    assert "不在任何已登记授权区域内" in out and "已登记区域：无" in out
+    catalog = run(env.skills.task_catalog())
+    assert "没有登记任何授权区域" in catalog
+
+
+def test_blacklist_mode_treats_registered_regions_as_forbidden(env):
+    env.skills.config = make_cfg(regions=TASK_REGIONS, places=TASK_PLACES, regions_whitelist=False)
+
+    # 禁区外坐标允许
+    out = run(env.skills.submit_task(
+        "terrain.flatten", {"region": {"min": [5, 63, 5], "max": [9, 67, 9]}}, task_id="bl-ok"
+    ))
+    assert "已提交任务 terrain.flatten" in out
+    call = [c for c in env.client.calls if c[0] == "task_run"][-1]
+    assert call[3] == {"region": "custom_region_1"}
+    assert call[4]["regions"][0]["id"] == "custom_region_1"
+    env.skills.stop("bl-ok")
+
+    before = len(env.mgr.list_tasks())
+    out = run(env.skills.submit_task(
+        "terrain.flatten", {"region": {"min": [0, 63, 0], "max": [5, 67, 5]}}, task_id="bl-hit"
+    ))
+    assert "与禁区" in out and "黑名单模式" in out
+    out = run(env.skills.submit_task("woodcut.gather", {"region": "home_yard"}, task_id="bl-name"))
+    assert "黑名单模式下是禁区" in out
+    out = run(env.skills.submit_task("move.to", {"place": [0, 64, 0]}, task_id="bl-place"))
+    assert "位于禁区" in out and "黑名单模式" in out
+    assert len(env.mgr.list_tasks()) == before

@@ -76,7 +76,9 @@ def test_embodiment_note_only_when_enabled():
     assert "未授权或缺少条件会被拒绝" in on
     assert "主动下线" in on and "叫醒上线" in on
     assert "mc_actions" in on and "mc_do" in on and "mc_observe" in on and "mc_task" in on
-    assert "不填逐块坐标" in on
+    assert "不填逐块坐标" not in on
+    assert "不要填逐块方块清单" in on
+    assert "按上下文里调用方玩家或角色自身的位置用坐标指定区域/地点" in on
     assert "不要让用户点任务名或区域 ID" in on
     # Stage 2: the context note no longer enumerates tool names or repeats their schemas;
     # actions live in the tool description itself.
@@ -103,3 +105,35 @@ def test_wake_note_reports_success_already_online_and_failure():
     assert "不要谎称" in failed
     assert build_wake_note(None) == ""
     assert build_wake_note({}) == ""
+
+
+def test_mc_chat_context_includes_caller_and_character_positions():
+    note = build_llm_context(
+        is_private=False,
+        adapter_id="mcagent_mc",
+        sender_name="Alice",
+        actor_name="Alice",
+        actor_role="member",
+        owner_name="Owner",
+        mc_chat=True,
+        mc_server="测试服",
+        embodiment_enabled=True,
+        caller_position="(10.00, 64.00, 20.00)",
+        character_position="(1.00, 65.00, 2.00)",
+    )
+    assert "Alice 在游戏中的位置：(10.00, 64.00, 20.00)" in note
+    assert "你的角色当前在游戏中的位置：(1.00, 65.00, 2.00)" in note
+
+
+def test_qq_context_includes_bound_player_position():
+    note = build_llm_context(
+        is_private=True,
+        sender_name="Alice",
+        actor_name="Alice",
+        actor_role="member",
+        owner_name="Owner",
+        caller_mc_name="AliceMC",
+        caller_position="(3.00, 64.00, 4.00)",
+    )
+    assert "对方绑定的 MC 玩家 AliceMC 在游戏中的位置：(3.00, 64.00, 4.00)" in note
+    assert "你的角色当前在游戏中的位置" not in note

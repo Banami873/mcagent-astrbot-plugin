@@ -545,3 +545,62 @@ def test_wake_handler_skips_mc_platform():
 
     asyncio.run(main.MCAgentPlugin.on_character_wake(plugin, FakeMcEvent()))
     assert skills.calls == []
+
+
+def test_on_llm_request_injects_caller_and_character_positions_in_mc_chat():
+    main = _load_plugin_main()
+    plugin = SimpleNamespace()
+    plugin.cfg = SimpleNamespace(
+        owner_name="Owner",
+        features=SimpleNamespace(approval=True, tools=True),
+        link=SimpleNamespace(request_timeout_seconds=2.0),
+    )
+    plugin.router = SimpleNamespace(is_llm=lambda adapter_id: adapter_id == MC_PLATFORM_ID)
+    plugin.identity = IdentityService(_cfg())
+    plugin.skills = SimpleNamespace(
+        probe_status=lambda timeout=1.0: asyncio.sleep(0, result={
+            "state": "connected",
+            "self": {"x": 1.0, "y": 65.0, "z": 2.0},
+        })
+    )
+
+    class FakeLink:
+        def is_connected(self):
+            return True
+
+        async def request(self, method, params=None, timeout=5.0):
+            assert method == "player.get" and params == {"player": "Alice"}
+            return {"name": "Alice", "position": {"x": 10.0, "y": 64.0, "z": 20.0}}
+
+    plugin.link = FakeLink()
+    plugin.conversation = None
+    plugin.audit = None
+    plugin._resolve_actor = types.MethodType(main.MCAgentPlugin._resolve_actor, plugin)
+
+    class FakeMcEvent:
+        def get_platform_id(self):
+            return MC_PLATFORM_ID
+
+        def get_sender_id(self):
+            return "Alice"
+
+        def get_sender_name(self):
+            return "Alice"
+
+        def is_private_chat(self):
+            return False
+
+        def get_group_id(self):
+            return "node-1"
+
+        def get_extra(self, key=None, default=None):
+            if key == "mcagent_mc_server":
+                return "测试服"
+            if key is None:
+                return {}
+            return default
+
+    req = SimpleNamespace(system_prompt="BASE")
+    asyncio.run(main.MCAgentPlugin.on_llm_request(plugin, FakeMcEvent(), req))
+    assert "Alice 在游戏中的位置：(10.00, 64.00, 20.00)" in req.system_prompt
+    assert "你的角色当前在游戏中的位置：(1.00, 65.00, 2.00)" in req.system_prompt

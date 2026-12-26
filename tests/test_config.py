@@ -241,3 +241,13 @@ def test_regions_parse_task_authorization_boxes():
         "min": {"x": -4.0, "y": 63.0, "z": -4.0},
         "max": {"x": 4.0, "y": 67.0, "z": 4.0},
     }]
+
+
+def test_regions_whitelist_defaults_true_and_parses_false():
+    cfg = load_config(make_raw(player_client={"base_url": "http://127.0.0.1:8765"}), env={})
+    assert cfg.player_client.regions_whitelist is True
+    cfg = load_config(
+        make_raw(player_client={"base_url": "http://127.0.0.1:8765", "regions_whitelist": False}),
+        env={},
+    )
+    assert cfg.player_client.regions_whitelist is False

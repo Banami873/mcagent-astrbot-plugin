@@ -599,7 +599,7 @@
         "description": "任务授权区域（name/min/max）",
         "type": "template_list",
         "default": [],
-        "hint": "只向任务下发被申请的语义区域；min/max 为 x/y/z 边界角点。未登记区域的写操作按 fail-closed 拒绝。",
+        "hint": "白名单模式下是唯一允许操作的区域；黑名单模式下是禁区。min/max 为 x/y/z 边界角点。区域名可直接填在任务参数 region 里。",
         "templates": {
           "region": {
             "name": "区域",
@@ -623,6 +623,12 @@
             }
           }
         }
+      },
+      "regions_whitelist": {
+        "description": "区域列表模式（白名单/黑名单）",
+        "type": "bool",
+        "default": true,
+        "hint": "true=白名单：任务坐标范围必须完整落在已登记区域内，登记区域名可直接选用；false=黑名单：已登记区域是禁区，坐标不得与禁区重叠，也不能按名称选用。白名单模式且未登记区域时坐标请求会被拒绝。"
       }
     }
   },
