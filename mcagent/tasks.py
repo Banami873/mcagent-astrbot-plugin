@@ -17,6 +17,7 @@ ACTIVE_STATUSES = ("pending", "running", "paused", "unknown_result")
 # 占根任务槽的状态：paused 不占槽（暂停的任务留在表里，仍可查询和叫停，但不阻止提交新任务）。
 SLOT_STATUSES = ("pending", "running", "unknown_result")
 FINAL_STATUSES = ("completed", "stopped", "rejected", "missing_skill", "failed")
+ORIGIN_KINDS = ("", "qq", "mc", "autonomous")
 
 
 @dataclass(frozen=True)
@@ -51,6 +52,38 @@ class TaskManager:
         )
         return dict(rows[0]) if rows else None
 
+    def unnotified_final_tasks(self) -> list[dict[str, Any]]:
+        """自然结束（成功/失败/缺料停下）且尚未通知、有发起处的根任务。"""
+
+        rows = self.state.query(
+            """
+            SELECT * FROM task
+            WHERE notified=0 AND origin_kind!=''
+              AND (status IN ('completed', 'failed') OR (status='paused' AND run_status='blocked'))
+            ORDER BY updated_at, task_id
+            """
+        )
+        return [dict(r) for r in rows]
+
+    def mark_notified(self, task_id: str) -> bool:
+        with self.state.transaction() as conn:
+            cur = conn.execute(
+                "UPDATE task SET notified=1 WHERE task_id=? AND notified=0",
+                (str(task_id),),
+            )
+            return cur.rowcount == 1
+
+    def set_notify_detail(self, task_id: str, detail: str) -> TaskResult:
+        text = str(detail or "").strip()
+        task = self.get(task_id)
+        if task is None:
+            return TaskResult(False, False, None, "任务不存在")
+        if not text:
+            return TaskResult(False, False, task, "通知摘要为空")
+        with self.state.transaction() as conn:
+            conn.execute("UPDATE task SET notify_detail=? WHERE task_id=?", (text, task_id))
+        return TaskResult(True, False, self.get(task_id), "")
+
     # ------------------------------------------------------------------ mutations
     def submit(
         self,
@@ -64,6 +97,8 @@ class TaskManager:
         action_scope: str = "",
         quantity: int = 1,
         evidence_ref: str = "",
+        origin_kind: str = "",
+        origin_ref: str = "",
     ) -> TaskResult:
         tid = str(task_id or "").strip()
         text_goal = str(goal or "").strip()
@@ -71,6 +106,9 @@ class TaskManager:
             return TaskResult(False, False, None, "缺少任务号或目标")
         if source not in {"user", "autonomous"}:
             return TaskResult(False, False, None, "来源必须是 user 或 autonomous")
+        kind = str(origin_kind or "").strip().lower()
+        if kind not in ORIGIN_KINDS:
+            return TaskResult(False, False, None, "发起处必须是 qq、mc 或 autonomous")
         existing = self.get(tid)
         if existing is not None:
             if existing["goal"] != text_goal:
@@ -83,11 +121,13 @@ class TaskManager:
             conn.execute(
                 """
                 INSERT INTO task(task_id, source, requester, world, dimension, goal, action_scope,
-                                 quantity, status, remaining_count, evidence_ref, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?)
+                                 quantity, status, remaining_count, evidence_ref,
+                                 origin_kind, origin_ref, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?)
                 """,
                 (tid, source, requester, world, dimension, text_goal, action_scope,
-                 int(quantity), int(quantity), evidence_ref, now, now),
+                 int(quantity), int(quantity), evidence_ref,
+                 kind, str(origin_ref or "").strip(), now, now),
             )
         return TaskResult(True, True, self.get(tid), "已创建")
 
