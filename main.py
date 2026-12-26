@@ -76,6 +76,7 @@ from .mcagent.link.server import (
     LinkServer,
     LinkTimeout,
 )
+from .mcagent.mcp_gate import apply_mcp_policy
 from .mcagent.pipeline import PolicyEngine
 from .mcagent.player_client import connection_state, create_player_client
 from .mcagent.rules import CommandPolicy
@@ -1319,6 +1320,19 @@ class MCAgentPlugin(Star):
                             func_tool.remove_tool(name)
                     if actor.role != "admin":
                         func_tool.remove_tool("mc_command_exec")
+                mcp_removed = apply_mcp_policy(
+                    func_tool,
+                    getattr(self.cfg, "mcp", None),
+                    is_admin=(actor.role == "admin"),
+                )
+                if mcp_removed and self.audit is not None:
+                    self.audit.write(
+                        {
+                            "kind": "mcp.tools_filtered",
+                            "role": actor.role,
+                            "removed": mcp_removed,
+                        }
+                    )
             if self.conversation is not None:
                 if event.is_private_chat():
                     policy = self.conversation.recall_for(

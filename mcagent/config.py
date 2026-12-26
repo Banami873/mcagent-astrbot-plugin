@@ -122,6 +122,21 @@ class FeaturesConfig:
 
 
 @dataclass
+class McpServerConfig:
+    name: str = ""
+    allow_tools: tuple[str, ...] = ()
+    admin_only: bool = True
+
+
+@dataclass
+class McpConfig:
+    """外部 MCP 工具的可见性策略（AstrBot 原生 MCP 客户端负责连接与调用）。"""
+
+    enabled: bool = False
+    servers: list[McpServerConfig] = field(default_factory=list)
+
+
+@dataclass
 class BridgeConfig:
     mc_to_qq_prefix: str = "[MC]"
     qq_to_mc_prefix: str = "[QQ]"
@@ -161,6 +176,7 @@ class Config:
     small_ai: SmallAIConfig = field(default_factory=SmallAIConfig)
     limits: LimitsConfig = field(default_factory=LimitsConfig)
     features: FeaturesConfig = field(default_factory=FeaturesConfig)
+    mcp: McpConfig = field(default_factory=McpConfig)
     bridge: BridgeConfig = field(default_factory=BridgeConfig)
     admins: list[AdminConfig] = field(default_factory=list)
     # 唯一审批人（服主）：填入 admins 中服主条目的 name；配置后所有 T2 审批只归该服主。
@@ -254,6 +270,7 @@ def load_config(raw: Mapping[str, Any] | None, env: Mapping[str, str] | None = N
     small_ai_raw = dict(raw.get("small_ai") or raw.get("policy", {}).get("small_ai") or {})
     limits_raw = dict(raw.get("limits") or {})
     features_raw = dict(raw.get("features") or {})
+    mcp_raw = dict(raw.get("mcp") or {})
     bridge_raw = dict(raw.get("bridge") or {})
     audit_raw = dict(raw.get("audit") or {})
     budget_raw = dict(raw.get("budget") or {})
@@ -332,6 +349,10 @@ def load_config(raw: Mapping[str, Any] | None, env: Mapping[str, str] | None = N
             privacy=_as_bool(features_raw.get("privacy"), False),
             conversation=_as_bool(features_raw.get("conversation"), False),
         ),
+        mcp=McpConfig(
+            enabled=_as_bool(mcp_raw.get("enabled"), False),
+            servers=_parse_mcp_servers(mcp_raw.get("servers")),
+        ),
         bridge=BridgeConfig(
             mc_to_qq_prefix=str(bridge_raw.get("mc_to_qq_prefix") or "[MC]").strip() or "[MC]",
             qq_to_mc_prefix=str(bridge_raw.get("qq_to_mc_prefix") or "[QQ]").strip() or "[QQ]",
@@ -382,6 +403,40 @@ def load_config(raw: Mapping[str, Any] | None, env: Mapping[str, str] | None = N
 
     validate_config(cfg)
     return cfg
+
+
+def _parse_mcp_servers(value: Any) -> list[McpServerConfig]:
+    if value is None or value == "":
+        return []
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except json.JSONDecodeError as exc:
+            raise ConfigError("mcp.servers 不是合法的 JSON") from exc
+    if not isinstance(value, list):
+        raise ConfigError("mcp.servers 必须是列表")
+    out: list[McpServerConfig] = []
+    seen: set[str] = set()
+    for item in value:
+        if not isinstance(item, dict):
+            raise ConfigError("mcp.servers 的每一项必须是对象")
+        name = str(item.get("name") or "").strip()
+        if not name:
+            raise ConfigError("mcp.servers 每一项需要 name")
+        if name in seen:
+            raise ConfigError(f"mcp.servers 重复的服务器名：{name}")
+        seen.add(name)
+        allow_tools = tuple(
+            dict.fromkeys(_as_str_list(item.get("allow_tools"), f"mcp.servers[{name}].allow_tools"))
+        )
+        out.append(
+            McpServerConfig(
+                name=name,
+                allow_tools=allow_tools,
+                admin_only=_as_bool(item.get("admin_only"), True),
+            )
+        )
+    return out
 
 
 def _parse_interact_targets(value: Any) -> tuple[str, ...]:

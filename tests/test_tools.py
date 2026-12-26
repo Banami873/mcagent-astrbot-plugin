@@ -607,6 +607,33 @@ def test_on_llm_request_hides_unavailable_tools_per_request():
     assert "角色控制已启用" not in prompt
 
 
+def test_on_llm_request_applies_mcp_allowlist_and_admin_only():
+    event = FakeEvent()
+
+    def run(actor, *, enabled=True):
+        plugin = _plugin(actor=actor, skills=FakeSkills())
+        plugin.cfg.mcp = SimpleNamespace(
+            enabled=enabled,
+            servers=[SimpleNamespace(name="community", allow_tools=("observe",), admin_only=True)],
+        )
+        req = SimpleNamespace(
+            system_prompt="BASE",
+            func_tool=_toolset(
+                "mc_status", "other_tool",
+                "mcp__community__observe", "mcp__community__dig", "mcp__unknown__observe",
+            ),
+        )
+        asyncio.run(plugin.on_llm_request(event, req))
+        return {t.name for t in req.func_tool.tools}
+
+    assert run(_actor(role="admin")) == {"mc_status", "other_tool", "mcp__community__observe"}
+    assert run(_actor(role="member")) == {"mc_status", "other_tool"}
+    assert run(_actor(role="member"), enabled=False) == {
+        "mc_status", "other_tool",
+        "mcp__community__observe", "mcp__community__dig", "mcp__unknown__observe",
+    }
+
+
 def test_mc_character_task_actions_validate_and_dispatch():
     skills = FakeSkills()
     plugin = _plugin(skills=skills)
