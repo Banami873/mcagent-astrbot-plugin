@@ -1584,3 +1584,191 @@ def test_submit_task_dry_run_waits_for_quote(env):
     call = [c for c in env.client.calls if c[0] == "task_run"][-1]
     assert call[3] == {"region": "yard", "dry_run": True}
     assert env.mgr.get("td1")["status"] == "completed"
+
+
+# ---------------------------------------------------------------- material_request / suspended / needs 只读展示
+def test_format_task_result_data_renders_material_request_summary():
+    from mcagent.skills import format_task_result_data
+
+    summary = "整平缺 dirt 2 个，可备料 gravel/hand 或换方案"
+    data = {
+        "missing": [{"item": "dirt", "need": 2, "have": 0, "shortfall": 2}],
+        "recommended": None,
+        "closest": "hand",
+        "quote_text": "gravel(砂砾): dirt 0/2(缺 2)\nhand(手填): dirt 0/2(缺 2)",
+        "material_request": {
+            "summary": summary,
+            "items": [{"item": "dirt", "need": 2, "have": 0, "shortfall": 2}],
+            "options": ["gravel", "hand"],
+            "quote_text": "gravel(砂砾): dirt 0/2(缺 2)\nhand(手填): dirt 0/2(缺 2)",
+        },
+    }
+    out = format_task_result_data(data, "missing_materials")
+    assert summary in out
+    # summary 未覆盖的缺口与报价仍保留
+    assert "缺口：dirt 缺 2（有 0，需 2）" in out
+    assert "备货报价：" in out and "gravel(砂砾): dirt 0/2(缺 2)" in out
+    assert "推荐方案：无（都缺料）；缺口最少：hand" in out
+
+
+def test_format_task_result_data_summary_dedupes_gap_and_quote_and_keeps_truncation():
+    from mcagent.skills import TASK_RESULT_MAX_CHARS, format_task_result_data
+
+    summary = (
+        "整平缺料：dirt 缺 2（有 0，需 2）；备货报价：gravel(砂砾): dirt 0/2(缺 2)；"
+        "hand(手填): dirt 0/2(缺 2)"
+    )
+    data = {
+        "missing": [{"item": "dirt", "need": 2, "have": 0, "shortfall": 2}],
+        "recommended": "gravel",
+        "closest": "gravel",
+        "quote_text": "gravel(砂砾): dirt 0/2(缺 2)\nhand(手填): dirt 0/2(缺 2)",
+        "material_request": {"summary": summary, "quote_text": "gravel(砂砾): dirt 0/2(缺 2)\nhand(手填): dirt 0/2(缺 2)"},
+    }
+    out = format_task_result_data(data, "missing_materials")
+    assert out.startswith(summary)
+    # 已被 summary 覆盖的缺口/报价行不重复堆叠
+    assert out.count("缺口：") == 0
+    assert out.count("备货报价：") == 1
+    assert out.count("gravel(砂砾): dirt 0/2(缺 2)") == 1
+    assert "推荐方案：gravel" in out
+
+    # 超长 summary 仍按 900 字截断
+    long_summary = "缺料" * 600
+    out2 = format_task_result_data({"material_request": {"summary": long_summary}}, "missing_materials")
+    assert len(out2) <= TASK_RESULT_MAX_CHARS and out2.endswith("…")
+
+
+def test_format_task_result_data_without_material_request_is_unchanged():
+    from mcagent.skills import format_task_result_data
+
+    data = {
+        "missing": [{"item": "dirt", "need": 2, "have": 0, "shortfall": 2}],
+        "recommended": None,
+        "closest": "hand",
+        "quote_text": "hand(手填): dirt 0/2(缺 2)",
+    }
+    expected = (
+        "缺口：dirt 缺 2（有 0，需 2）\n"
+        "备货报价：\nhand(手填): dirt 0/2(缺 2)\n"
+        "推荐方案：无（都缺料）；缺口最少：hand\n"
+        "可按报价告知用户备料，或用 option 换方案后重新提交；dry_run=true 只勘察不施工。"
+    )
+    assert format_task_result_data(data, "missing_materials") == expected
+    # summary 空白等同于没有 summary
+    assert format_task_result_data({"material_request": {"summary": "   "}}, "") == ""
+    assert format_task_result_data({"quote_text": "hand(手填): dirt 1/1 [可开工]"}, "") == (
+        "备货报价：\nhand(手填): dirt 1/1 [可开工]"
+    )
+
+
+def test_task_status_notes_suspended_by_self_defense(env):
+    run(env.skills.submit_task("terrain.flatten", {"region": "yard"}, task_id="ts-susp"))
+    env.client.task_status_result = {
+        "runs": [{"run_id": "ts-susp", "task": "terrain.flatten", "state": "suspended", "attempts": 1, "preempted": 0}],
+        "active": None,
+        "suspended": [{
+            "run_id": "ts-susp", "task": "terrain.flatten", "state": "suspended", "attempts": 1, "preempted": 0,
+        }],
+        "needs": [],
+    }
+    out = run(env.skills.task_status("ts-susp"))
+    assert "被自保反射暂停（威胁解除后自动恢复）" in out
+    assert "已从自保抢占恢复" not in out
+    # 任一 suspended 条目 state=='suspended' 也触发提示
+    env.client.task_status_result = {
+        "runs": [{"run_id": "ts-susp", "state": "suspended"}],
+        "active": None,
+        "suspended": [{"run_id": "other-run", "task": "x", "state": "suspended", "attempts": 1, "preempted": 0}],
+        "needs": [],
+    }
+    assert "被自保反射暂停（威胁解除后自动恢复）" in run(env.skills.task_status("ts-susp"))
+
+
+def test_task_status_notes_recovery_from_self_defense_preemption(env):
+    run(env.skills.submit_task("woodcut.gather", {"region": "yard"}, task_id="ts-rec"))
+    env.client.task_status_result = {
+        "runs": [{"run_id": "ts-rec", "state": "running", "attempts": 2, "preempted": 1}],
+        "active": "ts-rec",
+        "suspended": [],
+        "needs": [],
+    }
+    out = run(env.skills.task_status("ts-rec"))
+    assert "已从自保抢占恢复（第 2 次尝试）" in out
+    assert "被自保反射暂停" not in out
+
+    # attempts==1 或 preempted==0 不提示
+    env.client.task_status_result = {
+        "runs": [{"run_id": "ts-rec", "state": "running", "attempts": 1, "preempted": 1}],
+        "active": "ts-rec", "suspended": [], "needs": [],
+    }
+    assert "已从自保抢占恢复" not in run(env.skills.task_status("ts-rec"))
+    env.client.task_status_result = {
+        "runs": [{"run_id": "ts-rec", "state": "running", "attempts": 3, "preempted": 0}],
+        "active": "ts-rec", "suspended": [], "needs": [],
+    }
+    assert "已从自保抢占恢复" not in run(env.skills.task_status("ts-rec"))
+
+    # finished 的 run 也提示恢复
+    env.client.task_status_result = {
+        "runs": [{
+            "run_id": "ts-rec", "state": "finished", "result_status": "succeeded",
+            "attempts": 3, "preempted": 2,
+        }],
+        "active": None, "suspended": [], "needs": [],
+    }
+    out = run(env.skills.task_status("ts-rec"))
+    assert "状态 completed" in out
+    assert "已从自保抢占恢复（第 3 次尝试）" in out
+
+
+def test_task_status_appends_pending_needs_summary_max_three(env):
+    run(env.skills.submit_task("woodcut.gather", {"region": "yard"}, task_id="ts-needs"))
+    env.client.task_status_result = {
+        "runs": [{"run_id": "ts-needs", "state": "finished", "result_status": "blocked", "result_reason": "missing_materials"}],
+        "active": None,
+        "suspended": [],
+        "needs": [
+            {"summary": "缺料一：缺 dirt 2"},
+            {"summary": "缺料二：缺 cobblestone 4"},
+            {"summary": "缺料三：缺 stick 1"},
+            {"summary": "缺料四：缺 glass 8"},
+        ],
+    }
+    out = run(env.skills.task_status("ts-needs"))
+    assert "缺料一：缺 dirt 2" in out and "缺料三：缺 stick 1" in out
+    assert "缺料四：缺 glass 8" not in out
+    assert "待处理缺料：" in out
+
+    # 兼容嵌套 request.summary 与空白摘要
+    env.client.task_status_result = {
+        "runs": [{"run_id": "ts-needs", "state": "finished", "result_status": "blocked", "result_reason": "missing_materials"}],
+        "active": None,
+        "suspended": [],
+        "needs": [{"summary": "  "}, {"request": {"summary": "嵌套缺料摘要"}}],
+    }
+    assert "嵌套缺料摘要" in run(env.skills.task_status("ts-needs"))
+
+
+def test_task_status_without_new_fields_output_is_unchanged(env):
+    run(env.skills.submit_task("woodcut.gather", {"region": "yard"}, task_id="ts-plain"))
+    env.client.task_status_result = {
+        "runs": [{"run_id": "ts-plain", "state": "finished", "result_status": "succeeded"}],
+        "active": None,
+        "suspended": [],
+    }
+    out = run(env.skills.task_status("ts-plain"))
+    assert out == "任务 ts-plain：状态 completed；任务名 woodcut.gather；运行 ts-plain；后端 succeeded；步骤 intent:task_run"
+    assert "被自保反射暂停" not in out and "已从自保抢占恢复" not in out and "待处理缺料" not in out
+
+    # 既有「后端未找到该运行」note 保留，且仍可附带 needs 摘要
+    run(env.skills.submit_task("mine.collect", {}, task_id="ts-missing"))
+    env.client.task_status_result = {
+        "runs": [], "active": None, "suspended": [], "needs": [{"summary": "缺料摘要"}],
+    }
+    out = run(env.skills.task_status("ts-missing"))
+    assert "后端未找到该运行" in out and "不自动重发" in out
+    assert "缺料摘要" in out
+    # 只读展示：不触发任何 ack/取消等写动作
+    assert {c[0] for c in env.client.calls} <= {"task_run", "task_status", "status"}
+

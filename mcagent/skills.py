@@ -280,18 +280,30 @@ def format_task_result_data(data: Any, reason: str = "") -> str:
         if water:
             head += f"，水格 {water.get('total', 0)}（最深 {water.get('max_depth', 0)} 格）"
         lines.append(head)
+    # 后端待处理缺料请求的一行可播报摘要：优先输出，作为去重基准，避免与缺口/报价重复堆叠
+    material = data.get("material_request") if isinstance(data.get("material_request"), dict) else None
+    summary_raw = material.get("summary") if material else None
+    summary = summary_raw.strip() if isinstance(summary_raw, str) else ""
+    if summary:
+        lines.append(summary)
     missing = data.get("missing")
     if isinstance(missing, list) and missing:
         parts: list[str] = []
         for item in missing:
             if not isinstance(item, dict):
                 continue
-            parts.append(f"{item.get('item')} 缺 {item.get('shortfall')}（有 {item.get('have')}，需 {item.get('need')}）")
+            part = f"{item.get('item')} 缺 {item.get('shortfall')}（有 {item.get('have')}，需 {item.get('need')}）"
+            if summary and part in summary:
+                continue
+            parts.append(part)
         if parts:
             lines.append("缺口：" + "、".join(parts))
     quote_text = data.get("quote_text")
     if isinstance(quote_text, str) and quote_text.strip():
-        lines.append("备货报价：\n" + quote_text.strip())
+        quote_body = quote_text.strip()
+        quote_lines = [row for row in quote_body.splitlines() if row.strip()]
+        if not (summary and quote_lines and all(row.strip() in summary for row in quote_lines)):
+            lines.append("备货报价：\n" + quote_body)
     recommended = data.get("recommended")
     closest = data.get("closest")
     if recommended or closest:
@@ -1581,6 +1593,50 @@ class CharacterSkills:
                                 self.tasks.set_run_status(tid, str(run.get("state") or "running"))
                         result_text = format_task_result_data(run.get("result_data"), run_reason)
                         task = self.tasks.get(tid) or task
+                    # 只读展示：自保反射暂停 / 抢占恢复 / 待处理缺料（不做 ack 或任何写动作）
+                    suspended = data.get("suspended")
+                    susp_entry = None
+                    if isinstance(suspended, list):
+                        for entry in suspended:
+                            if not isinstance(entry, dict):
+                                continue
+                            if str(entry.get("run_id") or "") == run_id or entry.get("state") == "suspended":
+                                susp_entry = entry
+                                break
+                    if susp_entry is not None:
+                        notes.append("被自保反射暂停（威胁解除后自动恢复）")
+                    for candidate in (run, susp_entry):
+                        if not isinstance(candidate, dict):
+                            continue
+                        if str(candidate.get("state") or "") not in ("running", "finished"):
+                            continue
+                        attempts = candidate.get("attempts")
+                        preempted = candidate.get("preempted")
+                        if isinstance(attempts, bool) or isinstance(preempted, bool):
+                            continue
+                        try:
+                            attempts_n = int(attempts or 0)
+                            preempted_n = int(preempted or 0)
+                        except (TypeError, ValueError):
+                            continue
+                        if attempts_n > 1 and preempted_n > 0:
+                            notes.append(f"已从自保抢占恢复（第 {attempts_n} 次尝试）")
+                            break
+                    needs = data.get("needs")
+                    if isinstance(needs, list) and needs:
+                        summaries: list[str] = []
+                        for need in needs:
+                            if not isinstance(need, dict):
+                                continue
+                            text = need.get("summary")
+                            if not (isinstance(text, str) and text.strip()):
+                                req = need.get("request")
+                                text = req.get("summary") if isinstance(req, dict) else None
+                            if isinstance(text, str) and text.strip():
+                                summaries.append(text.strip())
+                        if summaries:
+                            tail = f"（共 {len(summaries)} 条）" if len(summaries) > 3 else ""
+                            notes.append("待处理缺料：" + "；".join(summaries[:3]) + tail)
                 except PlayerClientError as exc:
                     notes.append(f"后端状态查询失败：{exc}")
         parts = [f"任务 {tid}：状态 {task['status']}"]
