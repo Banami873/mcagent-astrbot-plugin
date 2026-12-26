@@ -152,6 +152,10 @@ class FakeSkills:
         self.calls.append(("come_online", requester))
         return dict(self.wake_result)
 
+    async def say(self, text):
+        self.calls.append(("say", text))
+        return "已在游戏内发言"
+
 
 class FakeBridge:
     def __init__(self):
@@ -204,6 +208,7 @@ def _fake_plugin(main, *, skills, cfg=None, published=None, platform=True, monke
     plugin._mc_turn_started = 0.0
     plugin._mc_turn_idle = asyncio.Event()
     plugin._mc_turn_idle.set()
+    plugin._mc_turn_release_task = None
     plugin._tasks = set()
     for name in (
         "_warn_mc_chat_once",
@@ -211,9 +216,13 @@ def _fake_plugin(main, *, skills, cfg=None, published=None, platform=True, monke
         "_mc_chat_mentions",
         "_handle_mc_chat",
         "_enter_mc_chat_llm",
+        "_deliver_mc_chat",
+        "_publish_task_notification_mc",
         "_mc_turn_active",
+        "_cancel_mc_turn_release",
         "_begin_mc_turn",
         "_end_mc_turn",
+        "_schedule_mc_turn_release",
         "_spawn",
         "_publish_mc_chat_when_idle",
     ):
@@ -289,6 +298,21 @@ def test_mentioned_message_waits_for_busy_mc_turn_then_publishes(monkeypatch):
         assert any(r.get("kind") == "mc_chat.enter_llm" and r.get("published") for r in plugin.audit.records)
 
     asyncio.run(scenario())
+
+
+def test_task_notification_mc_speaks_via_character_say(monkeypatch):
+    main = _load_plugin_main()
+    published = []
+    plugin = _fake_plugin(main, skills=FakeSkills(CONNECTED), published=published, monkeypatch=monkeypatch)
+    ok = asyncio.run(
+        plugin._publish_task_notification_mc(
+            server_id="node-1", server_name="测试服", player="Mono_official",
+            text="woodcut.gather已完成（任务 t1）",
+        )
+    )
+    assert ok is True
+    assert published == [], "通知不能注入成入站消息"
+    assert plugin.skills.calls == [("say", "woodcut.gather已完成（任务 t1）")]
 
 
 def test_mentioned_message_wakes_manual_exit_then_publishes(monkeypatch):

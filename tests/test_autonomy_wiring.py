@@ -357,18 +357,22 @@ def make_plugin(main, *, cfg=None, skills=None, tasks=None, autonomy=None, link=
     plugin._mc_turn_started = 0.0
     plugin._mc_turn_idle = asyncio.Event()
     plugin._mc_turn_idle.set()
+    plugin._mc_turn_release_task = None
     plugin._tasks = set()
     plugin.sent_qq = []
     for name in (
         "_resolve_actor",
         "_warn_mc_chat_once",
         "_mc_turn_active",
+        "_cancel_mc_turn_release",
         "_begin_mc_turn",
         "_end_mc_turn",
+        "_schedule_mc_turn_release",
         "_spawn",
         "on_llm_request",
         "on_llm_response",
         "on_autonomy_result",
+        "on_turn_decorated",
         "on_agent_done",
         "_maybe_run_autonomy",
         "_execute_autonomy_decision",
@@ -496,19 +500,37 @@ def test_autonomy_decide_releases_turn_when_queue_fails():
     assert plugin._mc_turn_idle.is_set()
 
 
-def test_on_agent_done_releases_mc_turn_only_for_mc_platform():
+def test_on_agent_done_delays_release_and_turn_decorated_releases_after_segments():
     main = _load_plugin_main()
     plugin = make_plugin(main)
     qq_event = SimpleNamespace(
         get_platform_id=lambda: "default",
         get_extra=lambda key=None, default=None: default,
     )
-    plugin._begin_mc_turn()
-    run(main.MCAgentPlugin.on_agent_done(plugin, qq_event))
-    assert plugin._mc_turn_busy is True
-    run(main.MCAgentPlugin.on_agent_done(plugin, FakeEvent()))
-    assert plugin._mc_turn_busy is False
-    assert plugin._mc_turn_idle.is_set()
+
+    async def scenario():
+        old_settle = main.MC_TURN_SETTLE_SECONDS
+        main.MC_TURN_SETTLE_SECONDS = 0.01
+        try:
+            plugin._begin_mc_turn()
+            await main.MCAgentPlugin.on_agent_done(plugin, qq_event)
+            assert plugin._mc_turn_busy is True
+            await main.MCAgentPlugin.on_agent_done(plugin, FakeEvent())
+            assert plugin._mc_turn_busy is True, "on_agent_done 不能立刻释放，要等整轮收尾"
+            await asyncio.sleep(0.05)
+            assert plugin._mc_turn_busy is False
+            assert plugin._mc_turn_idle.is_set()
+        finally:
+            main.MC_TURN_SETTLE_SECONDS = old_settle
+
+        plugin._begin_mc_turn()
+        await main.MCAgentPlugin.on_turn_decorated(plugin, qq_event)
+        assert plugin._mc_turn_busy is True
+        await main.MCAgentPlugin.on_turn_decorated(plugin, FakeEvent())
+        assert plugin._mc_turn_busy is False
+        assert plugin._mc_turn_idle.is_set()
+
+    run(scenario())
 
 
 def test_maybe_run_autonomy_skips_while_mc_turn_busy(tmp_path, monkeypatch):

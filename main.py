@@ -110,6 +110,8 @@ AUTONOMY_TURN_TIMEOUT = 120.0
 # 同一 MC 公屏会话的模型回合串行执行，避免 AstrBot 会话提交冲突。
 MC_TURN_WAIT_TIMEOUT = 180.0
 MC_TURN_STALE_SECONDS = 240.0
+# on_agent_done 早于分段回复插件保存历史，兜底延迟释放会话锁，等整轮收尾。
+MC_TURN_SETTLE_SECONDS = 5.0
 # 插件先于平台管理器加载平台实例，启动初期的“平台实例缺失”告警先等宽限期结束。
 PLATFORM_LOAD_GRACE_SECONDS = 120.0
 
@@ -456,6 +458,7 @@ class MCAgentPlugin(Star):
         self._mc_turn_started = 0.0
         self._mc_turn_idle = asyncio.Event()
         self._mc_turn_idle.set()
+        self._mc_turn_release_task: asyncio.Task | None = None
         self._started_at = 0.0
         self._last_stop_task: asyncio.Task | None = None
         self._mc_connected = False
@@ -573,6 +576,7 @@ class MCAgentPlugin(Star):
                 identity=self.identity,
                 link=self.link,
                 send_qq=self._send_task_notification_qq,
+                publish_mc=self._publish_task_notification_mc,
                 audit=self.audit,
                 logger=logger,
             )
@@ -787,15 +791,41 @@ class MCAgentPlugin(Star):
             return False
         return True
 
+    def _cancel_mc_turn_release(self) -> None:
+        task = getattr(self, "_mc_turn_release_task", None)
+        if task is not None and not task.done():
+            try:
+                current = asyncio.current_task()
+            except RuntimeError:
+                current = None
+            if task is not current:
+                task.cancel()
+        self._mc_turn_release_task = None
+
     def _begin_mc_turn(self) -> None:
+        self._cancel_mc_turn_release()
         self._mc_turn_busy = True
         self._mc_turn_started = time.monotonic()
         self._mc_turn_idle.clear()
 
     def _end_mc_turn(self) -> None:
+        self._mc_turn_release_task = None
         self._mc_turn_busy = False
         self._mc_turn_started = 0.0
         self._mc_turn_idle.set()
+
+    def _schedule_mc_turn_release(self) -> None:
+        self._cancel_mc_turn_release()
+
+        async def release() -> None:
+            try:
+                await asyncio.sleep(MC_TURN_SETTLE_SECONDS)
+            except asyncio.CancelledError:
+                return
+            if self._mc_turn_busy:
+                self._end_mc_turn()
+
+        self._mc_turn_release_task = self._spawn(release())
 
     @staticmethod
     def _autonomy_turn_id(event: AstrMessageEvent) -> str:
@@ -847,6 +877,19 @@ class MCAgentPlugin(Star):
         if self._autonomy_turn_id(event):
             event.clear_result()
 
+    @filter.on_decorating_result(priority=-1000000)
+    async def on_turn_decorated(self, event: AstrMessageEvent) -> None:
+        """整轮发送收尾后释放 MC 会话锁；必须排在分段回复插件之后，等它保存完历史。"""
+
+        if not self._mc_turn_busy:
+            return
+        try:
+            platform_id = event.get_platform_id()
+        except Exception:  # noqa: BLE001
+            platform_id = ""
+        if platform_id == MC_PLATFORM_ID or self._autonomy_turn_id(event):
+            self._end_mc_turn()
+
     @filter.on_agent_done()
     async def on_agent_done(self, event: AstrMessageEvent, *args: Any, **kwargs: Any) -> None:
         if not self._mc_turn_busy:
@@ -856,7 +899,7 @@ class MCAgentPlugin(Star):
         except Exception:  # noqa: BLE001
             platform_id = ""
         if platform_id == MC_PLATFORM_ID or self._autonomy_turn_id(event):
-            self._end_mc_turn()
+            self._schedule_mc_turn_release()
 
     def _maybe_spawn_autonomy(self) -> None:
         if self.autonomy is None or self._autonomy_lock.locked():
@@ -1490,12 +1533,25 @@ class MCAgentPlugin(Star):
                 }
             )
 
-    async def _deliver_mc_chat(self, text: str) -> None:
+    async def _deliver_mc_chat(self, text: str) -> str:
         if self.skills is None:
             raise RuntimeError("角色控制未启用")
         result = await self.skills.say(text)
         if self.audit is not None:
             self.audit.write({"kind": "mc_chat.reply", "result": sanitize_text(str(result), 80)})
+        return str(result)
+
+    async def _publish_task_notification_mc(self, **kwargs: Any) -> bool:
+        """任务完成通知走角色公屏发言，不能注入成入站消息（那会变成假用户回合）。"""
+
+        text = str(kwargs.get("text") or "").strip()
+        if self.skills is None or not text:
+            return False
+        try:
+            result = await self._deliver_mc_chat(text)
+        except Exception:  # noqa: BLE001
+            return False
+        return result.startswith("已在游戏内发言")
 
     async def _notify_mc_player(self, player: str, text: str) -> None:
         """Private in-game reply for binding results; never broadcasts to public chat."""
