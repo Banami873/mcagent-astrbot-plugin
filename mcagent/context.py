@@ -49,6 +49,7 @@ def build_llm_context(
     embodiment_enabled: bool = False,
     mc_chat: bool = False,
     mc_server: str = "",
+    autonomy: bool = False,
 ) -> str:
     who = (actor_name or sender_name or "").strip() or "对方"
     owner = (owner_name or "").strip()
@@ -57,6 +58,17 @@ def build_llm_context(
     )
 
     lines = [HEADER]
+    if autonomy:
+        server = (mc_server or "").strip() or "未知服务器"
+        lines.append(
+            f"- 当前是自主活动回合（服务器 {server}）：这不是玩家发来的消息，也没有人在和你对话。"
+            "按用户消息里【自主活动回合】的说明只输出一行决定（TASK / GO / SAY / [SILENT]），"
+            "不要调用工具，不要输出解释或其他内容；插件会按规则执行你的决定。"
+        )
+        if owner:
+            lines.append(f"- 服主是 {owner}。")
+        lines.append(SELF_ROLE_LINE)
+        return "\n".join(lines)
     if mc_chat:
         server = (mc_server or "").strip() or "未知服务器"
         lines.append(

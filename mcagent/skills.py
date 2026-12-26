@@ -1406,10 +1406,15 @@ class CharacterSkills:
         requester: str = "",
         origin_kind: str = "",
         origin_ref: str = "",
+        source: str = "user",
+        priority: int | None = None,
     ) -> str:
         client = self._task_client()
         if client is None:
             return "当前执行后端不支持任务（需要 mcagent-body）"
+        origin = str(source or "user").strip().lower()
+        if origin not in ("user", "autonomous"):
+            return "拒绝：任务来源无效"
         name = str(task or "").strip()
         if not name or len(name) > 64 or not TASK_NAME_RE.match(name):
             return "拒绝：任务名无效（需为已注册任务名，如 woodcut.gather）"
@@ -1448,7 +1453,7 @@ class CharacterSkills:
                 return "角色已死亡、尚未复活完成；复活并核对位置与背包前不接受新任务"
             submitted = self.tasks.submit(
                 task_id=tid,
-                source="user",
+                source=origin,
                 requester=requester or "unknown",
                 goal=goal,
                 action_scope="task",
@@ -1475,7 +1480,10 @@ class CharacterSkills:
             "scope": self._scope_summary(scope),
         })
         try:
-            result = await client.task_run(run_id=tid, task=name, params=payload, scope=scope)
+            run_kwargs: dict[str, Any] = {"run_id": tid, "task": name, "params": payload, "scope": scope}
+            if priority is not None:
+                run_kwargs["priority"] = priority
+            result = await client.task_run(**run_kwargs)
         except PlayerClientTimeout:
             self.tasks.set_run_status(tid, "unknown")
             self._audit({"kind": "character.task.unknown", "task_id": tid, "reason": "timeout"})
@@ -1543,7 +1551,7 @@ class CharacterSkills:
             if task is None:
                 return f"未找到任务 {task_id}"
         else:
-            task = self.tasks.active_task()
+            task = self.tasks.active_task("user") or self.tasks.active_task("autonomous")
             if task is None:
                 rows = self.tasks.list_tasks()
                 task = rows[-1] if rows else None
@@ -1645,6 +1653,33 @@ class CharacterSkills:
         run_reason = str(run.get("result_reason") or run.get("cancelled") or "")
         if task["status"] not in ACTIVE_STATUSES:
             return ""
+        run_state = str(run.get("state") or "")
+        if run_state == "suspended":
+            if task["status"] == "running":
+                self.tasks.pause(tid, "被更高优先级任务抢占，等待自动恢复")
+                self.tasks.set_run_status(tid, "suspended")
+                self._audit(
+                    {
+                        "kind": "character.task.suspended",
+                        "task_id": tid,
+                        "run_id": run_id,
+                        "task": task.get("task_name"),
+                    }
+                )
+            return ""
+        if task["status"] == "paused" and str(task.get("run_status") or "") == "suspended" and run_state == "running":
+            resumed = self.tasks.resume(tid, allowed=True)
+            if resumed.ok:
+                self.tasks.set_run_status(tid, "running")
+                self._audit(
+                    {
+                        "kind": "character.task.resumed",
+                        "task_id": tid,
+                        "run_id": run_id,
+                        "task": task.get("task_name"),
+                    }
+                )
+            return ""
         if run.get("state") == "finished" and run.get("result_status"):
             # 已回写过的结果（例如 blocked → paused）不再重复回写，避免再次查询把 paused 改成 failed
             synced = (
@@ -1703,7 +1738,11 @@ class CharacterSkills:
         return by_id
 
     def stop(self, task_id: str | None = None) -> str:
-        task = self.tasks.get(task_id) if task_id else self.tasks.active_task()
+        if task_id:
+            task = self.tasks.get(task_id)
+        else:
+            # 不指定任务号时默认叫停用户任务，没有用户任务才叫停自主任务。
+            task = self.tasks.active_task("user") or self.tasks.active_task("autonomous")
         if task is None:
             return "当前没有进行中的任务"
         if task["status"] not in ACTIVE_STATUSES:
@@ -1884,6 +1923,8 @@ class CharacterSkills:
         requester: str = "",
         origin_kind: str = "",
         origin_ref: str = "",
+        source: str = "user",
+        priority: int | None = None,
     ) -> str:
         """Unified LLM entry (mc_do): run one L2 basic action, or submit a registered task."""
 
@@ -1901,7 +1942,8 @@ class CharacterSkills:
             return "拒绝：params 过大"
         if "." in name:
             return await self._submit_registered_task(
-                name, payload, requester, origin_kind=origin_kind, origin_ref=origin_ref
+                name, payload, requester, origin_kind=origin_kind, origin_ref=origin_ref,
+                source=source, priority=priority,
             )
         client = self._l2_client()
         if client is None:
@@ -1925,6 +1967,7 @@ class CharacterSkills:
                     return await self.submit_task(
                         name, payload, requester=requester,
                         origin_kind=origin_kind, origin_ref=origin_ref,
+                        source=source, priority=priority,
                     )
             available = "、".join(names) or "无"
             return f"拒绝：未知基本动作 {name}（可用动作：{available}）；任务名带点，如 woodcut.gather"
@@ -1948,9 +1991,22 @@ class CharacterSkills:
             )
         tid = f"char-do-{uuid.uuid4().hex[:8]}"
         goal = f"l2:{name}" + (f" {canonical[:480]}" if canonical != "{}" else "")
+        if str(source or "user") == "user":
+            active = self.tasks.active_task()
+            if active is not None and str(active.get("source") or "") == "autonomous":
+                # 单步动作不被自主任务挡住：先取消占用角色的自主任务，等执行层释放后再提交。
+                self.tasks.stop(active["task_id"])
+                self._audit(
+                    {
+                        "kind": "character.autonomous.cancelled_for_action",
+                        "task_id": active["task_id"],
+                        "action": name,
+                    }
+                )
+                await self._wait_lease_clear()
         submitted = self.tasks.submit(
             task_id=tid,
-            source="user",
+            source="user" if str(source or "user") == "user" else "autonomous",
             requester=requester or "unknown",
             goal=goal,
             action_scope=f"l2:{name}",
@@ -1985,6 +2041,8 @@ class CharacterSkills:
         *,
         origin_kind: str = "",
         origin_ref: str = "",
+        source: str = "user",
+        priority: int | None = None,
     ) -> str:
         client = self._task_client()
         if client is None:
@@ -1996,8 +2054,34 @@ class CharacterSkills:
             available = "、".join(task_names or []) or "无"
             return f"拒绝：未注册或未启用的任务 {name}（当前可用任务：{available}）"
         return await self.submit_task(
-            name, payload, requester=requester, origin_kind=origin_kind, origin_ref=origin_ref
+            name, payload, requester=requester, origin_kind=origin_kind, origin_ref=origin_ref,
+            source=source, priority=priority,
         )
+
+    async def task_names(self) -> list[str]:
+        client = self._task_client()
+        if client is None:
+            return []
+        names, err = await self._task_names(client)
+        return [] if err else list(names or [])
+
+    async def _wait_lease_clear(self, timeout: float = 3.0) -> bool:
+        """等执行层释放角色租约（取消自主任务后给单步动作让路）。"""
+
+        if not callable(getattr(self.client, "task_status", None)):
+            return True
+        deadline = self._monotonic() + max(0.0, timeout)
+        while True:
+            try:
+                data = await self.client.task_status()
+            except PlayerClientError:
+                return False
+            lease = data.get("lease") if isinstance(data, dict) else None
+            if not lease:
+                return True
+            if self._monotonic() >= deadline:
+                return False
+            await self._sleep(0.1)
 
     async def _task_names(self, client: Any) -> tuple[list[str] | None, str]:
         try:

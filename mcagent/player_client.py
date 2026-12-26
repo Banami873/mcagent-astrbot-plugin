@@ -379,6 +379,7 @@ class McagentBodyClient(_LoopbackClient):
         task: str,
         params: dict[str, Any] | None = None,
         scope: dict[str, Any] | None = None,
+        priority: int | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "run_id": str(run_id),
@@ -387,6 +388,8 @@ class McagentBodyClient(_LoopbackClient):
         }
         if scope:
             payload["scope"] = scope
+        if priority is not None:
+            payload["priority"] = int(priority)
         return await self._request("POST", "/tasks/run", payload)
 
     async def task_status(self) -> dict[str, Any]:

@@ -44,12 +44,14 @@ class TaskManager:
     def list_tasks(self) -> list[dict[str, Any]]:
         return [dict(r) for r in self.state.query("SELECT * FROM task ORDER BY created_at, task_id")]
 
-    def active_task(self) -> dict[str, Any] | None:
+    def active_task(self, source: str | None = None) -> dict[str, Any] | None:
         placeholders = ",".join("?" for _ in SLOT_STATUSES)
-        rows = self.state.query(
-            f"SELECT * FROM task WHERE status IN ({placeholders}) LIMIT 1",
-            SLOT_STATUSES,
-        )
+        sql = f"SELECT * FROM task WHERE status IN ({placeholders})"
+        params: list[Any] = list(SLOT_STATUSES)
+        if source is not None:
+            sql += " AND source=?"
+            params.append(str(source))
+        rows = self.state.query(sql + " ORDER BY created_at, task_id LIMIT 1", tuple(params))
         return dict(rows[0]) if rows else None
 
     def unnotified_final_tasks(self) -> list[dict[str, Any]]:
@@ -114,7 +116,12 @@ class TaskManager:
             if existing["goal"] != text_goal:
                 return TaskResult(False, False, existing, "同号不同目标，拒绝")
             return TaskResult(True, False, existing, "已存在相同任务")
-        if self.active_task() is not None:
+        # 一条用户根任务和一条自主根任务可以并存（用户任务由执行层按优先级抢占自主任务）；
+        # 同来源之间仍只允许一条，自主任务不得抢占用户任务。
+        if source == "user":
+            if self.active_task("user") is not None:
+                return TaskResult(False, False, None, "正在执行其他任务")
+        elif self.active_task() is not None:
             return TaskResult(False, False, None, "正在执行其他任务")
         now = self.clock()
         with self.state.transaction() as conn:
@@ -156,7 +163,10 @@ class TaskManager:
             return TaskResult(False, False, None, "任务不存在")
         if task["status"] != "pending":
             return TaskResult(False, False, task, f"任务状态 {task['status']} 不能开始")
-        other = self.active_task()
+        if task["source"] == "user":
+            other = self.active_task("user")
+        else:
+            other = self.active_task()
         if other is not None and other["task_id"] != task_id:
             return TaskResult(False, False, task, "正在执行其他任务")
         return self._update(task_id, ("pending",), status="running", skill_version=skill_version)

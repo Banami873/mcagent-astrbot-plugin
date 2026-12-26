@@ -68,6 +68,12 @@ def _safe_server_id(server: str) -> str:
     return cleaned or "mc"
 
 
+def session_id_for_server(server_id: str) -> str:
+    """MC 公屏会话（mcagent_mc:GroupMessage:<id>）使用的会话 id，与公屏消息共用同一会话。"""
+
+    return _safe_server_id(server_id)
+
+
 class MCChatEvent(AstrMessageEvent):
     def __init__(self, platform: "MCChatPlatform", message: AstrBotMessage):
         super().__init__(message.message_str, message, platform.meta(), message.session_id)

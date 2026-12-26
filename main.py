@@ -22,6 +22,7 @@ import logging
 import math
 import os
 import re
+import time
 import uuid
 from pathlib import Path
 from typing import Any
@@ -39,6 +40,20 @@ from astrbot.core.star.star_tools import StarTools
 from .mcagent.approval import ApprovalManager
 from .mcagent.approval_flow import ApprovalFlow
 from .mcagent.audit import AuditLog
+from .mcagent.autonomy import (
+    ACTION_GO_PLACE,
+    ACTION_SAY,
+    ACTION_SILENT,
+    ACTION_TASK,
+    AUTONOMOUS_PRIORITY,
+    TRIGGER_IDLE,
+    TRIGGER_TASK_FINISHED,
+    AutonomyRunner,
+    AutonomyState,
+    ModelReply,
+    TurnInputs,
+)
+from .mcagent.budget import BudgetManager
 from .mcagent.bridge import Bridge, sanitize_text
 from .mcagent.channels import DualApprovalChannel, MCPrivateApprovalChannel, QQPrivateApprovalChannel
 from .mcagent.config import MC_PLATFORM_ID, Config, ConfigError, load_config
@@ -80,7 +95,7 @@ from .mcagent.link.server import (
 )
 from .mcagent.pipeline import PolicyEngine
 from .mcagent.player_client import connection_state, create_player_client
-from .mcagent.notifications import TaskNotifier
+from .mcagent.notifications import TaskNotifier, character_name_from_status
 from .mcagent.rules import CommandPolicy
 from .mcagent.skills import CharacterSkills
 from .mcagent.tasks import TaskManager
@@ -90,6 +105,8 @@ PLUGIN_NAME = "astrbot_plugin_mcagent"
 MC_NAME_RE = re.compile(r"^[A-Za-z0-9_]{1,16}$")
 TOOL_OUTPUT_LIMIT = 2000
 _OP_GROUP_SEND_TIMEOUT = 10.0
+AUTONOMY_SOURCE_PREFIX = "mcagent_autonomy:"
+AUTONOMY_TURN_TIMEOUT = 120.0
 
 # The custom filter runs in the waking stage, before the plugin instance is
 # guaranteed to be reachable from the filter, so the active ops adapter ids live
@@ -426,6 +443,10 @@ class MCAgentPlugin(Star):
         self.tasks: TaskManager | None = None
         self.skills: CharacterSkills | None = None
         self.task_notifier: TaskNotifier | None = None
+        self.budget: BudgetManager | None = None
+        self.autonomy: AutonomyRunner | None = None
+        self._autonomy_lock = asyncio.Lock()
+        self._autonomy_waiters: dict[str, asyncio.Future] = {}
         self._last_stop_task: asyncio.Task | None = None
         self._mc_connected = False
         self._tasks: set[asyncio.Task] = set()
@@ -493,6 +514,20 @@ class MCAgentPlugin(Star):
             self.player_client = create_player_client(cfg.player_client)
             self.skills = CharacterSkills(
                 self.player_client, self.tasks, config=cfg, audit=self.audit
+            )
+        if self.state is not None:
+            self.budget = BudgetManager(
+                self.state, daily_limit=int(cfg.budget.daily_autonomous_tokens)
+            )
+        if (
+            cfg.autonomy.enabled
+            and self.budget is not None
+            and self.skills is not None
+            and self.tasks is not None
+        ):
+            # 重启后从上一次自主回合的间隔重新计时，避免刚启动就立刻触发。
+            self.autonomy = AutonomyRunner(
+                cfg.autonomy, self.budget, state=AutonomyState(last_turn_at=time.time())
             )
         self.approval = ApprovalManager(cfg.approval, state=self.state)
         self.approval_channel = DualApprovalChannel(
@@ -697,6 +732,7 @@ class MCAgentPlugin(Star):
                 await self._sync_online_state()
                 self._check_mc_chat_platform()
                 await self._poll_task_notifications()
+                self._maybe_spawn_autonomy()
             except asyncio.CancelledError:
                 raise
             except Exception:  # noqa: BLE001
@@ -724,6 +760,347 @@ class MCAgentPlugin(Star):
                 "platform_missing",
                 f"AstrBot 中没有启用的 {MC_PLATFORM_ID} 平台实例：MC 公屏消息入口不生效（QQ 对话不受影响）",
             )
+
+    # ------------------------------------------------------------------ autonomy
+    @staticmethod
+    def _autonomy_turn_id(event: AstrMessageEvent) -> str:
+        """自主回合事件标记：4.28 走 CronMessageEvent extra，4.30 走 wake_main_agent 的 source_id。"""
+
+        try:
+            extra = event.get_extra("mcagent_autonomy")
+        except Exception:  # noqa: BLE001
+            extra = None
+        if isinstance(extra, str) and extra:
+            return extra
+        if getattr(event, "source", "") == "plugin":
+            source_id = str(getattr(event, "source_id", "") or "")
+            if source_id.startswith(AUTONOMY_SOURCE_PREFIX):
+                return source_id[len(AUTONOMY_SOURCE_PREFIX):]
+        return ""
+
+    @filter.on_llm_response()
+    async def on_llm_response(self, event: AstrMessageEvent, resp: Any) -> None:
+        turn_id = self._autonomy_turn_id(event)
+        if not turn_id:
+            return
+        waiter = self._autonomy_waiters.get(turn_id)
+        if waiter is None or waiter.done():
+            return
+        if getattr(resp, "tools_call_name", None):
+            return
+        text = str(getattr(resp, "completion_text", "") or "")
+        usage = getattr(resp, "usage", None)
+        input_tokens: int | None = None
+        output_tokens: int | None = None
+        if usage is not None:
+            try:
+                input_tokens = int(getattr(usage, "input_other", 0) or 0) + int(
+                    getattr(usage, "input_cached", 0) or 0
+                )
+                output_tokens = int(getattr(usage, "output", 0) or 0)
+            except (TypeError, ValueError):
+                input_tokens = output_tokens = None
+        waiter.set_result(ModelReply(text, input_tokens, output_tokens))
+
+    @filter.on_decorating_result()
+    async def on_autonomy_result(self, event: AstrMessageEvent) -> None:
+        """自主回合的模型输出是决定行，由插件解析执行，不能直接发到 MC 公屏。"""
+
+        if self._autonomy_turn_id(event):
+            event.clear_result()
+
+    def _maybe_spawn_autonomy(self) -> None:
+        if self.autonomy is None or self._autonomy_lock.locked():
+            return
+        self._spawn(self._autonomy_cycle())
+
+    async def _autonomy_cycle(self) -> None:
+        async with self._autonomy_lock:
+            try:
+                await self._maybe_run_autonomy()
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001
+                logger.exception("[mcagent] 自主活动回合出错")
+
+    def _mc_server(self) -> tuple[str, str]:
+        session = getattr(self.link, "session", None) if self.link is not None else None
+        key = str(getattr(session, "node_id", "") or "").strip()
+        name = str(getattr(session, "server_name", "") or "").strip() or key
+        return key, name
+
+    async def _autonomy_players(self) -> list[dict[str, Any]]:
+        if self.link is None or self.cfg is None or not self.link.is_connected():
+            return []
+        try:
+            result = await self.link.request(
+                "players.list", {}, timeout=float(self.cfg.link.request_timeout_seconds)
+            )
+        except Exception:  # noqa: BLE001
+            return []
+        players = result.get("players") if isinstance(result, dict) else None
+        if not isinstance(players, list):
+            return []
+        return [item for item in players if isinstance(item, dict)]
+
+    def _has_suspended_task(self) -> bool:
+        if self.tasks is None:
+            return False
+        return any(
+            str(task.get("status") or "") == "paused"
+            and str(task.get("run_status") or "") == "suspended"
+            for task in self.tasks.list_tasks()
+        )
+
+    def _latest_finished_task(self, runner: AutonomyRunner) -> dict[str, Any] | None:
+        if self.tasks is None:
+            return None
+        last = runner.state.last_turn_at
+        if last is None:
+            return None
+        best: dict[str, Any] | None = None
+        for task in self.tasks.list_tasks():
+            status = str(task.get("status") or "")
+            run_status = str(task.get("run_status") or "")
+            natural = status in ("completed", "failed") or (
+                status == "paused" and run_status == "blocked"
+            )
+            if not natural:
+                continue
+            try:
+                updated = float(task.get("updated_at") or 0)
+            except (TypeError, ValueError):
+                continue
+            if updated <= float(last):
+                continue
+            if best is None or updated >= float(best.get("updated_at") or 0):
+                best = task
+        return best
+
+    def _autonomy_audit(self, record: dict[str, Any]) -> None:
+        if self.audit is None:
+            return
+        try:
+            self.audit.write(record)
+        except Exception:  # noqa: BLE001
+            pass
+
+    async def _queue_autonomy_turn(self, turn_id: str, prompt: str, server_id: str) -> None:
+        session_id = mc_platform.session_id_for_server(server_id)
+        umo = f"{MC_PLATFORM_ID}:{MessageType.GROUP_MESSAGE.value}:{session_id}"
+        try:
+            from astrbot.core.agent_wakeup import wake_main_agent
+        except Exception:  # noqa: BLE001
+            wake_main_agent = None
+        if wake_main_agent is not None:
+            await wake_main_agent(
+                self.context,
+                umo=umo,
+                user_prompt=prompt,
+                source="plugin",
+                source_id=f"{AUTONOMY_SOURCE_PREFIX}{turn_id}",
+                role="member",
+            )
+            return
+        from astrbot.core.cron.events import CronMessageEvent
+
+        session = MessageSession.from_str(umo)
+        event = CronMessageEvent(
+            context=self.context,
+            session=session,
+            message=prompt,
+            extras={"mcagent_autonomy": turn_id},
+            message_type=MessageType.GROUP_MESSAGE,
+        )
+        await self.context.get_event_queue().put(event)
+
+    async def _autonomy_decide(self, turn_id: str, server_id: str, prompt: str) -> ModelReply:
+        loop = asyncio.get_running_loop()
+        future: asyncio.Future = loop.create_future()
+        self._autonomy_waiters[turn_id] = future
+        try:
+            await self._queue_autonomy_turn(turn_id, prompt, server_id)
+            try:
+                return await asyncio.wait_for(future, timeout=AUTONOMY_TURN_TIMEOUT)
+            except asyncio.TimeoutError as exc:
+                raise RuntimeError("autonomy model turn timed out") from exc
+        finally:
+            self._autonomy_waiters.pop(turn_id, None)
+
+    async def _maybe_run_autonomy(self) -> None:
+        runner = self.autonomy
+        cfg = self.cfg
+        if runner is None or cfg is None or self.skills is None or self.tasks is None:
+            return
+        if MC_PLATFORM_ID not in cfg.adapters.llm:
+            self._warn_mc_chat_once(
+                "autonomy_not_in_llm",
+                f"{MC_PLATFORM_ID} 不在 adapters.llm：自主活动不生效",
+            )
+            return
+        if mc_platform.current_mc_platform() is None:
+            self._warn_mc_chat_once(
+                "autonomy_platform_missing",
+                f"AstrBot 中没有启用的 {MC_PLATFORM_ID} 平台实例：自主活动不生效",
+            )
+            return
+        if self.tasks.active_task() is not None or self._has_suspended_task():
+            return
+        status = await self.skills.probe_status()
+        if not isinstance(status, dict):
+            return
+        self_name = character_name_from_status(status)
+        self_names = (self_name,) if self_name else ()
+        players = await self._autonomy_players()
+        check = runner.check_trigger(
+            character=status,
+            current_task=None,
+            players=players,
+            self_names=self_names,
+        )
+        if not check.ok:
+            return
+        recent = self._latest_finished_task(runner)
+        trigger = TRIGGER_TASK_FINISHED if recent is not None else TRIGGER_IDLE
+        allowed = list(cfg.autonomy.allowed_tasks)
+        registered = await self.skills.task_names() if allowed else []
+        catalog = await self.skills.task_catalog() if allowed else ""
+        places = await self.skills.all_places()
+        inputs = TurnInputs(
+            character_status=status,
+            current_task=None,
+            players=players,
+            allowed_tasks=allowed,
+            registered_tasks=registered,
+            task_catalog_text=catalog,
+            places=places,
+            places_text="",
+            recent_task=recent,
+            self_names=self_names,
+            trigger=trigger,
+        )
+        server_id, _server_name = self._mc_server()
+        turn_id = f"autonomy-{uuid.uuid4().hex[:12]}"
+
+        async def decide(context: str) -> ModelReply:
+            return await self._autonomy_decide(turn_id, server_id, context)
+
+        outcome = await runner.run_turn(inputs, decide, call_id=turn_id)
+        if outcome.ran:
+            await self._execute_autonomy_decision(outcome.decision)
+        self._autonomy_audit(
+            {
+                "kind": "autonomy.turn",
+                "trigger": outcome.trigger,
+                "ran": bool(outcome.ran),
+                "action": outcome.decision.action if outcome.decision is not None else "",
+                "reason": sanitize_text(outcome.reason, 120),
+                "call_id": outcome.call_id,
+                "settled": bool(outcome.settled),
+            }
+        )
+
+    async def _execute_autonomy_decision(self, decision: Any) -> None:
+        cfg = self.cfg
+        if decision is None or cfg is None or self.skills is None:
+            return
+        action = str(getattr(decision, "action", "") or "")
+        if action == ACTION_TASK:
+            text = await self.skills.submit_task(
+                decision.task,
+                decision.params,
+                requester="autonomy",
+                origin_kind="autonomous",
+                origin_ref="",
+                source="autonomous",
+                priority=AUTONOMOUS_PRIORITY,
+            )
+            self._autonomy_audit(
+                {
+                    "kind": "autonomy.action",
+                    "action": "task",
+                    "task": decision.task,
+                    "result": sanitize_text(text, 160),
+                }
+            )
+        elif action == ACTION_GO_PLACE:
+            text = await self.skills.run_do(
+                "go_to",
+                {"place": decision.place},
+                requester="autonomy",
+                origin_kind="",
+                source="autonomous",
+                priority=AUTONOMOUS_PRIORITY,
+            )
+            self._autonomy_audit(
+                {
+                    "kind": "autonomy.action",
+                    "action": "go_place",
+                    "place": decision.place,
+                    "result": sanitize_text(text, 160),
+                }
+            )
+        elif action == ACTION_SAY:
+            await self._autonomy_say(decision.text)
+        elif action == ACTION_SILENT:
+            self._autonomy_audit({"kind": "autonomy.action", "action": "silent"})
+        else:
+            self._autonomy_audit(
+                {
+                    "kind": "autonomy.action",
+                    "action": action or "abandon",
+                    "reason": sanitize_text(getattr(decision, "reason", ""), 120),
+                }
+            )
+
+    async def _autonomy_say(self, text: str) -> None:
+        cfg = self.cfg
+        body = str(text or "").strip()
+        if not body or cfg is None or self.skills is None:
+            return
+        if cfg.autonomy.speak_mc:
+            result = await self.skills.say(body)
+            self._autonomy_audit(
+                {
+                    "kind": "autonomy.action",
+                    "action": "say",
+                    "channel": "mc",
+                    "result": sanitize_text(str(result), 120),
+                }
+            )
+        if cfg.autonomy.speak_qq:
+            umo = self._owner_umo()
+            if umo:
+                ok = await self._send_task_notification_qq(umo, body)
+                self._autonomy_audit(
+                    {"kind": "autonomy.action", "action": "say", "channel": "qq", "ok": bool(ok)}
+                )
+            else:
+                self._autonomy_audit(
+                    {
+                        "kind": "autonomy.action",
+                        "action": "say",
+                        "channel": "qq",
+                        "ok": False,
+                        "reason": "owner_missing",
+                    }
+                )
+        if not cfg.autonomy.speak_mc and not cfg.autonomy.speak_qq:
+            self._autonomy_audit(
+                {"kind": "autonomy.action", "action": "say", "channel": "none"}
+            )
+
+    def _owner_umo(self) -> str:
+        cfg = self.cfg
+        if cfg is None or self.identity is None:
+            return ""
+        owner = str(cfg.owner_name or "").strip()
+        if not owner:
+            return ""
+        found = self.identity.ops_identity(owner)
+        if isinstance(found, (tuple, list)) and len(found) == 2 and found[0] and found[1]:
+            return f"{found[0]}:FriendMessage:{found[1]}"
+        return ""
 
     async def _sync_online_state(self) -> None:
         """Reconcile online roster on connect / reconnect transitions (G02d)."""
@@ -1486,7 +1863,11 @@ class MCAgentPlugin(Star):
             actor = self._resolve_actor(event)
             sender_name = str(event.get_sender_name() or "")
             actor_name = actor.name if actor.role == "admin" and actor.name else (actor.name or sender_name)
-            is_mc_chat = adapter_id == MC_PLATFORM_ID
+            autonomy_turn = MCAgentPlugin._autonomy_turn_id(event)
+            is_mc_chat = adapter_id == MC_PLATFORM_ID and not autonomy_turn
+            mc_server = str(event.get_extra("mcagent_mc_server", "") or "")
+            if autonomy_turn and not mc_server:
+                mc_server = self._mc_server()[1]
             note = build_llm_context(
                 is_private=bool(event.is_private_chat()),
                 group_id=str(event.get_group_id() or ""),
@@ -1498,7 +1879,8 @@ class MCAgentPlugin(Star):
                 approval_enabled=bool(self.cfg.features.approval),
                 embodiment_enabled=bool(self.skills is not None and self.cfg.features.tools),
                 mc_chat=is_mc_chat,
-                mc_server=str(event.get_extra("mcagent_mc_server", "") or ""),
+                mc_server=mc_server,
+                autonomy=bool(autonomy_turn),
             )
             wake_note = build_wake_note(event.get_extra("mcagent_wake"))
             if wake_note:
@@ -1506,7 +1888,7 @@ class MCAgentPlugin(Star):
             req.system_prompt = (req.system_prompt or "") + "\n\n" + note
             func_tool = getattr(req, "func_tool", None)
             if func_tool is not None:
-                if not self.cfg.features.tools:
+                if autonomy_turn or not self.cfg.features.tools:
                     for name in _ALL_TOOL_NAMES:
                         func_tool.remove_tool(name)
                 else:
@@ -1516,7 +1898,7 @@ class MCAgentPlugin(Star):
                     if actor.role != "admin":
                         func_tool.remove_tool("mc_command_exec")
             if self.conversation is not None:
-                if is_mc_chat:
+                if adapter_id == MC_PLATFORM_ID:
                     policy = self.conversation.recall_for(KIND_MC_PUBLIC)
                 elif event.is_private_chat():
                     policy = self.conversation.recall_for(
