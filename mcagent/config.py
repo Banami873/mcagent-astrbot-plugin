@@ -71,7 +71,6 @@ class ApprovalConfig:
     max_attempts: int = 3
     one_pending_per_admin: bool = True
     ai_unavailable_action: str = "need_approval"  # or "deny"
-    fallback_to_mc: bool = False  # reserved (approval.mc@1), not implemented in P0
 
 
 @dataclass
@@ -309,7 +308,6 @@ def load_config(raw: Mapping[str, Any] | None, env: Mapping[str, str] | None = N
             max_attempts=_as_int(approval_raw.get("max_attempts"), 3, "approval.max_attempts"),
             one_pending_per_admin=_as_bool(approval_raw.get("one_pending_per_admin"), True),
             ai_unavailable_action=str(approval_raw.get("ai_unavailable_action") or "need_approval").strip(),
-            fallback_to_mc=_as_bool(approval_raw.get("fallback_to_mc"), False),
         ),
         small_ai=SmallAIConfig(
             provider_id=str(small_ai_raw.get("provider_id") or "").strip(),

@@ -1,8 +1,11 @@
 """Approval delivery channels.
 
-P0 ships only :class:`QQPrivateApprovalChannel`: the verification code is sent
-to the admin's private chat on the ops adapter. The MC channel (``approval.mc@1``)
-is reserved and not implemented in P0.
+Two channels are delivered together by :class:`DualApprovalChannel`:
+:class:`QQPrivateApprovalChannel` sends the verification code to the admin's
+private chat on the ops adapter, and :class:`MCPrivateApprovalChannel` asks the
+Fabric mod (``approval.prompt`` under ``approval.mc@1``) to whisper the prompt to
+the verified owner in game. The owner can reply in Minecraft; the mod reports the
+decision back as a private ``approval.reply`` event.
 """
 
 from __future__ import annotations

@@ -209,12 +209,6 @@
         "type": "string",
         "default": "need_approval",
         "hint": "need_approval（转人工审批）或 deny（直接拒绝）。"
-      },
-      "fallback_to_mc": {
-        "description": "预留：MC 内审批通道",
-        "type": "bool",
-        "default": false,
-        "hint": "能力位 approval.mc@1，P0 未实现；开启也不会生效。"
       }
     }
   },
@@ -308,10 +302,10 @@
         "hint": "阶段 5 接入；当前先以 knowledge.py 单元测试覆盖，运行开关保持关闭。"
       },
       "embodiment": {
-        "description": "角色控制（L1，MCC 桥接）",
+        "description": "角色控制（L1，通过本机执行后端）",
         "type": "bool",
         "default": false,
-        "hint": "启用后 mono 可感知并操控自己在 MC 中的角色（状态/背包/说话/前往/跟随/叫停），需要本机运行 MCC 与 mcc-remote-bridge 并配置 player_client.base_url。关闭时角色工具一律返回未启用。"
+        "hint": "启用后 mono 可感知并操控自己在 MC 中的角色（状态、背包、说话、移动、跟随、叫停、基本动作与任务），需要本机运行 mcagent-body（默认执行后端）并配置 player_client.base_url。关闭时角色工具一律返回未启用。"
       },
       "privacy": {
         "description": "逐项隐私授权（A 版）",
@@ -426,7 +420,7 @@
   "player_client": {
     "description": "角色执行后端（默认 mcagent-body，L1；MCC 仅降级）",
     "type": "object",
-    "hint": "只允许本机回环地址的 HTTP 执行后端（ADR 0001）。默认 mcagent-body（根仓库 mineflayer sidecar，只调用 health/status/chat/move/stop）；mcc 为冻结的 MCC remote bridge 降级通道（health/status/inventory/chat/nav）。绝不调用 /command 或 /host。",
+    "hint": "只允许本机回环地址的 HTTP 执行后端（ADR 0001）。默认 mcagent-body（根仓库的 mineflayer sidecar，负责角色的全部动作与任务）；mcc 为冻结的 MCC remote bridge 降级通道（health/status/inventory/chat/nav）。绝不调用 /command 或 /host。",
     "items": {
       "backend": {
         "description": "执行后端",
