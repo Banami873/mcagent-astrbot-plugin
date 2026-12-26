@@ -80,6 +80,7 @@ from .mcagent.link.server import (
 )
 from .mcagent.pipeline import PolicyEngine
 from .mcagent.player_client import connection_state, create_player_client
+from .mcagent.notifications import TaskNotifier
 from .mcagent.rules import CommandPolicy
 from .mcagent.skills import CharacterSkills
 from .mcagent.tasks import TaskManager
@@ -424,6 +425,7 @@ class MCAgentPlugin(Star):
         self.player_client = None
         self.tasks: TaskManager | None = None
         self.skills: CharacterSkills | None = None
+        self.task_notifier: TaskNotifier | None = None
         self._last_stop_task: asyncio.Task | None = None
         self._mc_connected = False
         self._tasks: set[asyncio.Task] = set()
@@ -518,6 +520,17 @@ class MCAgentPlugin(Star):
         if self.skills is not None:
             # 地点登记/查询走同一条插件<->模组链路（place.* RPC）。
             self.skills.link = self.link
+        if self.tasks is not None:
+            self.task_notifier = TaskNotifier(
+                self.tasks,
+                config=cfg,
+                skills=self.skills,
+                identity=self.identity,
+                link=self.link,
+                send_qq=self._send_task_notification_qq,
+                audit=self.audit,
+                logger=logger,
+            )
         self.bridge = Bridge(
             cfg,
             self.identity,
@@ -683,10 +696,22 @@ class MCAgentPlugin(Star):
                     self.approval.expire_stale()
                 await self._sync_online_state()
                 self._check_mc_chat_platform()
+                await self._poll_task_notifications()
             except asyncio.CancelledError:
                 raise
             except Exception:  # noqa: BLE001
                 logger.exception("[mcagent] 维护任务出错")
+
+    async def _poll_task_notifications(self) -> None:
+        notifier = self.task_notifier
+        if notifier is None:
+            return
+        try:
+            await notifier.poll_once()
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001
+            logger.exception("[mcagent] 任务通知轮询出错")
 
     def _check_mc_chat_platform(self) -> None:
         cfg = self.cfg
@@ -792,6 +817,14 @@ class MCAgentPlugin(Star):
         except Exception as exc:  # noqa: BLE001
             if self.audit is not None:
                 self.audit.write({"kind": "notify.origin.failed", "error": sanitize_text(str(exc), 200)})
+
+    async def _send_task_notification_qq(self, umo: str, text: str) -> bool:
+        try:
+            await self.context.send_message(umo, MessageChain().message(text))
+            return True
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[mcagent] 任务通知 QQ 发送失败 umo={umo[:48]} error={sanitize_text(str(exc), 120)}")
+            return False
 
     # ------------------------------------------------------------------ small AI
     async def _call_small_ai(self, system_prompt: str, user_prompt: str) -> str:
@@ -1137,6 +1170,16 @@ class MCAgentPlugin(Star):
         if isinstance(extra, dict):
             return str(extra.get("uid") or "").strip()
         return ""
+
+    @staticmethod
+    def _task_origin(event: AstrMessageEvent) -> tuple[str, str]:
+        adapter_id = str(event.get_platform_id() or "")
+        if adapter_id == MC_PLATFORM_ID:
+            return "mc", ""
+        umo = str(getattr(event, "unified_msg_origin", "") or "").strip()
+        if umo:
+            return "qq", umo
+        return "", ""
 
     def _resolve_actor(self, event: AstrMessageEvent) -> Actor:
         assert self.identity is not None
@@ -1690,9 +1733,11 @@ class MCAgentPlugin(Star):
             task_id, err = _tool_str_arg(data, "task_id", required=False, default="")
             if err:
                 return err
+            origin_kind, origin_ref = self._task_origin(event)
             return _clean(
                 await self.skills.submit_task(
-                    task_name, params, task_id=task_id or None, requester=requester
+                    task_name, params, task_id=task_id or None, requester=requester,
+                    origin_kind=origin_kind, origin_ref=origin_ref,
                 )
             )
         if act == "task_status":
@@ -1912,8 +1957,13 @@ class MCAgentPlugin(Star):
         if parse_err:
             return parse_err
         requester = str(actor.user_id or event.get_sender_id() or "")
+        origin_kind, origin_ref = self._task_origin(event)
         try:
-            return _clean(await self.skills.run_do(name, data, requester=requester))
+            return _clean(
+                await self.skills.run_do(
+                    name, data, requester=requester, origin_kind=origin_kind, origin_ref=origin_ref
+                )
+            )
         except Exception as exc:  # noqa: BLE001
             return _clean(f"动作执行失败：{sanitize_text(str(exc), 120)}")
 

@@ -22,6 +22,7 @@ import uuid
 from typing import Any, Callable, Awaitable
 
 from .link.server import LinkRemoteError, LinkTimeout
+from .notifications import blocked_summary
 from .places import format_places_for_llm, merge_places, place_line
 from .player_client import (
     PlayerClientError,
@@ -1403,6 +1404,8 @@ class CharacterSkills:
         *,
         task_id: str | None = None,
         requester: str = "",
+        origin_kind: str = "",
+        origin_ref: str = "",
     ) -> str:
         client = self._task_client()
         if client is None:
@@ -1450,6 +1453,8 @@ class CharacterSkills:
                 goal=goal,
                 action_scope="task",
                 quantity=1,
+                origin_kind=origin_kind,
+                origin_ref=origin_ref,
             )
             if not submitted.ok:
                 return f"拒绝：{submitted.message}"
@@ -1563,34 +1568,9 @@ class CharacterSkills:
                         notes.append("后端未找到该运行（可能已重启），不自动重发；请核对实际状态")
                     else:
                         run_reason = str(run.get("result_reason") or run.get("cancelled") or "")
-                        if task["status"] in ACTIVE_STATUSES:
-                            if run.get("state") == "finished" and run.get("result_status"):
-                                # 已回写过的结果（例如 blocked → paused）不再重复回写，避免再次查询把 paused 改成 failed
-                                synced = (
-                                    task["status"] != "running"
-                                    and str(task.get("run_status") or "") == str(run.get("result_status"))
-                                )
-                                if not synced:
-                                    applied = self.tasks.apply_run_result(
-                                        tid,
-                                        status=str(run.get("result_status")),
-                                        reason=run_reason,
-                                    )
-                                    if not applied.ok:
-                                        notes.append(f"状态回写未生效：{applied.message}")
-                                    self._audit(
-                                        {
-                                            "kind": "character.task.finished",
-                                            "task_id": tid,
-                                            "run_id": run_id,
-                                            "task": task.get("task_name"),
-                                            "status": run.get("result_status"),
-                                            "reason": run_reason,
-                                            "progress": run.get("progress"),
-                                        }
-                                    )
-                            else:
-                                self.tasks.set_run_status(tid, str(run.get("state") or "running"))
+                        sync_note = self._sync_run_state(task, run)
+                        if sync_note:
+                            notes.append(sync_note)
                         result_text = format_task_result_data(run.get("result_data"), run_reason)
                         task = self.tasks.get(tid) or task
                     # 只读展示：自保反射暂停 / 抢占恢复 / 待处理缺料（不做 ack 或任何写动作）
@@ -1656,6 +1636,71 @@ class CharacterSkills:
         if notes:
             text += "\n" + "；".join(notes)
         return text
+
+    def _sync_run_state(self, task: dict[str, Any], run: dict[str, Any]) -> str:
+        """把后端运行结果回写到根任务（mc_task(status) 与后台轮询共用同一套规则）。"""
+
+        tid = str(task["task_id"])
+        run_id = str(task.get("run_id") or "")
+        run_reason = str(run.get("result_reason") or run.get("cancelled") or "")
+        if task["status"] not in ACTIVE_STATUSES:
+            return ""
+        if run.get("state") == "finished" and run.get("result_status"):
+            # 已回写过的结果（例如 blocked → paused）不再重复回写，避免再次查询把 paused 改成 failed
+            synced = (
+                task["status"] != "running"
+                and str(task.get("run_status") or "") == str(run.get("result_status"))
+            )
+            if not synced:
+                applied = self.tasks.apply_run_result(
+                    tid, status=str(run.get("result_status")), reason=run_reason,
+                )
+                if not applied.ok:
+                    return f"状态回写未生效：{applied.message}"
+                self._audit(
+                    {
+                        "kind": "character.task.finished",
+                        "task_id": tid,
+                        "run_id": run_id,
+                        "task": task.get("task_name"),
+                        "status": run.get("result_status"),
+                        "reason": run_reason,
+                        "progress": run.get("progress"),
+                    }
+                )
+            if str(run.get("result_status") or "").lower() == "blocked":
+                detail = blocked_summary(run.get("result_data"), run_reason)
+                current = self.tasks.get(tid) or task
+                if detail and detail != str(current.get("notify_detail") or ""):
+                    self.tasks.set_notify_detail(tid, detail)
+            return ""
+        self.tasks.set_run_status(tid, str(run.get("state") or "running"))
+        return ""
+
+    async def poll_task_runs(self) -> dict[str, dict[str, Any]] | None:
+        """后台轮询后端运行状态并回写根任务；后端不可达或超时返回 None 跳过本轮。"""
+
+        client = self._task_client()
+        if client is None:
+            return None
+        try:
+            data = await client.task_status()
+        except (PlayerClientError, TimeoutError):
+            return None
+        runs = data.get("runs") if isinstance(data, dict) else None
+        by_id: dict[str, dict[str, Any]] = {}
+        if isinstance(runs, list):
+            for run in runs:
+                if isinstance(run, dict) and run.get("run_id"):
+                    by_id[str(run["run_id"])] = run
+        for task in self.tasks.list_tasks():
+            run_id = str(task.get("run_id") or "")
+            if not run_id or task["status"] not in ACTIVE_STATUSES:
+                continue
+            run = by_id.get(run_id)
+            if run is not None:
+                self._sync_run_state(task, run)
+        return by_id
 
     def stop(self, task_id: str | None = None) -> str:
         task = self.tasks.get(task_id) if task_id else self.tasks.active_task()
@@ -1831,7 +1876,15 @@ class CharacterSkills:
                 return call_params, scope, None, None
         return call_params, None, None, None
 
-    async def run_do(self, action: Any, params: Any = None, *, requester: str = "") -> str:
+    async def run_do(
+        self,
+        action: Any,
+        params: Any = None,
+        *,
+        requester: str = "",
+        origin_kind: str = "",
+        origin_ref: str = "",
+    ) -> str:
         """Unified LLM entry (mc_do): run one L2 basic action, or submit a registered task."""
 
         name = str(action or "").strip()
@@ -1847,7 +1900,9 @@ class CharacterSkills:
         if len(canonical) > 2000:
             return "拒绝：params 过大"
         if "." in name:
-            return await self._submit_registered_task(name, payload, requester)
+            return await self._submit_registered_task(
+                name, payload, requester, origin_kind=origin_kind, origin_ref=origin_ref
+            )
         client = self._l2_client()
         if client is None:
             return "当前执行后端不支持基本动作（需要 mcagent-body）"
@@ -1867,7 +1922,10 @@ class CharacterSkills:
             if task_client is not None:
                 task_names, _ = await self._task_names(task_client)
                 if task_names and name in task_names:
-                    return await self.submit_task(name, payload, requester=requester)
+                    return await self.submit_task(
+                        name, payload, requester=requester,
+                        origin_kind=origin_kind, origin_ref=origin_ref,
+                    )
             available = "、".join(names) or "无"
             return f"拒绝：未知基本动作 {name}（可用动作：{available}）；任务名带点，如 woodcut.gather"
         if name == "observe":
@@ -1919,7 +1977,15 @@ class CharacterSkills:
             return f"动作 {name} 被拒绝或执行失败：{exc}"
         return await self._handle_l2_receipt(tid, name, receipt, verify)
 
-    async def _submit_registered_task(self, name: str, payload: dict[str, Any], requester: str) -> str:
+    async def _submit_registered_task(
+        self,
+        name: str,
+        payload: dict[str, Any],
+        requester: str,
+        *,
+        origin_kind: str = "",
+        origin_ref: str = "",
+    ) -> str:
         client = self._task_client()
         if client is None:
             return "当前执行后端不支持任务（需要 mcagent-body）"
@@ -1929,7 +1995,9 @@ class CharacterSkills:
         if name not in (task_names or []):
             available = "、".join(task_names or []) or "无"
             return f"拒绝：未注册或未启用的任务 {name}（当前可用任务：{available}）"
-        return await self.submit_task(name, payload, requester=requester)
+        return await self.submit_task(
+            name, payload, requester=requester, origin_kind=origin_kind, origin_ref=origin_ref
+        )
 
     async def _task_names(self, client: Any) -> tuple[list[str] | None, str]:
         try:

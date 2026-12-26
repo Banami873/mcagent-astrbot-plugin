@@ -13,7 +13,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 _MIGRATIONS: dict[int, list[str]] = {
     1: [
@@ -178,6 +178,13 @@ _MIGRATIONS: dict[int, list[str]] = {
         "ALTER TABLE task ADD COLUMN task_params TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE task ADD COLUMN run_id TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE task ADD COLUMN run_status TEXT NOT NULL DEFAULT ''",
+    ],
+    8: [
+        # 旧任务没有发起处（空串），按“没有发起处”处理，不补发通知。
+        "ALTER TABLE task ADD COLUMN origin_kind TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE task ADD COLUMN origin_ref TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE task ADD COLUMN notified INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE task ADD COLUMN notify_detail TEXT NOT NULL DEFAULT ''",
     ],
 }
 

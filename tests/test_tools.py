@@ -161,7 +161,7 @@ class FakeSkills:
         self.calls.append(("task_catalog",))
         return "任务目录：woodcut.gather"
 
-    async def submit_task(self, task, params=None, *, task_id=None, requester=""):
+    async def submit_task(self, task, params=None, *, task_id=None, requester="", origin_kind="", origin_ref=""):
         self.calls.append(("task_submit", task, params, task_id, requester))
         return f"已提交任务 {task}"
 
@@ -173,7 +173,7 @@ class FakeSkills:
         self.calls.append(("actions_catalog", category))
         return f"动作目录（{category}）"
 
-    async def run_do(self, action, params=None, *, requester=""):
+    async def run_do(self, action, params=None, *, requester="", origin_kind="", origin_ref=""):
         self.calls.append(("run_do", action, params, requester))
         return f"已执行动作 {action}"
 
