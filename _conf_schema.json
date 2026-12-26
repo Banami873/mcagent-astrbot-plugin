@@ -321,25 +321,6 @@
       }
     }
   },
-  "mcp": {
-    "description": "外部 MCP 工具接入（薄策略门）",
-    "type": "object",
-    "hint": "AstrBot 原生 MCP 客户端负责连接 data/mcp_server.json 中的服务器并调用工具；本插件只决定模型本轮能看到哪些 mcp__ 工具。关闭时不改动工具列表。",
-    "items": {
-      "enabled": {
-        "description": "启用外部 MCP 工具白名单",
-        "type": "bool",
-        "default": false,
-        "hint": "关闭时本插件不裁剪 MCP 工具，完全沿用 AstrBot 宿主行为；启用后只放行下列服务器与工具，未列出的 mcp__ 工具一律对模型隐藏。"
-      },
-      "servers": {
-        "description": "允许的 MCP 服务器与工具",
-        "type": "list",
-        "default": [],
-        "hint": "每项形如 {\"name\":\"服务器名\",\"allow_tools\":[\"工具原名\"],\"admin_only\":true}；name 必须与 mcp_server.json 中的键一致，工具名用 MCP 原始名称（不是带前缀的模型工具名），allow_tools 留空表示不暴露任何工具，admin_only 默认 true（仅管理员请求可见）。"
-      }
-    }
-  },
   "bridge": {
     "description": "聊天桥接格式",
     "type": "object",
