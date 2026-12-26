@@ -417,6 +417,25 @@
       }
     }
   },
+  "mc_chat": {
+    "description": "MC 公屏消息入口（点名触发模型回合）",
+    "type": "object",
+    "hint": "MC 公屏里被点名的消息进入 AstrBot 正常对话回合，回复由角色在公屏说出。需要服主在 AstrBot 平台管理添加类型与实例 ID 均为 mcagent_mc 的平台条目，并把 mcagent_mc 加入 adapters.llm。",
+    "items": {
+      "bot_names": {
+        "description": "称呼列表（点名才触发）",
+        "type": "list",
+        "default": [],
+        "hint": "消息里包含其中任意一个词（不区分大小写）才算点名，例如 [\"mono\", \"@mono\"]。留空时整个 MC 消息入口关闭，任何 MC 消息都不进模型。"
+      },
+      "allowed_players": {
+        "description": "允许触发模型的 MC 玩家名列表",
+        "type": "list",
+        "default": [],
+        "hint": "留空表示所有玩家都允许；非空时只有名单里的玩家，以及 admins 里配置的 mc_name 允许。不在名单内的玩家消息直接丢弃（不转发 QQ、不写记忆、不进模型）。"
+      }
+    }
+  },
   "player_client": {
     "description": "角色执行后端（默认 mcagent-body，L1；MCC 仅降级）",
     "type": "object",

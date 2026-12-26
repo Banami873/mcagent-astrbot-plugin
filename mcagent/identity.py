@@ -349,6 +349,27 @@ class IdentityService:
             self.remember_unified_key(extra_uid, adapter_id, primary)
         return Actor(adapter_id, primary, "unmapped", nickname, "")
 
+    def resolve_mc_chat(self, adapter_id: str, player_name: str) -> Actor:
+        """Resolve an MC public-chat speaker without requiring a QQ binding.
+
+        ``admins[].mc_name`` (or admin ``name``) wins; otherwise a speaker in
+        the non-empty ``mc_chat.allowed_players`` list is a member. An empty
+        list admits every player as a member. Speakers outside the list stay
+        unmapped (the chat entry filter drops them before this point).
+        """
+
+        name = str(player_name or "").strip()
+        if not name:
+            return Actor(adapter_id, "", "unmapped", "", "")
+        admin = self.admin_for_mc_actor(name)
+        if admin is not None:
+            mc_name = admin.mc_name or name
+            return Actor(adapter_id, name, "admin", admin.name or name, mc_name, (mc_name,))
+        allowed = {p.lower() for p in self.config.mc_chat.allowed_players if p}
+        if not allowed or name.lower() in allowed:
+            return Actor(adapter_id, name, "member", name, name, (name,))
+        return Actor(adapter_id, name, "unmapped", name, "")
+
     def ops_identity(self, admin_name: str) -> tuple[str, str] | None:
         admin = self._admins_by_name.get(admin_name)
         if admin is None:

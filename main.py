@@ -41,15 +41,17 @@ from .mcagent.approval_flow import ApprovalFlow
 from .mcagent.audit import AuditLog
 from .mcagent.bridge import Bridge, sanitize_text
 from .mcagent.channels import DualApprovalChannel, MCPrivateApprovalChannel, QQPrivateApprovalChannel
-from .mcagent.config import Config, ConfigError, load_config
+from .mcagent.config import MC_PLATFORM_ID, Config, ConfigError, load_config
 from .mcagent.context import build_llm_context, build_wake_note
 from .mcagent.conversation import (
+    KIND_MC_PUBLIC,
     KIND_QQ_GROUP,
     KIND_QQ_PRIVATE,
     ConversationEvent,
     ConversationService,
     apply_recall_policy,
 )
+from .mcagent import mc_platform
 from .mcagent.identity import Actor, IdentityService
 from .mcagent.hooks import (
     CompanionParticipationHook,
@@ -426,6 +428,7 @@ class MCAgentPlugin(Star):
         self._mc_connected = False
         self._tasks: set[asyncio.Task] = set()
         self._started = False
+        self._mc_chat_warned: set[str] = set()
 
         try:
             self._build()
@@ -560,6 +563,13 @@ class MCAgentPlugin(Star):
         _LLM_ADAPTER_IDS.clear()
         _LLM_ADAPTER_IDS.update(cfg.adapters.llm)
 
+        mc_platform.set_mc_chat_sender(self._deliver_mc_chat)
+        if cfg.mc_chat.bot_names and MC_PLATFORM_ID not in cfg.adapters.llm:
+            self._warn_mc_chat_once(
+                "not_in_llm",
+                f"{MC_PLATFORM_ID} 不在 adapters.llm：MC 公屏消息入口不生效（QQ 对话不受影响）",
+            )
+
         if cfg.adapters.ops and not cfg.bridge.ops_group_id:
             logger.warning("[mcagent] bridge.ops_group_id 为空：群内绑定、桥接与管理指令一律不消费（fail-closed）")
         if cfg.security.unsafe_allow_plaintext_remote and not cfg.tls.enabled and not cfg.is_loopback():
@@ -657,6 +667,7 @@ class MCAgentPlugin(Star):
         for task in list(self._tasks):
             task.cancel()
         self._tasks.clear()
+        mc_platform.clear_mc_chat_sender(self._deliver_mc_chat)
         if self.link is not None:
             try:
                 await self.link.stop()
@@ -671,10 +682,23 @@ class MCAgentPlugin(Star):
                 if self.approval is not None:
                     self.approval.expire_stale()
                 await self._sync_online_state()
+                self._check_mc_chat_platform()
             except asyncio.CancelledError:
                 raise
             except Exception:  # noqa: BLE001
                 logger.exception("[mcagent] 维护任务出错")
+
+    def _check_mc_chat_platform(self) -> None:
+        cfg = self.cfg
+        if cfg is None or not cfg.mc_chat.bot_names:
+            return
+        if MC_PLATFORM_ID not in cfg.adapters.llm:
+            return
+        if mc_platform.current_mc_platform() is None:
+            self._warn_mc_chat_once(
+                "platform_missing",
+                f"AstrBot 中没有启用的 {MC_PLATFORM_ID} 平台实例：MC 公屏消息入口不生效（QQ 对话不受影响）",
+            )
 
     async def _sync_online_state(self) -> None:
         """Reconcile online roster on connect / reconnect transitions (G02d)."""
@@ -787,21 +811,8 @@ class MCAgentPlugin(Star):
     async def _on_mc_event(self, event: str, data: dict) -> None:
         if self.cfg is None:
             return
-        if event == "chat" and self.bridge is not None:
-            await self.bridge.on_mc_chat(data)
-            if self.conversation is not None:
-                decision = await self.conversation.ingest(ConversationEvent.from_mc_chat(data))
-                if self.audit is not None and decision.accepted:
-                    self.audit.write(
-                        {
-                            "kind": "conversation.event",
-                            "reason": decision.reason,
-                            "output": decision.output_target,
-                            "experience": bool(decision.experience),
-                            "participation": decision.participation,
-                            "memory": decision.memory,
-                        }
-                    )
+        if event == "chat":
+            await self._handle_mc_chat(data)
             return
         if self.identity is not None:
             if event == "player.join":
@@ -839,6 +850,139 @@ class MCAgentPlugin(Star):
             await self._handle_approval_reply(data)
         if self.audit is not None:
             self.audit.write({"kind": "mc.event", "event": event, "data": data})
+
+    def _warn_mc_chat_once(self, key: str, message: str) -> None:
+        if key in self._mc_chat_warned:
+            return
+        self._mc_chat_warned.add(key)
+        logger.warning(f"[mcagent] {message}")
+
+    def _mc_chat_admitted(self, player_name: str) -> bool:
+        cfg = self.cfg
+        if cfg is None or self.identity is None:
+            return False
+        if self.identity.admin_for_mc_actor(player_name) is not None:
+            return True
+        allowed = {p.lower() for p in cfg.mc_chat.allowed_players if p}
+        return not allowed or player_name.lower() in allowed
+
+    def _mc_chat_mentions(self, text: str) -> bool:
+        cfg = self.cfg
+        if cfg is None:
+            return False
+        names = [n.lower() for n in cfg.mc_chat.bot_names if n]
+        if not names:
+            return False
+        lowered = text.lower()
+        return any(name in lowered for name in names)
+
+    async def _handle_mc_chat(self, data: dict) -> None:
+        cfg = self.cfg
+        if cfg is None:
+            return
+        is_bot = bool(data.get("is_bot"))
+        player = str(data.get("player_name", "") or "").strip()
+        if not is_bot and player and not self._mc_chat_admitted(player):
+            if self.audit is not None:
+                self.audit.write(
+                    {"kind": "mc_chat.dropped", "reason": "not_allowed", "player": player[:16]}
+                )
+            return
+        if self.bridge is not None:
+            await self.bridge.on_mc_chat(data)
+        if self.conversation is not None:
+            decision = await self.conversation.ingest(ConversationEvent.from_mc_chat(data))
+            if self.audit is not None and decision.accepted:
+                self.audit.write(
+                    {
+                        "kind": "conversation.event",
+                        "reason": decision.reason,
+                        "output": decision.output_target,
+                        "experience": bool(decision.experience),
+                        "participation": decision.participation,
+                        "memory": decision.memory,
+                    }
+                )
+        if is_bot or not player:
+            return
+        await self._enter_mc_chat_llm(data, player)
+
+    async def _enter_mc_chat_llm(self, data: dict, player: str) -> None:
+        cfg = self.cfg
+        if cfg is None:
+            return
+        text = str(data.get("message", "") or "").strip()
+        if not text or not self._mc_chat_mentions(text):
+            return
+        if MC_PLATFORM_ID not in cfg.adapters.llm:
+            self._warn_mc_chat_once(
+                "not_in_llm",
+                f"{MC_PLATFORM_ID} 不在 adapters.llm：MC 公屏消息入口不生效（QQ 对话不受影响）",
+            )
+            return
+        if mc_platform.current_mc_platform() is None:
+            self._warn_mc_chat_once(
+                "platform_missing",
+                f"AstrBot 中没有启用的 {MC_PLATFORM_ID} 平台实例：MC 公屏消息入口不生效（QQ 对话不受影响）",
+            )
+            return
+        if self.skills is None:
+            if self.audit is not None:
+                self.audit.write(
+                    {"kind": "mc_chat.dropped", "reason": "character_disabled", "player": player[:16]}
+                )
+            return
+        status = await self.skills.probe_status()
+        state = connection_state(status) if isinstance(status, dict) else "unknown"
+        woke = False
+        if state == "manual_exit":
+            result = await self.skills.come_online(requester=player)
+            if not isinstance(result, dict) or not result.get("ok"):
+                message = str(result.get("message") or "") if isinstance(result, dict) else ""
+                logger.warning(
+                    f"[mcagent] MC 公屏点名触发叫醒失败，消息未进入模型：player={player[:16]} {sanitize_text(message, 120)}"
+                )
+                if self.audit is not None:
+                    self.audit.write(
+                        {
+                            "kind": "mc_chat.wake_failed",
+                            "player": player[:16],
+                            "message": sanitize_text(message, 120),
+                        }
+                    )
+                return
+            state = "connected"
+            woke = True
+        if state != "connected":
+            if self.audit is not None:
+                self.audit.write(
+                    {"kind": "mc_chat.dropped", "reason": f"character_{state}", "player": player[:16]}
+                )
+            return
+        session = getattr(self.link, "session", None) if self.link is not None else None
+        server_key = str(
+            getattr(session, "node_id", "") or data.get("server_id", "") or ""
+        ).strip()
+        server_name = str(getattr(session, "server_name", "") or "").strip() or server_key
+        published = mc_platform.publish_mc_chat(
+            server_id=server_key, server_name=server_name, player=player, text=text
+        )
+        if self.audit is not None:
+            self.audit.write(
+                {
+                    "kind": "mc_chat.enter_llm",
+                    "player": player[:16],
+                    "published": bool(published),
+                    "woke": woke,
+                }
+            )
+
+    async def _deliver_mc_chat(self, text: str) -> None:
+        if self.skills is None:
+            raise RuntimeError("角色控制未启用")
+        result = await self.skills.say(text)
+        if self.audit is not None:
+            self.audit.write({"kind": "mc_chat.reply", "result": sanitize_text(str(result), 80)})
 
     async def _notify_mc_player(self, player: str, text: str) -> None:
         """Private in-game reply for binding results; never broadcasts to public chat."""
@@ -996,6 +1140,10 @@ class MCAgentPlugin(Star):
 
     def _resolve_actor(self, event: AstrMessageEvent) -> Actor:
         assert self.identity is not None
+        adapter_id = event.get_platform_id()
+        if adapter_id == MC_PLATFORM_ID:
+            player = str(event.get_sender_id() or event.get_sender_name() or "").strip()
+            return self.identity.resolve_mc_chat(adapter_id, player)
         return self.identity.resolve_any(
             event.get_platform_id(),
             self._candidate_user_ids(event),
@@ -1134,6 +1282,8 @@ class MCAgentPlugin(Star):
             return
         try:
             adapter_id = event.get_platform_id()
+            if adapter_id == MC_PLATFORM_ID:
+                return  # MC 公屏入口已在消息进入模型前确定性叫醒
             if not self.router.is_llm(adapter_id):
                 return
             status = await self.skills.probe_status()
@@ -1293,6 +1443,7 @@ class MCAgentPlugin(Star):
             actor = self._resolve_actor(event)
             sender_name = str(event.get_sender_name() or "")
             actor_name = actor.name if actor.role == "admin" and actor.name else (actor.name or sender_name)
+            is_mc_chat = adapter_id == MC_PLATFORM_ID
             note = build_llm_context(
                 is_private=bool(event.is_private_chat()),
                 group_id=str(event.get_group_id() or ""),
@@ -1303,6 +1454,8 @@ class MCAgentPlugin(Star):
                 owner_name=self.cfg.owner_name,
                 approval_enabled=bool(self.cfg.features.approval),
                 embodiment_enabled=bool(self.skills is not None and self.cfg.features.tools),
+                mc_chat=is_mc_chat,
+                mc_server=str(event.get_extra("mcagent_mc_server", "") or ""),
             )
             wake_note = build_wake_note(event.get_extra("mcagent_wake"))
             if wake_note:
@@ -1320,7 +1473,9 @@ class MCAgentPlugin(Star):
                     if actor.role != "admin":
                         func_tool.remove_tool("mc_command_exec")
             if self.conversation is not None:
-                if event.is_private_chat():
+                if is_mc_chat:
+                    policy = self.conversation.recall_for(KIND_MC_PUBLIC)
+                elif event.is_private_chat():
                     policy = self.conversation.recall_for(
                         KIND_QQ_PRIVATE,
                         adapter_id=str(adapter_id or ""),

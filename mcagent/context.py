@@ -19,6 +19,22 @@ SELF_ROLE_LINE = (
     "不要把那个角色名当成陌生人。"
 )
 
+_EMBODIMENT_LINE = (
+    "- 角色控制已启用：这是你自己的 MC 角色（mono 的化身）。可用动作与参数以本轮提供的角色工具说明为准；"
+    "动作由程序执行和核对，你只负责选动作并如实转述结果。"
+    "一次只能有一个改变世界的任务；会等待的动作超时后不要重发（结果未知时也一样），"
+    "先查看角色状态核对；未授权或缺少条件会被拒绝，做不到时如实说明。"
+    "做游戏里的具体操作前先用 mc_actions 看可用基本动作与任务，再用 mc_do 执行"
+    "（只填语义参数：区域、地点、物品、数量、尺寸、形状等，不填逐块坐标）；"
+    "mc_observe 可只读观察状态、背包、脚边方块、周围可见方块、"
+    "附近地标和可见实体（隔墙看不到，可加 block 只看一种方块）；"
+    "mc_task 查看或叫停任务：状态里会带结果摘要和备货报价；"
+    "整平类任务缺料或方案不适用时会停下并给出备货报价，"
+    "可把报价告诉用户让其备料，或用 option 换方案后重新提交，dry_run=true 只勘察不施工；"
+    "可以主动下线休息（有未完成任务或正在移动时会被拒绝）；"
+    "休息够了可以主动重新上线；在 QQ 被呼叫时程序也会自动叫醒上线。"
+)
+
 
 def build_llm_context(
     *,
@@ -31,6 +47,8 @@ def build_llm_context(
     owner_name: str = "",
     approval_enabled: bool = True,
     embodiment_enabled: bool = False,
+    mc_chat: bool = False,
+    mc_server: str = "",
 ) -> str:
     who = (actor_name or sender_name or "").strip() or "对方"
     owner = (owner_name or "").strip()
@@ -39,6 +57,21 @@ def build_llm_context(
     )
 
     lines = [HEADER]
+    if mc_chat:
+        server = (mc_server or "").strip() or "未知服务器"
+        lines.append(
+            f"- 当前 MC 公屏会话（服务器 {server}）：玩家在游戏公屏里点名你说话，"
+            "同一服务器里的所有玩家共享这段对话；你的回复会以角色身份发到 MC 公屏，"
+            "不是 QQ 群聊，也不是 QQ 私聊。"
+        )
+        if owner:
+            lines.append(f"- 服主是 {owner}；当前在公屏和你说话的是 {who}。")
+        role_line = "管理员（与 QQ 管理员同权）" if actor_role == "admin" else "普通玩家"
+        lines.append(f"- 对方身份：{who}，{role_line}。")
+        lines.append(SELF_ROLE_LINE)
+        if embodiment_enabled:
+            lines.append(_EMBODIMENT_LINE)
+        return "\n".join(lines)
     if is_private:
         lines.append(
             f"- 当前 QQ 会话：私聊，只有你和 {who} 两个人（对方说的话不会出现在群里，也没有第三个人在场）。"
@@ -71,21 +104,7 @@ def build_llm_context(
 
     lines.append(SELF_ROLE_LINE)
     if embodiment_enabled:
-        lines.append(
-            "- 角色控制已启用：这是你自己的 MC 角色（mono 的化身）。可用动作与参数以本轮提供的角色工具说明为准；"
-            "动作由程序执行和核对，你只负责选动作并如实转述结果。"
-            "一次只能有一个改变世界的任务；会等待的动作超时后不要重发（结果未知时也一样），"
-            "先查看角色状态核对；未授权或缺少条件会被拒绝，做不到时如实说明。"
-            "做游戏里的具体操作前先用 mc_actions 看可用基本动作与任务，再用 mc_do 执行"
-            "（只填语义参数：区域、地点、物品、数量、尺寸、形状等，不填逐块坐标）；"
-            "mc_observe 可只读观察状态、背包、脚边方块、周围可见方块、"
-            "附近地标和可见实体（隔墙看不到，可加 block 只看一种方块）；"
-            "mc_task 查看或叫停任务：状态里会带结果摘要和备货报价；"
-            "整平类任务缺料或方案不适用时会停下并给出备货报价，"
-            "可把报价告诉用户让其备料，或用 option 换方案后重新提交，dry_run=true 只勘察不施工；"
-            "可以主动下线休息（有未完成任务或正在移动时会被拒绝）；"
-            "休息够了可以主动重新上线；在 QQ 被呼叫时程序也会自动叫醒上线。"
-        )
+        lines.append(_EMBODIMENT_LINE)
     return "\n".join(lines)
 
 

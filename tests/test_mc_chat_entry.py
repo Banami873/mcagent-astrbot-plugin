@@ -1,0 +1,453 @@
+"""Focused tests for the MC public-chat entry (mc_chat / mcagent_mc platform)."""
+
+import asyncio
+import importlib.util
+import pathlib
+import sys
+import types
+from types import SimpleNamespace
+
+import pytest
+
+from astrbot.api.message_components import Plain
+from astrbot.core.message.message_event_result import MessageChain
+
+from mcagent.config import ConfigError, MC_PLATFORM_ID, load_config
+from mcagent.context import build_llm_context
+from mcagent.identity import IdentityService
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+_LOADED = {}
+
+
+def _load_plugin_main():
+    if "main" in _LOADED:
+        return _LOADED["main"]
+    pkg_name = "mc_chat_test_plugin_pkg"
+    pkg = types.ModuleType(pkg_name)
+    pkg.__path__ = [str(ROOT)]
+    sys.modules[pkg_name] = pkg
+    spec = importlib.util.spec_from_file_location(f"{pkg_name}.main", ROOT / "main.py")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[f"{pkg_name}.main"] = mod
+    spec.loader.exec_module(mod)
+    _LOADED["main"] = mod
+    return mod
+
+
+def _cfg(*, bot_names=("mono",), allowed=(), llm=(MC_PLATFORM_ID,), admins=()):
+    return load_config(
+        {
+            "adapters": {"llm": list(llm), "ops": ["ops-1"]},
+            "mc_chat": {"bot_names": list(bot_names), "allowed_players": list(allowed)},
+            "admins": list(admins),
+        },
+        env={},
+    )
+
+
+# ------------------------------------------------------------------ config
+
+
+def test_mc_chat_config_parses_lists_and_defaults():
+    cfg = load_config(
+        {"mc_chat": {"bot_names": "mono, @mono\n小mono", "allowed_players": ["Alice", "Bob"]}},
+        env={},
+    )
+    assert cfg.mc_chat.bot_names == ["mono", "@mono", "小mono"]
+    assert cfg.mc_chat.allowed_players == ["Alice", "Bob"]
+
+    defaults = load_config({}, env={})
+    assert defaults.mc_chat.bot_names == []
+    assert defaults.mc_chat.allowed_players == []
+
+
+def test_mc_chat_config_rejects_mc_platform_in_ops():
+    with pytest.raises(ConfigError):
+        load_config(
+            {"adapters": {"llm": [MC_PLATFORM_ID], "ops": [MC_PLATFORM_ID]}},
+            env={},
+        )
+
+
+# ------------------------------------------------------------------ identity
+
+
+def test_resolve_mc_chat_admin_member_and_unmapped():
+    cfg = _cfg(
+        allowed=("Alice", "Bob"),
+        admins=[{"name": "Owner", "mc_name": "Steve", "identities": []}],
+    )
+    identity = IdentityService(cfg)
+    admin = identity.resolve_mc_chat(MC_PLATFORM_ID, "steve")
+    assert admin.role == "admin"
+    assert admin.name == "Owner"
+    assert admin.mc_name == "Steve"
+    assert admin.mc_names == ("Steve",)
+
+    member = identity.resolve_mc_chat(MC_PLATFORM_ID, "alice")
+    assert member.role == "member"
+    assert member.mc_name == "alice"
+
+    outsider = identity.resolve_mc_chat(MC_PLATFORM_ID, "Mallory")
+    assert outsider.role == "unmapped"
+
+
+def test_resolve_mc_chat_empty_allowlist_admits_everyone_as_member():
+    identity = IdentityService(_cfg(allowed=()))
+    actor = identity.resolve_mc_chat(MC_PLATFORM_ID, "AnyPlayer")
+    assert actor.role == "member"
+    assert actor.mc_names == ("AnyPlayer",)
+
+
+# ------------------------------------------------------------------ context
+
+
+def test_mc_chat_context_says_public_mc_not_qq():
+    note = build_llm_context(
+        is_private=False,
+        actor_name="Alice",
+        actor_role="member",
+        owner_name="Owner",
+        embodiment_enabled=True,
+        mc_chat=True,
+        mc_server="生存服",
+    )
+    assert "MC 公屏会话" in note and "生存服" in note
+    assert "不是 QQ 群聊" in note
+    assert "当前 QQ 会话" not in note
+    assert "普通玩家" in note
+    assert "角色控制已启用" in note
+
+    admin_note = build_llm_context(
+        is_private=False,
+        actor_name="Owner",
+        actor_role="admin",
+        owner_name="Owner",
+        mc_chat=True,
+        mc_server="生存服",
+    )
+    assert "管理员（与 QQ 管理员同权）" in admin_note
+
+
+# ------------------------------------------------------------------ plugin entry filter
+
+
+class FakeSkills:
+    def __init__(self, status, wake_result=None):
+        self.status = status
+        self.wake_result = wake_result or {
+            "ok": True,
+            "already_online": False,
+            "state": "connected",
+            "message": "已重新上线并连接成功",
+        }
+        self.calls = []
+
+    async def probe_status(self, timeout=1.0):
+        self.calls.append(("probe_status", timeout))
+        return self.status
+
+    async def come_online(self, *, requester="", wait_seconds=None):
+        self.calls.append(("come_online", requester))
+        return dict(self.wake_result)
+
+
+class FakeBridge:
+    def __init__(self):
+        self.chats = []
+
+    async def on_mc_chat(self, data):
+        self.chats.append(data)
+
+
+class FakeConversation:
+    def __init__(self):
+        self.events = []
+
+    async def ingest(self, event):
+        self.events.append(event)
+        return SimpleNamespace(
+            accepted=False, reason="", output_target="", experience=False, participation="", memory=""
+        )
+
+
+class FakeAudit:
+    def __init__(self):
+        self.records = []
+
+    def write(self, record):
+        self.records.append(record)
+
+
+class FakeLink:
+    def __init__(self, node_id="node-1", server_name="测试服"):
+        self.session = SimpleNamespace(node_id=node_id, server_name=server_name)
+
+
+CONNECTED = {"state": "connected", "connected": True, "manual_exit": False}
+MANUAL_EXIT = {"state": "quit", "connected": False, "manual_exit": True}
+DISCONNECTED = {"state": "disconnected", "connected": False, "manual_exit": False}
+
+
+def _fake_plugin(main, *, skills, cfg=None, published=None, platform=True, monkeypatch):
+    plugin = SimpleNamespace()
+    plugin.cfg = cfg or _cfg()
+    plugin.identity = IdentityService(plugin.cfg)
+    plugin.skills = skills
+    plugin.link = FakeLink()
+    plugin.bridge = FakeBridge()
+    plugin.conversation = FakeConversation()
+    plugin.audit = FakeAudit()
+    plugin._mc_chat_warned = set()
+    for name in (
+        "_warn_mc_chat_once",
+        "_mc_chat_admitted",
+        "_mc_chat_mentions",
+        "_handle_mc_chat",
+        "_enter_mc_chat_llm",
+    ):
+        setattr(plugin, name, types.MethodType(getattr(main.MCAgentPlugin, name), plugin))
+    if published is not None:
+        monkeypatch.setattr(
+            main.mc_platform, "current_mc_platform", lambda: object() if platform else None
+        )
+        monkeypatch.setattr(
+            main.mc_platform, "publish_mc_chat", lambda **kwargs: published.append(kwargs) or True
+        )
+    return plugin
+
+
+def test_unlisted_player_message_is_dropped_before_bridge_and_memory(monkeypatch):
+    main = _load_plugin_main()
+    published = []
+    plugin = _fake_plugin(
+        main, skills=FakeSkills(CONNECTED), cfg=_cfg(allowed=("Alice",)), published=published,
+        monkeypatch=monkeypatch,
+    )
+    asyncio.run(
+        plugin._handle_mc_chat({"player_name": "Mallory", "message": "mono 你好", "is_bot": False})
+    )
+    assert plugin.bridge.chats == []
+    assert plugin.conversation.events == []
+    assert published == []
+    assert any(r.get("kind") == "mc_chat.dropped" for r in plugin.audit.records)
+
+
+def test_admitted_message_without_mention_keeps_bridge_and_memory_only(monkeypatch):
+    main = _load_plugin_main()
+    published = []
+    plugin = _fake_plugin(main, skills=FakeSkills(CONNECTED), published=published, monkeypatch=monkeypatch)
+    asyncio.run(plugin._handle_mc_chat({"player_name": "Alice", "message": "今天天气不错", "is_bot": False}))
+    assert len(plugin.bridge.chats) == 1
+    assert len(plugin.conversation.events) == 1
+    assert published == []
+    assert plugin.skills.calls == []
+
+
+def test_mentioned_message_publishes_when_character_connected(monkeypatch):
+    main = _load_plugin_main()
+    published = []
+    plugin = _fake_plugin(main, skills=FakeSkills(CONNECTED), published=published, monkeypatch=monkeypatch)
+    asyncio.run(plugin._handle_mc_chat({"player_name": "Alice", "message": "@MONO 帮我砍树", "is_bot": False}))
+    assert len(published) == 1
+    assert published[0]["player"] == "Alice"
+    assert published[0]["text"] == "@MONO 帮我砍树"
+    assert published[0]["server_id"] == "node-1"
+    assert published[0]["server_name"] == "测试服"
+    assert plugin.skills.calls == [("probe_status", 1.0)]
+
+
+def test_mentioned_message_wakes_manual_exit_then_publishes(monkeypatch):
+    main = _load_plugin_main()
+    published = []
+    plugin = _fake_plugin(main, skills=FakeSkills(MANUAL_EXIT), published=published, monkeypatch=monkeypatch)
+    asyncio.run(plugin._handle_mc_chat({"player_name": "Alice", "message": "mono 在吗", "is_bot": False}))
+    assert plugin.skills.calls == [("probe_status", 1.0), ("come_online", "Alice")]
+    assert len(published) == 1
+    assert any(r.get("kind") == "mc_chat.enter_llm" and r.get("woke") for r in plugin.audit.records)
+
+
+def test_mentioned_message_wake_failure_does_not_publish(monkeypatch):
+    main = _load_plugin_main()
+    published = []
+    skills = FakeSkills(MANUAL_EXIT, wake_result={"ok": False, "message": "15 秒内未确认连接"})
+    plugin = _fake_plugin(main, skills=skills, published=published, monkeypatch=monkeypatch)
+    asyncio.run(plugin._handle_mc_chat({"player_name": "Alice", "message": "mono 在吗", "is_bot": False}))
+    assert published == []
+    assert any(r.get("kind") == "mc_chat.wake_failed" for r in plugin.audit.records)
+
+
+def test_mentioned_message_dropped_on_accidental_disconnect(monkeypatch):
+    main = _load_plugin_main()
+    published = []
+    plugin = _fake_plugin(main, skills=FakeSkills(DISCONNECTED), published=published, monkeypatch=monkeypatch)
+    asyncio.run(plugin._handle_mc_chat({"player_name": "Alice", "message": "mono 在吗", "is_bot": False}))
+    assert published == []
+    assert plugin.skills.calls == [("probe_status", 1.0)]
+
+
+def test_empty_bot_names_closes_entry_but_keeps_bridge_and_memory(monkeypatch):
+    main = _load_plugin_main()
+    published = []
+    plugin = _fake_plugin(
+        main, skills=FakeSkills(CONNECTED), cfg=_cfg(bot_names=()), published=published,
+        monkeypatch=monkeypatch,
+    )
+    asyncio.run(plugin._handle_mc_chat({"player_name": "Alice", "message": "mono 在吗", "is_bot": False}))
+    assert len(plugin.bridge.chats) == 1
+    assert len(plugin.conversation.events) == 1
+    assert published == []
+    assert plugin.skills.calls == []
+
+
+def test_bot_own_message_never_enters_model(monkeypatch):
+    main = _load_plugin_main()
+    published = []
+    plugin = _fake_plugin(main, skills=FakeSkills(CONNECTED), published=published, monkeypatch=monkeypatch)
+    asyncio.run(plugin._handle_mc_chat({"player_name": "mono", "message": "我是 mono", "is_bot": True}))
+    assert published == []
+    assert plugin.skills.calls == []
+
+
+def test_missing_platform_or_llm_adapter_warns_once_and_does_not_publish(monkeypatch):
+    main = _load_plugin_main()
+    published = []
+    plugin = _fake_plugin(main, skills=FakeSkills(CONNECTED), published=published, platform=False, monkeypatch=monkeypatch)
+    warnings = []
+    monkeypatch.setattr(main.logger, "warning", lambda message: warnings.append(message))
+    for _ in range(2):
+        asyncio.run(plugin._handle_mc_chat({"player_name": "Alice", "message": "mono 在吗", "is_bot": False}))
+    assert published == []
+    assert sum("platform_missing" in w or MC_PLATFORM_ID in w for w in warnings) == 1
+
+    cfg = _cfg(llm=("other-llm",))
+    plugin2 = _fake_plugin(main, skills=FakeSkills(CONNECTED), cfg=cfg, published=published, monkeypatch=monkeypatch)
+    warnings2 = []
+    monkeypatch.setattr(main.logger, "warning", lambda message: warnings2.append(message))
+    asyncio.run(plugin2._handle_mc_chat({"player_name": "Alice", "message": "mono 在吗", "is_bot": False}))
+    assert published == []
+    assert any("adapters.llm" in w for w in warnings2)
+
+
+# ------------------------------------------------------------------ platform adapter
+
+
+def _make_platform(main, queue=None):
+    queue = queue if queue is not None else asyncio.Queue()
+    platform = main.mc_platform.MCChatPlatform({"id": MC_PLATFORM_ID}, {}, queue)
+    return platform, queue
+
+
+def test_platform_registered_and_publishes_group_event():
+    main = _load_plugin_main()
+    from astrbot.core.platform.register import platform_cls_map
+
+    assert MC_PLATFORM_ID in platform_cls_map
+    platform, queue = _make_platform(main)
+    try:
+        assert main.mc_platform.current_mc_platform() is platform
+        ok = platform.publish(server_id="node:1", server_name="测试服", player="Alice", text="mono 你好")
+        assert ok is True
+        event = queue.get_nowait()
+        assert event.get_platform_id() == MC_PLATFORM_ID
+        assert event.get_sender_id() == "Alice"
+        assert event.get_sender_name() == "Alice"
+        assert event.get_message_str() == "mono 你好"
+        assert event.get_group_id() == "node_1"
+        assert event.is_wake is True
+        assert event.is_at_or_wake_command is True
+        assert event.get_extra("mcagent_mc_server") == "测试服"
+        assert event.is_private_chat() is False
+    finally:
+        asyncio.run(platform.terminate())
+        main.mc_platform.reset_mc_platform_state()
+
+
+def test_platform_event_send_delivers_plain_text_to_registered_sender():
+    main = _load_plugin_main()
+    platform, queue = _make_platform(main)
+    sent = []
+
+    async def sender(text):
+        sent.append(text)
+
+    main.mc_platform.set_mc_chat_sender(sender)
+    try:
+        platform.publish(server_id="node-1", server_name="测试服", player="Alice", text="mono 你好")
+        event = queue.get_nowait()
+        asyncio.run(event.send(MessageChain([Plain("我在")])))
+        assert sent == ["我在"]
+    finally:
+        main.mc_platform.reset_mc_platform_state()
+
+
+def test_platform_deliver_ignores_empty_text_and_missing_sender():
+    main = _load_plugin_main()
+    platform, _ = _make_platform(main)
+    try:
+        asyncio.run(platform.deliver("node-1", MessageChain([Plain("   ")])))
+        asyncio.run(platform.deliver("node-1", MessageChain([Plain("hello")])))
+    finally:
+        asyncio.run(platform.terminate())
+        main.mc_platform.reset_mc_platform_state()
+
+
+def test_on_llm_request_injects_mc_chat_context():
+    main = _load_plugin_main()
+    plugin = SimpleNamespace()
+    plugin.cfg = SimpleNamespace(
+        owner_name="Owner",
+        features=SimpleNamespace(approval=True, tools=True),
+    )
+    plugin.router = SimpleNamespace(is_llm=lambda adapter_id: adapter_id == MC_PLATFORM_ID)
+    plugin.identity = IdentityService(_cfg())
+    plugin.skills = object()
+    plugin.conversation = None
+    plugin.audit = None
+    plugin._resolve_actor = types.MethodType(main.MCAgentPlugin._resolve_actor, plugin)
+
+    class FakeMcEvent:
+        def get_platform_id(self):
+            return MC_PLATFORM_ID
+
+        def get_sender_id(self):
+            return "Alice"
+
+        def get_sender_name(self):
+            return "Alice"
+
+        def is_private_chat(self):
+            return False
+
+        def get_group_id(self):
+            return "node-1"
+
+        def get_extra(self, key=None, default=None):
+            if key == "mcagent_mc_server":
+                return "测试服"
+            if key is None:
+                return {}
+            return default
+
+    req = SimpleNamespace(system_prompt="BASE")
+    asyncio.run(main.MCAgentPlugin.on_llm_request(plugin, FakeMcEvent(), req))
+    assert "MC 公屏会话" in req.system_prompt and "测试服" in req.system_prompt
+    assert "当前 QQ 会话" not in req.system_prompt
+
+
+def test_wake_handler_skips_mc_platform():
+    main = _load_plugin_main()
+    skills = FakeSkills(MANUAL_EXIT)
+    plugin = SimpleNamespace(
+        cfg=SimpleNamespace(),
+        router=SimpleNamespace(is_llm=lambda adapter_id: True),
+        skills=skills,
+    )
+
+    class FakeMcEvent:
+        def get_platform_id(self):
+            return MC_PLATFORM_ID
+
+    asyncio.run(main.MCAgentPlugin.on_character_wake(plugin, FakeMcEvent()))
+    assert skills.calls == []

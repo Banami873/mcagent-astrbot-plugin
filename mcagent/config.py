@@ -18,6 +18,7 @@ from typing import Any, Mapping
 
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 TOKEN_ENV_DEFAULT = "MCAGENT_TOKEN"
+MC_PLATFORM_ID = "mcagent_mc"
 
 
 class ConfigError(ValueError):
@@ -152,6 +153,12 @@ class AuditConfig:
 
 
 @dataclass
+class MCChatConfig:
+    bot_names: list[str] = field(default_factory=list)
+    allowed_players: list[str] = field(default_factory=list)
+
+
+@dataclass
 class Config:
     link: LinkConfig = field(default_factory=LinkConfig)
     tls: TlsConfig = field(default_factory=TlsConfig)
@@ -167,6 +174,7 @@ class Config:
     owner_name: str = ""
     audit: AuditConfig = field(default_factory=AuditConfig)
     budget: BudgetConfig = field(default_factory=BudgetConfig)
+    mc_chat: MCChatConfig = field(default_factory=MCChatConfig)
     player_client: PlayerClientConfig = field(default_factory=PlayerClientConfig)
     command_table_path: str = ""
     data_dir: str = ""
@@ -257,6 +265,7 @@ def load_config(raw: Mapping[str, Any] | None, env: Mapping[str, str] | None = N
     bridge_raw = dict(raw.get("bridge") or {})
     audit_raw = dict(raw.get("audit") or {})
     budget_raw = dict(raw.get("budget") or {})
+    mc_chat_raw = dict(raw.get("mc_chat") or {})
     player_raw = dict(raw.get("player_client") or {})
 
     token_env = str(link_raw.get("token_env") or TOKEN_ENV_DEFAULT).strip() or TOKEN_ENV_DEFAULT
@@ -351,6 +360,10 @@ def load_config(raw: Mapping[str, Any] | None, env: Mapping[str, str] | None = N
                 budget_raw.get("daily_autonomous_tokens"), 500000, "budget.daily_autonomous_tokens"
             ),
             timezone=str(budget_raw.get("timezone") or "Asia/Shanghai").strip() or "Asia/Shanghai",
+        ),
+        mc_chat=MCChatConfig(
+            bot_names=_as_str_list(mc_chat_raw.get("bot_names"), "mc_chat.bot_names"),
+            allowed_players=_as_str_list(mc_chat_raw.get("allowed_players"), "mc_chat.allowed_players"),
         ),
         player_client=PlayerClientConfig(
             backend=str(player_raw.get("backend") or "mcagent-body").strip().lower(),
@@ -553,6 +566,8 @@ def validate_config(cfg: Config) -> None:
 
     if cfg.adapters.unknown_adapter != "drop":
         raise ConfigError("adapters.unknown_adapter 只支持 drop（fail-closed）")
+    if MC_PLATFORM_ID in cfg.adapters.ops:
+        raise ConfigError(f"{MC_PLATFORM_ID} 是 MC 公屏 LLM 平台，不能放进 adapters.ops")
     # 同一适配器可以同时出现在 llm 与 ops：mono 聊天的 QQ 实例也可接收服主审批回复；
     # 插件只消费其中的管理/审批/桥接触发消息，其余照常交给 LLM（见 ingress.py）。
 
