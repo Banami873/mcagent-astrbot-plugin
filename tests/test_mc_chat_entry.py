@@ -200,12 +200,22 @@ def _fake_plugin(main, *, skills, cfg=None, published=None, platform=True, monke
     plugin.conversation = FakeConversation()
     plugin.audit = FakeAudit()
     plugin._mc_chat_warned = set()
+    plugin._mc_turn_busy = False
+    plugin._mc_turn_started = 0.0
+    plugin._mc_turn_idle = asyncio.Event()
+    plugin._mc_turn_idle.set()
+    plugin._tasks = set()
     for name in (
         "_warn_mc_chat_once",
         "_mc_chat_admitted",
         "_mc_chat_mentions",
         "_handle_mc_chat",
         "_enter_mc_chat_llm",
+        "_mc_turn_active",
+        "_begin_mc_turn",
+        "_end_mc_turn",
+        "_spawn",
+        "_publish_mc_chat_when_idle",
     ):
         setattr(plugin, name, types.MethodType(getattr(main.MCAgentPlugin, name), plugin))
     if published is not None:
@@ -256,6 +266,29 @@ def test_mentioned_message_publishes_when_character_connected(monkeypatch):
     assert published[0]["server_id"] == "node-1"
     assert published[0]["server_name"] == "测试服"
     assert plugin.skills.calls == [("probe_status", 1.0)]
+
+
+def test_mentioned_message_waits_for_busy_mc_turn_then_publishes(monkeypatch):
+    main = _load_plugin_main()
+    published = []
+    plugin = _fake_plugin(main, skills=FakeSkills(CONNECTED), published=published, monkeypatch=monkeypatch)
+
+    async def scenario():
+        plugin._begin_mc_turn()
+        await plugin._handle_mc_chat({"player_name": "Alice", "message": "mono 在吗", "is_bot": False})
+        assert published == []
+        assert not any(r.get("kind") == "mc_chat.enter_llm" for r in plugin.audit.records)
+        plugin._end_mc_turn()
+        for _ in range(20):
+            if published:
+                break
+            await asyncio.sleep(0.01)
+        assert len(published) == 1
+        assert published[0]["text"] == "mono 在吗"
+        assert plugin._mc_turn_busy is True
+        assert any(r.get("kind") == "mc_chat.enter_llm" and r.get("published") for r in plugin.audit.records)
+
+    asyncio.run(scenario())
 
 
 def test_mentioned_message_wakes_manual_exit_then_publishes(monkeypatch):

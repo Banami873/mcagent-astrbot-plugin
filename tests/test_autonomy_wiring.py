@@ -353,13 +353,23 @@ def make_plugin(main, *, cfg=None, skills=None, tasks=None, autonomy=None, link=
     plugin._mc_chat_warned = set()
     plugin._autonomy_waiters = {}
     plugin._autonomy_lock = asyncio.Lock()
+    plugin._mc_turn_busy = False
+    plugin._mc_turn_started = 0.0
+    plugin._mc_turn_idle = asyncio.Event()
+    plugin._mc_turn_idle.set()
+    plugin._tasks = set()
     plugin.sent_qq = []
     for name in (
         "_resolve_actor",
         "_warn_mc_chat_once",
+        "_mc_turn_active",
+        "_begin_mc_turn",
+        "_end_mc_turn",
+        "_spawn",
         "on_llm_request",
         "on_llm_response",
         "on_autonomy_result",
+        "on_agent_done",
         "_maybe_run_autonomy",
         "_execute_autonomy_decision",
         "_autonomy_say",
@@ -462,12 +472,55 @@ def test_autonomy_decide_waits_for_matching_response():
 
     async def fake_queue(turn_id, prompt, server_id):
         assert turn_id == "t-1" and prompt == "PROMPT" and server_id == "node-1"
+        assert plugin._mc_turn_busy is True
         plugin._autonomy_waiters[turn_id].set_result(ModelReply("SAY hi", 3, 4))
 
     plugin._queue_autonomy_turn = fake_queue
     reply = run(main.MCAgentPlugin._autonomy_decide(plugin, "t-1", "node-1", "PROMPT"))
     assert reply == ModelReply("SAY hi", 3, 4)
     assert "t-1" not in plugin._autonomy_waiters
+    assert plugin._mc_turn_busy is True
+
+
+def test_autonomy_decide_releases_turn_when_queue_fails():
+    main = _load_plugin_main()
+    plugin = make_plugin(main)
+
+    async def failing_queue(turn_id, prompt, server_id):
+        raise RuntimeError("queue down")
+
+    plugin._queue_autonomy_turn = failing_queue
+    with pytest.raises(RuntimeError):
+        run(main.MCAgentPlugin._autonomy_decide(plugin, "t-1", "node-1", "PROMPT"))
+    assert plugin._mc_turn_busy is False
+    assert plugin._mc_turn_idle.is_set()
+
+
+def test_on_agent_done_releases_mc_turn_only_for_mc_platform():
+    main = _load_plugin_main()
+    plugin = make_plugin(main)
+    qq_event = SimpleNamespace(
+        get_platform_id=lambda: "default",
+        get_extra=lambda key=None, default=None: default,
+    )
+    plugin._begin_mc_turn()
+    run(main.MCAgentPlugin.on_agent_done(plugin, qq_event))
+    assert plugin._mc_turn_busy is True
+    run(main.MCAgentPlugin.on_agent_done(plugin, FakeEvent()))
+    assert plugin._mc_turn_busy is False
+    assert plugin._mc_turn_idle.is_set()
+
+
+def test_maybe_run_autonomy_skips_while_mc_turn_busy(tmp_path, monkeypatch):
+    main = _load_plugin_main()
+    plugin, seen, state = make_autonomy_plugin(main, tmp_path, monkeypatch=monkeypatch)
+    plugin._begin_mc_turn()
+    run(main.MCAgentPlugin._maybe_run_autonomy(plugin))
+    assert seen["decide"] == 0
+    plugin._end_mc_turn()
+    run(main.MCAgentPlugin._maybe_run_autonomy(plugin))
+    assert seen["decide"] == 1
+    state.close()
 
 
 def test_execute_decision_submits_autonomous_task():

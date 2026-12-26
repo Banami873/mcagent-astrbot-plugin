@@ -107,6 +107,9 @@ TOOL_OUTPUT_LIMIT = 2000
 _OP_GROUP_SEND_TIMEOUT = 10.0
 AUTONOMY_SOURCE_PREFIX = "mcagent_autonomy:"
 AUTONOMY_TURN_TIMEOUT = 120.0
+# 同一 MC 公屏会话的模型回合串行执行，避免 AstrBot 会话提交冲突。
+MC_TURN_WAIT_TIMEOUT = 180.0
+MC_TURN_STALE_SECONDS = 240.0
 
 # The custom filter runs in the waking stage, before the plugin instance is
 # guaranteed to be reachable from the filter, so the active ops adapter ids live
@@ -447,6 +450,10 @@ class MCAgentPlugin(Star):
         self.autonomy: AutonomyRunner | None = None
         self._autonomy_lock = asyncio.Lock()
         self._autonomy_waiters: dict[str, asyncio.Future] = {}
+        self._mc_turn_busy = False
+        self._mc_turn_started = 0.0
+        self._mc_turn_idle = asyncio.Event()
+        self._mc_turn_idle.set()
         self._last_stop_task: asyncio.Task | None = None
         self._mc_connected = False
         self._tasks: set[asyncio.Task] = set()
@@ -762,6 +769,24 @@ class MCAgentPlugin(Star):
             )
 
     # ------------------------------------------------------------------ autonomy
+    def _mc_turn_active(self) -> bool:
+        if not self._mc_turn_busy:
+            return False
+        if self._mc_turn_started and time.monotonic() - self._mc_turn_started > MC_TURN_STALE_SECONDS:
+            self._end_mc_turn()
+            return False
+        return True
+
+    def _begin_mc_turn(self) -> None:
+        self._mc_turn_busy = True
+        self._mc_turn_started = time.monotonic()
+        self._mc_turn_idle.clear()
+
+    def _end_mc_turn(self) -> None:
+        self._mc_turn_busy = False
+        self._mc_turn_started = 0.0
+        self._mc_turn_idle.set()
+
     @staticmethod
     def _autonomy_turn_id(event: AstrMessageEvent) -> str:
         """自主回合事件标记：4.28 走 CronMessageEvent extra，4.30 走 wake_main_agent 的 source_id。"""
@@ -779,7 +804,7 @@ class MCAgentPlugin(Star):
         return ""
 
     @filter.on_llm_response()
-    async def on_llm_response(self, event: AstrMessageEvent, resp: Any) -> None:
+    async def on_llm_response(self, event: AstrMessageEvent, resp: Any, **kwargs: Any) -> None:
         turn_id = self._autonomy_turn_id(event)
         if not turn_id:
             return
@@ -802,12 +827,26 @@ class MCAgentPlugin(Star):
                 input_tokens = output_tokens = None
         waiter.set_result(ModelReply(text, input_tokens, output_tokens))
 
-    @filter.on_decorating_result()
+    @filter.on_decorating_result(priority=1000000)
     async def on_autonomy_result(self, event: AstrMessageEvent) -> None:
-        """自主回合的模型输出是决定行，由插件解析执行，不能直接发到 MC 公屏。"""
+        """自主回合的模型输出是决定行，由插件解析执行，不能直接发到 MC 公屏。
+
+        必须早于会直接发送分段的插件（如自定义分段回复）执行，否则清结果无效。
+        """
 
         if self._autonomy_turn_id(event):
             event.clear_result()
+
+    @filter.on_agent_done()
+    async def on_agent_done(self, event: AstrMessageEvent, *args: Any, **kwargs: Any) -> None:
+        if not self._mc_turn_busy:
+            return
+        try:
+            platform_id = event.get_platform_id()
+        except Exception:  # noqa: BLE001
+            platform_id = ""
+        if platform_id == MC_PLATFORM_ID or self._autonomy_turn_id(event):
+            self._end_mc_turn()
 
     def _maybe_spawn_autonomy(self) -> None:
         if self.autonomy is None or self._autonomy_lock.locked():
@@ -918,12 +957,16 @@ class MCAgentPlugin(Star):
         loop = asyncio.get_running_loop()
         future: asyncio.Future = loop.create_future()
         self._autonomy_waiters[turn_id] = future
+        self._begin_mc_turn()
         try:
             await self._queue_autonomy_turn(turn_id, prompt, server_id)
             try:
                 return await asyncio.wait_for(future, timeout=AUTONOMY_TURN_TIMEOUT)
             except asyncio.TimeoutError as exc:
                 raise RuntimeError("autonomy model turn timed out") from exc
+        except BaseException:
+            self._end_mc_turn()
+            raise
         finally:
             self._autonomy_waiters.pop(turn_id, None)
 
@@ -945,6 +988,8 @@ class MCAgentPlugin(Star):
             )
             return
         if self.tasks.active_task() is not None or self._has_suspended_task():
+            return
+        if self._mc_turn_active():
             return
         status = await self.skills.probe_status()
         if not isinstance(status, dict):
@@ -981,6 +1026,9 @@ class MCAgentPlugin(Star):
         )
         server_id, _server_name = self._mc_server()
         turn_id = f"autonomy-{uuid.uuid4().hex[:12]}"
+
+        if self._mc_turn_active():
+            return
 
         async def decide(context: str) -> ModelReply:
             return await self._autonomy_decide(turn_id, server_id, context)
@@ -1374,9 +1422,53 @@ class MCAgentPlugin(Star):
             getattr(session, "node_id", "") or data.get("server_id", "") or ""
         ).strip()
         server_name = str(getattr(session, "server_name", "") or "").strip() or server_key
+        if self._mc_turn_active():
+            self._spawn(
+                self._publish_mc_chat_when_idle(
+                    server_key=server_key,
+                    server_name=server_name,
+                    player=player,
+                    text=text,
+                    woke=woke,
+                )
+            )
+            return
+        self._begin_mc_turn()
         published = mc_platform.publish_mc_chat(
             server_id=server_key, server_name=server_name, player=player, text=text
         )
+        if not published:
+            self._end_mc_turn()
+        if self.audit is not None:
+            self.audit.write(
+                {
+                    "kind": "mc_chat.enter_llm",
+                    "player": player[:16],
+                    "published": bool(published),
+                    "woke": woke,
+                }
+            )
+
+    async def _publish_mc_chat_when_idle(
+        self, *, server_key: str, server_name: str, player: str, text: str, woke: bool
+    ) -> None:
+        deadline = time.monotonic() + MC_TURN_WAIT_TIMEOUT
+        while self._mc_turn_active():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                logger.warning("[mcagent] MC 公屏消息等待会话空闲超时，继续入队")
+                self._end_mc_turn()
+                break
+            try:
+                await asyncio.wait_for(self._mc_turn_idle.wait(), timeout=remaining)
+            except asyncio.TimeoutError:
+                continue
+        self._begin_mc_turn()
+        published = mc_platform.publish_mc_chat(
+            server_id=server_key, server_name=server_name, player=player, text=text
+        )
+        if not published:
+            self._end_mc_turn()
         if self.audit is not None:
             self.audit.write(
                 {
