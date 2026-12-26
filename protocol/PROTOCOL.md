@@ -147,7 +147,7 @@
 | `event.chat@1` | `chat` 事件 |
 | `event.player@1` | `player.join` / `player.leave` / `player.death` 事件 |
 | `event.advancement@1` | `advancement` 事件 |
-| `approval.mc@1` | 预留：MC 内审批通道，P0 不实现 |
+| `approval.mc@1` | MC 内审批通道（`approval.prompt` / `approval.reply`） |
 
 ---
 
@@ -170,7 +170,7 @@
   "uptime_seconds": 1234,
   "players_online": 2,
   "max_players": 20,
-  "bots": ["bot_alex"],
+  "bots": ["mono"],
   "tps": 20.0
 }
 ```
@@ -185,7 +185,7 @@
 {
   "players": [
     {"name": "Steve", "is_bot": false, "ping": 23, "dimension": "minecraft:overworld"},
-    {"name": "bot_alex", "is_bot": true}
+    {"name": "mono", "is_bot": true}
   ]
 }
 ```
@@ -251,9 +251,19 @@
 - 模组以系统消息形式发到公屏（不冒用任何玩家身份）；模组侧再次截断并剥控制字符。
 - 响应：`{"sent": true}`。
 
-### 5.6 预留方法（P0 不实现）
+### 5.6 `approval.prompt`
 
-`approval.prompt` / `approval.reply`（`approval.mc@1`）；`bot.*` / `container.*` / `entity.feed` / `world.query` / `recipe.get` / `registry.manifest`（M5/M6）。
+插件 → 模组（能力 `approval.mc@1`）。向在线且已通过服主口令验证的服主角色私发审批提示，不走公屏、不进入 `chat` 事件。
+
+请求：
+
+```json
+{"request_id": "a1b2c3d4e5f6", "text": "【MC Agent 审批】申请 a1b2c3d4e5f6"}
+```
+
+- `request_id` 与 `text` 必填；`text` 超过 500 字符时截断。
+- 响应：`{"ok": true, "delivered": 1}`，`delivered` 为实际送达的服主数。
+- 服主在 MC 内批准/拒绝后，模组以私有事件 `approval.reply` 回传（见 §6）。
 
 ---
 
@@ -265,11 +275,12 @@
 
 | 事件 | 能力 | data |
 |---|---|---|
-| `chat` | `event.chat@1` | `player_name`、`message`、`is_bot`（假人/系统消息为 true，插件会过滤） |
+| `chat` | `event.chat@1` | `player_name`、`message`、`is_bot`（mono 自己的角色（`identity.mono_players` 命中）为 true，插件会过滤） |
 | `player.join` | `event.player@1` | `player_name`、`is_bot` |
 | `player.leave` | `event.player@1` | `player_name`、`is_bot` |
 | `player.death` | `event.player@1` | `player_name`、`message` |
 | `advancement` | `event.advancement@1` | `player_name`、`advancement` |
+| `approval.reply` | `approval.mc@1` | `request_id`、`decision`（`approve` / `reject`）、`actor`；私有事件，仅由通过口令验证的服主触发 |
 
 语义：
 
@@ -316,11 +327,11 @@
 
 ---
 
-## 10. 审批相关预留
+## 10. 审批通道
 
 - 审批状态机在插件侧，不感知通道；P0 通道只有 `qq_private`（ops 适配器私聊）。
-- 预留 `approval.mc@1`：插件 → 模组 `approval.prompt` 私发提示；模组 → 插件 `approval.reply` 带玩家名与码。P0 不实现、不注册该能力。
-- `command.exec` 的 `approval_proof` 字段现在就必须接受（P0 模组只校验格式），为后续切换到 MC 内审批留位。
+- `approval.mc@1` 已实现并在 `hello` 中声明：插件 → 模组 `approval.prompt` 私发提示（§5.6）；模组 → 插件私有事件 `approval.reply` 带申请号、决定与发令服主（§6）。
+- `command.exec` 的 `approval_proof` 字段仍需接受（模组只校验格式），为后续切换到 MC 内审批留位。
 
 ---
 
@@ -334,7 +345,7 @@
 
 ## 12. A 版新增约定（样例见 `fixtures/mono-a.json`）
 
-本节只是新增方法的约定与样例；**两端实现并声明对应能力前，不得在 `hello` 中宣告，也不得调用**。现有 `CAPABILITIES` 保持已实现集合不变。
+本节只是新增方法的约定与样例；除已实现并声明的 `approval.prompt` / `approval.reply`（`approval.mc@1`）外，**两端实现并声明对应能力前，不得在 `hello` 中宣告，也不得调用**。现有 `CAPABILITIES` 保持已实现集合不变。
 
 | 名称 | 方向 | 能力 | 说明 |
 |---|---|---|---|

@@ -132,6 +132,15 @@ class _LoopbackClient:
             raise PlayerClientError("角色执行后端返回了无法识别的结果")
         if resp.status >= 400:
             message = str(parsed.get("error") or parsed.get("message") or f"HTTP {resp.status}")
+            if message == "busy" and isinstance(parsed.get("active"), dict):
+                active = parsed["active"]
+                task_name = str(active.get("task") or "未知任务")
+                run_id = active.get("run_id")
+                if parsed.get("reason") == "self_defense_paused":
+                    message = f"身体正被自保反射占用（任务 {task_name} 暂停中），稍后或自保结束后再试"
+                else:
+                    suffix = f"（run_id={run_id}）" if run_id else ""
+                    message = f"身体正被任务 {task_name}{suffix} 占用，请稍后再试或先取消该任务"
             raise PlayerClientError(message)
         if parsed.get("ok") is False and raise_on_error:
             raise PlayerClientError(str(parsed.get("error") or "角色执行后端返回失败"))

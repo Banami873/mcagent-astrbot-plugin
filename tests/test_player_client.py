@@ -313,6 +313,29 @@ def test_body_client_surfaces_sidecar_error_codes():
         srv.close()
 
 
+def test_body_client_explains_admission_busy():
+    active = {"run_id": "r-1", "task": "terrain.flatten", "priority": 500}
+    srv = _Server(
+        lambda method, path, payload: (
+            409,
+            {
+                "error": "busy",
+                "reason": "self_defense_paused" if path == "/turn" else "busy",
+                "active": active,
+            },
+        )
+    )
+    try:
+        client = McagentBodyClient(f"http://127.0.0.1:{srv.port}", timeout_seconds=2)
+        with pytest.raises(PlayerClientError, match="terrain.flatten") as info:
+            asyncio.run(client.move(1, 64, 1))
+        assert "run_id=r-1" in str(info.value)
+        with pytest.raises(PlayerClientError, match="自保反射"):
+            asyncio.run(client.turn(1, 64, 1))
+    finally:
+        srv.close()
+
+
 def test_connection_state_distinguishes_manual_exit_and_disconnect():
     assert connection_state({"state": "connected", "connected": True}) == "connected"
     assert connection_state({"state": "disconnected", "connected": False, "manual_exit": False}) == "disconnected"
