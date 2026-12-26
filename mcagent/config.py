@@ -159,6 +159,16 @@ class MCChatConfig:
 
 
 @dataclass
+class AutonomyConfig:
+    enabled: bool = False
+    require_players: bool = True
+    idle_minutes: int = 10
+    allowed_tasks: list[str] = field(default_factory=list)
+    speak_mc: bool = True
+    speak_qq: bool = False
+
+
+@dataclass
 class Config:
     link: LinkConfig = field(default_factory=LinkConfig)
     tls: TlsConfig = field(default_factory=TlsConfig)
@@ -175,6 +185,7 @@ class Config:
     audit: AuditConfig = field(default_factory=AuditConfig)
     budget: BudgetConfig = field(default_factory=BudgetConfig)
     mc_chat: MCChatConfig = field(default_factory=MCChatConfig)
+    autonomy: AutonomyConfig = field(default_factory=AutonomyConfig)
     player_client: PlayerClientConfig = field(default_factory=PlayerClientConfig)
     command_table_path: str = ""
     data_dir: str = ""
@@ -230,6 +241,12 @@ def _as_str_list(value: Any, name: str) -> list[str]:
     return [str(item).strip() for item in value if str(item).strip()]
 
 
+def _as_autonomy_tasks(value: Any) -> list[str]:
+    if isinstance(value, list) and any(not isinstance(item, str) for item in value):
+        raise ConfigError("autonomy.allowed_tasks 必须是字符串列表")
+    return _as_str_list(value, "autonomy.allowed_tasks")
+
+
 def _as_json_list(value: Any, name: str) -> list[dict]:
     if value is None or value == "":
         return []
@@ -266,6 +283,7 @@ def load_config(raw: Mapping[str, Any] | None, env: Mapping[str, str] | None = N
     audit_raw = dict(raw.get("audit") or {})
     budget_raw = dict(raw.get("budget") or {})
     mc_chat_raw = dict(raw.get("mc_chat") or {})
+    autonomy_raw = dict(raw.get("autonomy") or {})
     player_raw = dict(raw.get("player_client") or {})
 
     token_env = str(link_raw.get("token_env") or TOKEN_ENV_DEFAULT).strip() or TOKEN_ENV_DEFAULT
@@ -364,6 +382,14 @@ def load_config(raw: Mapping[str, Any] | None, env: Mapping[str, str] | None = N
         mc_chat=MCChatConfig(
             bot_names=_as_str_list(mc_chat_raw.get("bot_names"), "mc_chat.bot_names"),
             allowed_players=_as_str_list(mc_chat_raw.get("allowed_players"), "mc_chat.allowed_players"),
+        ),
+        autonomy=AutonomyConfig(
+            enabled=_as_bool(autonomy_raw.get("enabled"), False),
+            require_players=_as_bool(autonomy_raw.get("require_players"), True),
+            idle_minutes=_as_int(autonomy_raw.get("idle_minutes"), 10, "autonomy.idle_minutes"),
+            allowed_tasks=_as_autonomy_tasks(autonomy_raw.get("allowed_tasks")),
+            speak_mc=_as_bool(autonomy_raw.get("speak_mc"), True),
+            speak_qq=_as_bool(autonomy_raw.get("speak_qq"), False),
         ),
         player_client=PlayerClientConfig(
             backend=str(player_raw.get("backend") or "mcagent-body").strip().lower(),
@@ -563,6 +589,12 @@ def validate_config(cfg: Config) -> None:
         raise ConfigError("budget.daily_autonomous_tokens 不能为负数")
     if cfg.budget.timezone != "Asia/Shanghai":
         raise ConfigError("budget.timezone 目前只支持 Asia/Shanghai")
+    if not (1 <= cfg.autonomy.idle_minutes <= 1440):
+        raise ConfigError("autonomy.idle_minutes 必须在 1–1440 之间")
+    if not isinstance(cfg.autonomy.allowed_tasks, list) or any(
+        not isinstance(item, str) or not item.strip() for item in cfg.autonomy.allowed_tasks
+    ):
+        raise ConfigError("autonomy.allowed_tasks 必须是字符串列表（每项非空）")
 
     if cfg.adapters.unknown_adapter != "drop":
         raise ConfigError("adapters.unknown_adapter 只支持 drop（fail-closed）")
