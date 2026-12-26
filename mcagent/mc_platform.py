@@ -38,16 +38,42 @@ _platform: "MCChatPlatform | None" = None
 def set_mc_chat_sender(sender: ChatSender | None) -> None:
     global _sender
     _sender = sender
+    platform = _platform
+    if platform is not None:
+        platform.set_sender(sender)
 
 
 def clear_mc_chat_sender(sender: ChatSender) -> None:
     global _sender
     if _sender == sender:
         _sender = None
+    platform = _platform
+    if platform is not None and getattr(platform, "_sender", None) == sender:
+        platform.set_sender(None)
 
 
 def current_mc_platform() -> "MCChatPlatform | None":
     return _platform
+
+
+def attach_existing_platform(platform_manager: Any) -> bool:
+    """热重载后把插件指回 AstrBot 里现存的 mcagent_mc 平台实例。"""
+
+    global _platform
+    if _platform is not None:
+        return True
+    insts = getattr(platform_manager, "platform_insts", None)
+    if not isinstance(insts, list):
+        return False
+    for inst in insts:
+        try:
+            meta = inst.meta()
+        except Exception:  # noqa: BLE001
+            continue
+        if str(getattr(meta, "name", "") or "") == MC_PLATFORM_ID:
+            _platform = inst
+            return True
+    return False
 
 
 def reset_mc_platform_state() -> None:
@@ -102,6 +128,7 @@ class MCChatPlatform(Platform):
         super().__init__(config, event_queue)
         global _platform
         self._closed = asyncio.Event()
+        self._sender: ChatSender | None = None
         self._metadata = PlatformMetadata(
             name=MC_PLATFORM_ID,
             description="MC Agent 公屏会话",
@@ -114,12 +141,16 @@ class MCChatPlatform(Platform):
     def meta(self) -> PlatformMetadata:
         return self._metadata
 
+    def set_sender(self, sender: ChatSender | None) -> None:
+        self._sender = sender
+
     async def run(self) -> None:
         await self._closed.wait()
 
     async def terminate(self) -> None:
         global _platform
         self._closed.set()
+        self._sender = None
         if _platform is self:
             _platform = None
 
@@ -153,7 +184,7 @@ class MCChatPlatform(Platform):
         ).strip()
         if not text:
             return
-        sender = _sender
+        sender = self._sender or _sender
         if sender is None:
             logger.warning("[mcagent] MC 公屏平台没有可用的发言出口，回复未发送")
             return

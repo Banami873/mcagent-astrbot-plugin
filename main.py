@@ -625,6 +625,9 @@ class MCAgentPlugin(Star):
         _LLM_ADAPTER_IDS.clear()
         _LLM_ADAPTER_IDS.update(cfg.adapters.llm)
 
+        mc_platform.attach_existing_platform(
+            getattr(getattr(self, "context", None), "platform_manager", None)
+        )
         mc_platform.set_mc_chat_sender(self._deliver_mc_chat)
         if cfg.mc_chat.bot_names and MC_PLATFORM_ID not in cfg.adapters.llm:
             self._warn_mc_chat_once(

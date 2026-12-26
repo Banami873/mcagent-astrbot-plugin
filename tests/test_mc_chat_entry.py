@@ -450,6 +450,43 @@ def test_platform_deliver_ignores_empty_text_and_missing_sender():
         main.mc_platform.reset_mc_platform_state()
 
 
+def test_attach_existing_platform_rebinds_instance_after_hot_reload():
+    main = _load_plugin_main()
+    platform, queue = _make_platform(main)
+    sent = []
+
+    async def sender(text):
+        sent.append(text)
+
+    try:
+        main.mc_platform._platform = None
+        manager = SimpleNamespace(
+            platform_insts=[SimpleNamespace(meta=lambda: SimpleNamespace(name="other")), platform]
+        )
+        assert main.mc_platform.current_mc_platform() is None
+        assert main.mc_platform.attach_existing_platform(manager) is True
+        assert main.mc_platform.current_mc_platform() is platform
+        main.mc_platform.set_mc_chat_sender(sender)
+        main.mc_platform._sender = None
+        assert main.mc_platform.publish_mc_chat(
+            server_id="node-1", server_name="测试服", player="Alice", text="mono 你好"
+        ) is True
+        event = queue.get_nowait()
+        asyncio.run(event.send(MessageChain([Plain("我在")])))
+        assert sent == ["我在"]
+    finally:
+        asyncio.run(platform.terminate())
+        main.mc_platform.reset_mc_platform_state()
+
+
+def test_attach_existing_platform_returns_false_without_instance():
+    main = _load_plugin_main()
+    main.mc_platform.reset_mc_platform_state()
+    assert main.mc_platform.attach_existing_platform(SimpleNamespace(platform_insts=[])) is False
+    assert main.mc_platform.attach_existing_platform(None) is False
+    assert main.mc_platform.current_mc_platform() is None
+
+
 def test_on_llm_request_injects_mc_chat_context():
     main = _load_plugin_main()
     plugin = SimpleNamespace()
