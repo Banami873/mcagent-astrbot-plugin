@@ -108,7 +108,8 @@ from .mcagent.link.server import (
     LinkTimeout,
 )
 from .mcagent.pipeline import PolicyEngine
-from .mcagent.player_client import connection_state, create_player_client, self_position
+from .mcagent.snapshot import collect_snapshot
+from .mcagent.player_client import connection_state, create_player_client
 from .mcagent.notifications import (
     TaskNotifier,
     character_name_from_status,
@@ -1507,7 +1508,6 @@ class MCAgentPlugin(Star):
             registered_tasks=registered,
             task_catalog_text=catalog,
             places=places,
-            places_text="",
             recent_task=recent,
             self_names=self_names,
             trigger=trigger,
@@ -1518,7 +1518,16 @@ class MCAgentPlugin(Star):
         if self._mc_turn_active():
             return
         _note_link_gap_activity(self)
-        inputs.recent_activity = _activity_of(self).render(drain=True)
+        activity_text = _activity_of(self).render(drain=True)
+        inputs.snapshot = await collect_snapshot(
+            skills=self.skills,
+            tasks=self.tasks,
+            activity=activity_text,
+            status=status,
+            status_loaded=True,
+            places=places,
+            places_loaded=True,
+        )
 
         async def decide(context: str) -> ModelReply:
             return await self._autonomy_decide(turn_id, server_id, context)
@@ -2619,9 +2628,8 @@ class MCAgentPlugin(Star):
                 mc_server = self._mc_server()[1]
             caller_mc_name = ""
             caller_position = ""
-            character_position = ""
-            body_state = ""
-            recent_activity = ""
+            snapshot = ""
+            activity_text = ""
             mc_chat_event = ""
             mc_chat_followup = False
             if is_mc_chat:
@@ -2646,30 +2654,17 @@ class MCAgentPlugin(Star):
                         caller_mc_name = str(mc_name)
                         caller_position = position_text
                         break
-            if is_mc_chat and self.skills is not None and getattr(self.cfg.features, "tools", False):
-                probe = getattr(self.skills, "probe_status", None)
-                if callable(probe):
-                    try:
-                        status = await probe(timeout=1.0)
-                    except Exception:  # noqa: BLE001
-                        status = None
-                    pos = self_position(status) if isinstance(status, dict) else None
-                    if pos:
-                        character_position = format_position({"x": pos[0], "y": pos[1], "z": pos[2]})
-            if (
-                not autonomy_turn
-                and self.skills is not None
-                and getattr(self.cfg.features, "tools", False)
-            ):
-                snapshot = getattr(self.skills, "body_state_text", None)
-                if callable(snapshot):
-                    try:
-                        body_state = str(await snapshot() or "")
-                    except Exception:  # noqa: BLE001
-                        body_state = ""
             if is_mc_chat:
                 _note_link_gap_activity(self)
-                recent_activity = _activity_of(self).render(drain=True)
+                activity_text = _activity_of(self).render(drain=True)
+            if not autonomy_turn:
+                tools_on = bool(getattr(self.cfg.features, "tools", False))
+                if (self.skills is not None and tools_on) or activity_text:
+                    snapshot = await collect_snapshot(
+                        skills=self.skills if tools_on else None,
+                        tasks=getattr(self, "tasks", None) if tools_on else None,
+                        activity=activity_text,
+                    )
             note = build_llm_context(
                 is_private=bool(event.is_private_chat()),
                 group_id=str(event.get_group_id() or ""),
@@ -2687,9 +2682,7 @@ class MCAgentPlugin(Star):
                 autonomy=bool(autonomy_turn),
                 caller_mc_name=caller_mc_name,
                 caller_position=caller_position,
-                character_position=character_position,
-                body_state=body_state,
-                recent_activity=recent_activity,
+                snapshot=snapshot,
             )
             wake_note = build_wake_note(event.get_extra("mcagent_wake"))
             if wake_note:

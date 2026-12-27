@@ -16,9 +16,9 @@ from typing import Any, Awaitable, Callable, Iterable
 
 from .budget import BudgetExhausted, BudgetManager, Reservation
 from .config import AutonomyConfig
-from .places import format_places_for_llm
 from .player_client import connection_state
 from .queries import format_players_for_llm
+from .snapshot import SNAPSHOT_HEADER
 
 SILENT_TOKEN = "[SILENT]"
 TRIGGER_IDLE = "idle"
@@ -74,9 +74,8 @@ class TurnInputs:
     registered_tasks: list[str] | None = None
     task_catalog_text: str = ""
     places: list[dict[str, Any]] | None = None
-    places_text: str = ""
     recent_task: dict[str, Any] | None = None
-    recent_activity: str = ""
+    snapshot: str = ""
     self_names: tuple[str, ...] = ()
     trigger: str = TRIGGER_IDLE
 
@@ -168,39 +167,6 @@ def check_trigger(
     return TriggerCheck(True, "ok")
 
 
-def _format_character_status(status: Any) -> str:
-    if isinstance(status, str):
-        return status.strip() or "未知"
-    if not isinstance(status, dict):
-        return "未知"
-    state = connection_state(status)
-    labels = {
-        "connected": "在线",
-        "connecting": "连接中",
-        "manual_exit": "已主动下线",
-        "disconnected": "已断线",
-        "unknown": "状态未知",
-    }
-    lines = [f"角色状态：{labels.get(state, state)}"]
-    me = status.get("self")
-    if isinstance(me, dict):
-        pos = me.get("position") if isinstance(me.get("position"), dict) else me
-        try:
-            lines.append(f"坐标：({float(pos['x']):.2f}, {float(pos['y']):.2f}, {float(pos['z']):.2f})")
-        except (KeyError, TypeError, ValueError):
-            pass
-        parts = []
-        if me.get("health") is not None:
-            parts.append(f"生命 {me.get('health')}")
-        if me.get("food") is not None:
-            parts.append(f"饥饿 {me.get('food')}")
-        if parts:
-            lines.append("，".join(parts))
-    if status.get("dead") is True:
-        lines.append("已死亡：等待复活")
-    return "\n".join(lines)
-
-
 def _format_recent_task(task: Any) -> str:
     if not isinstance(task, dict) or not task:
         return "暂无最近任务记录"
@@ -219,14 +185,11 @@ def _format_recent_task(task: Any) -> str:
 
 def build_turn_context(
     *,
-    character_status: Any = None,
+    snapshot: str = "",
     players: Iterable[Any] | None = None,
     allowed_tasks: Iterable[str] = (),
     task_catalog_text: str = "",
-    places: Iterable[dict[str, Any]] | None = None,
-    places_text: str = "",
     recent_task: dict[str, Any] | None = None,
-    recent_activity: str = "",
     trigger: str = TRIGGER_IDLE,
     now: float | None = None,
 ) -> str:
@@ -240,13 +203,6 @@ def build_turn_context(
     else:
         players_text = format_players_for_llm({"players": list(players)})
 
-    if places_text.strip():
-        places_block = places_text.strip()
-    elif places is not None:
-        places_block = format_places_for_llm(list(places))
-    else:
-        places_block = "暂无已登记地点"
-
     if tasks:
         tasks_block = "\n".join(f"- {name}" for name in tasks)
         if task_catalog_text.strip():
@@ -254,16 +210,17 @@ def build_turn_context(
     else:
         tasks_block = "无（当前不允许自主提交任务，只能去已登记地点、说一句话或什么都不做）"
 
+    snapshot_block = str(snapshot or "").strip()
+    if not snapshot_block:
+        snapshot_block = SNAPSHOT_HEADER + "\n暂无快照"
     sections = [
         "【自主活动回合】",
         f"触发来源：{trigger_text}",
         f"当前时间：{time_text}（北京时间）",
-        "【角色状态】\n" + _format_character_status(character_status),
+        snapshot_block,
         "【在线玩家】\n" + players_text,
         "【最近任务结果】\n" + _format_recent_task(recent_task),
-        "【最近游戏动态】\n" + (str(recent_activity or "").strip() or "暂无"),
         "【允许自主执行的任务】\n" + tasks_block,
-        "【已登记地点】\n" + places_block,
         (
             "你只能选择下面四件事之一，并且只输出对应的一行（不要输出解释、思考或其他内容）：\n"
             "1. 提交一个任务：TASK <任务名> <参数JSON>（任务名必须在允许自主执行的任务列表内且已注册；"
@@ -481,14 +438,11 @@ class AutonomyRunner:
         registered = list(inputs.registered_tasks or [])
         places = list(inputs.places or [])
         context = build_turn_context(
-            character_status=inputs.character_status,
+            snapshot=inputs.snapshot,
             players=inputs.players,
             allowed_tasks=allowed,
             task_catalog_text=inputs.task_catalog_text,
-            places=places,
-            places_text=inputs.places_text,
             recent_task=inputs.recent_task if inputs.recent_task is not None else self.state.last_task_result,
-            recent_activity=inputs.recent_activity,
             trigger=trigger,
             now=now,
         )

@@ -107,7 +107,8 @@ def test_wake_note_reports_success_already_online_and_failure():
     assert build_wake_note({}) == ""
 
 
-def test_mc_chat_context_includes_caller_and_character_positions():
+def test_mc_chat_context_includes_caller_position_and_unified_snapshot():
+    snapshot = "【统一接地快照（插件自动提供，每轮更新，不是用户说的话）】\n【角色自身】\n- 位置：(1.0, 65.0, 2.0)"
     note = build_llm_context(
         is_private=False,
         adapter_id="mcagent_mc",
@@ -119,10 +120,11 @@ def test_mc_chat_context_includes_caller_and_character_positions():
         mc_server="测试服",
         embodiment_enabled=True,
         caller_position="(10.00, 64.00, 20.00)",
-        character_position="(1.00, 65.00, 2.00)",
+        snapshot=snapshot,
     )
     assert "Alice 在游戏中的位置：(10.00, 64.00, 20.00)" in note
-    assert "你的角色当前在游戏中的位置：(1.00, 65.00, 2.00)" in note
+    assert "【统一接地快照" in note
+    assert "你的角色当前在游戏中的位置" not in note
 
 
 def test_qq_context_includes_bound_player_position():
@@ -137,3 +139,4 @@ def test_qq_context_includes_bound_player_position():
     )
     assert "对方绑定的 MC 玩家 AliceMC 在游戏中的位置：(3.00, 64.00, 4.00)" in note
     assert "你的角色当前在游戏中的位置" not in note
+    assert "【统一接地快照" not in note

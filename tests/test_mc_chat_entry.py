@@ -139,7 +139,8 @@ def test_mc_chat_context_says_public_mc_not_qq():
     assert "管理员（与 QQ 管理员同权）" in admin_note
 
 
-def test_mc_chat_context_marks_followup_event_and_body_state():
+def test_mc_chat_context_marks_followup_event_and_unified_snapshot():
+    snapshot = "【统一接地快照（插件自动提供，每轮更新，不是用户说的话）】\n【角色自身】\n- 位置：(1.0, 64.0, 2.0)"
     followup = build_llm_context(
         is_private=False,
         actor_name="Alice",
@@ -148,12 +149,11 @@ def test_mc_chat_context_marks_followup_event_and_body_state():
         mc_chat=True,
         mc_chat_followup=True,
         mc_server="生存服",
-        body_state="- 你的角色现在：位置 (1.0, 64.0, 2.0)。\n- 你现在没在做事。",
+        snapshot=snapshot,
     )
     assert "接着刚才的对话" in followup and "没有重复叫你的名字" in followup
     assert "仍然是在对你说" in followup
-    assert "你的角色现在：位置 (1.0, 64.0, 2.0)" in followup
-    assert "你现在没在做事" in followup
+    assert "【统一接地快照" in followup and "位置：(1.0, 64.0, 2.0)" in followup
 
     event = build_llm_context(
         is_private=False,
@@ -163,21 +163,21 @@ def test_mc_chat_context_marks_followup_event_and_body_state():
         mc_chat=True,
         mc_chat_event="你刚才做的砍树做完了。",
         mc_server="生存服",
-        body_state="- 你的角色现在：位置 (1.0, 64.0, 2.0)。",
+        snapshot=snapshot,
     )
     assert "不是玩家发来的消息" in event and "系统事件" in event
     assert "你刚才做的砍树做完了。" in event
     assert "点名你说话" not in event
-    assert "你的角色现在" in event
+    assert "【统一接地快照" in event
 
     plain = build_llm_context(
         is_private=False,
         group_id="g1",
         actor_name="Alice",
         actor_role="member",
-        body_state="- 你的角色现在：位置 (1.0, 64.0, 2.0)。",
+        snapshot=snapshot,
     )
-    assert "你的角色现在" in plain
+    assert "【统一接地快照" in plain and "你的角色现在" not in plain
 
 
 # ------------------------------------------------------------------ plugin entry filter
@@ -659,7 +659,9 @@ def test_on_llm_request_injects_caller_and_character_positions_in_mc_chat():
     req = SimpleNamespace(system_prompt="BASE")
     asyncio.run(main.MCAgentPlugin.on_llm_request(plugin, FakeMcEvent(), req))
     assert "Alice 在游戏中的位置：(10.00, 64.00, 20.00)" in req.system_prompt
-    assert "你的角色当前在游戏中的位置：(1.00, 65.00, 2.00)" in req.system_prompt
+    assert "【统一接地快照" in req.system_prompt
+    assert "位置：(1.0, 65.0, 2.0)" in req.system_prompt
+    assert "你的角色当前在游戏中的位置" not in req.system_prompt
 
 
 # ------------------------------------------------------------------ conversation window

@@ -212,18 +212,23 @@ def test_parse_decision_whitelist_registered_and_places():
 
 # ------------------------------------------------------------------ context
 def test_build_turn_context_sections_and_instructions():
+    snapshot = (
+        "【统一接地快照（插件自动提供，每轮更新，不是用户说的话）】\n"
+        "【角色自身】\n- 在线状态：在线\n- 位置：(1.5, 70.0, 2.0)\n"
+        "【周围】\n- 已登记地点：\n  - 松林站：(10, 70, 0) 维度 minecraft:overworld 半径 2 停留 10 秒 来源 手工登记"
+    )
     text = build_turn_context(
-        character_status={"state": "connected", "self": {"x": 1.5, "y": 70, "z": 2, "health": 20}},
+        snapshot=snapshot,
         players=[{"name": "mono", "is_bot": True}, {"name": "Alex", "is_bot": False}],
         allowed_tasks=["woodcut.gather"],
         task_catalog_text="- woodcut.gather（砍树）参数：count:int（可选）",
-        places=[{"name": "松林站", "x": 10, "y": 70, "z": 0, "range": 2, "stay_seconds": 10}],
         recent_task={"task_id": "char-task-1", "task_name": "woodcut.gather", "status": "failed", "reason": "缺料"},
         trigger=TRIGGER_TASK_FINISHED,
         now=NOW,
     )
-    assert "角色状态：在线" in text
-    assert "坐标：(1.50, 70.00, 2.00)" in text
+    assert "【统一接地快照" in text
+    assert "在线状态：在线" in text
+    assert "位置：(1.5, 70.0, 2.0)" in text
     assert "Alex" in text and "真人玩家" in text
     assert "任务号：char-task-1" in text and "缺料" in text
     assert "woodcut.gather" in text
@@ -233,9 +238,10 @@ def test_build_turn_context_sections_and_instructions():
     assert SILENT_TOKEN in text
     assert "TASK" in text and "GO" in text and "SAY" in text
     assert "一次只能做一件事" in text
+    assert "【角色状态】" not in text and "【最近游戏动态】" not in text and "【已登记地点】" not in text
 
     empty = build_turn_context(
-        character_status="已主动下线",
+        snapshot="【统一接地快照（插件自动提供，每轮更新，不是用户说的话）】\n【角色自身】\n- 在线状态：已主动下线",
         players=None,
         allowed_tasks=[],
         trigger=TRIGGER_IDLE,
@@ -244,6 +250,7 @@ def test_build_turn_context_sections_and_instructions():
     assert "不允许自主提交任务" in empty
     assert "在线玩家：未知" in empty
     assert "角色空闲达到阈值" in empty
+    assert "已主动下线" in empty
 
 
 # ------------------------------------------------------------------ budget + runner
