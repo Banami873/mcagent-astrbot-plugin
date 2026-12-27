@@ -169,6 +169,10 @@ class AutonomyConfig:
     allowed_tasks: list[str] = field(default_factory=list)
     speak_mc: bool = True
     speak_qq: bool = False
+    focus_enabled: bool = False
+    focus_max_turns: int = 20
+    focus_max_minutes: int = 120
+    focus_failure_limit: int = 3
 
 
 @dataclass
@@ -401,6 +405,10 @@ def load_config(raw: Mapping[str, Any] | None, env: Mapping[str, str] | None = N
             allowed_tasks=_as_autonomy_tasks(autonomy_raw.get("allowed_tasks")),
             speak_mc=_as_bool(autonomy_raw.get("speak_mc"), True),
             speak_qq=_as_bool(autonomy_raw.get("speak_qq"), False),
+            focus_enabled=_as_bool(autonomy_raw.get("focus_enabled"), False),
+            focus_max_turns=_as_int(autonomy_raw.get("focus_max_turns"), 20, "autonomy.focus_max_turns"),
+            focus_max_minutes=_as_int(autonomy_raw.get("focus_max_minutes"), 120, "autonomy.focus_max_minutes"),
+            focus_failure_limit=_as_int(autonomy_raw.get("focus_failure_limit"), 3, "autonomy.focus_failure_limit"),
         ),
         player_client=PlayerClientConfig(
             backend=str(player_raw.get("backend") or "mcagent-body").strip().lower(),
@@ -607,6 +615,12 @@ def validate_config(cfg: Config) -> None:
         not isinstance(item, str) or not item.strip() for item in cfg.autonomy.allowed_tasks
     ):
         raise ConfigError("autonomy.allowed_tasks 必须是字符串列表（每项非空）")
+    if not (1 <= cfg.autonomy.focus_max_turns <= 100):
+        raise ConfigError("autonomy.focus_max_turns 必须在 1–100 之间")
+    if not (1 <= cfg.autonomy.focus_max_minutes <= 1440):
+        raise ConfigError("autonomy.focus_max_minutes 必须在 1–1440 之间")
+    if not (1 <= cfg.autonomy.focus_failure_limit <= 10):
+        raise ConfigError("autonomy.focus_failure_limit 必须在 1–10 之间")
 
     if cfg.adapters.unknown_adapter != "drop":
         raise ConfigError("adapters.unknown_adapter 只支持 drop（fail-closed）")
