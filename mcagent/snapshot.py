@@ -453,6 +453,25 @@ def _goal_summary(goals: Any) -> tuple[str, str, str]:
         step_text += "；卡在：" + (translate_reason(reason) if reason else "条件不满足")
     else:
         step_text += "；卡在：暂无"
+    attempts = _as_int(current.get("attempts"))
+    if attempts > 0:
+        step_text += f"；尝试 {attempts} 次"
+    repairs = goal.get("repairs") if isinstance(goal.get("repairs"), list) else []
+    if repairs and isinstance(repairs[-1], dict):
+        last = repairs[-1]
+        action = str(last.get("action") or "")
+        note = str(last.get("note") or "").strip()
+        inserted = last.get("inserted") if isinstance(last.get("inserted"), list) else []
+        step_title = str(last.get("step_title") or "当前步骤").strip()
+        if action == "inserted" and inserted:
+            repair_text = f"在「{step_title}」前插入 " + "、".join(str(x) for x in inserted[:4])
+        elif action == "retry":
+            repair_text = f"重试「{step_title}」（{note or '同类失败'}）"
+        elif action == "paused":
+            repair_text = note or "补做耗尽，已暂停"
+        else:
+            repair_text = note or action or "暂无"
+        step_text += f"；最近补做：{repair_text}"
     return goal_text, plan_text, step_text
 
 
