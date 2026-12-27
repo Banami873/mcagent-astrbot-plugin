@@ -430,16 +430,6 @@ class GoalManager:
                 return goal
         return None
 
-    def _occupying_raw(self, source: str | None = None) -> dict[str, Any] | None:
-        """占用同来源目标槽的目标：进行中或暂停（等待恢复/叫停）。"""
-
-        for goal in self._goals:
-            if goal["status"] not in ("active", "paused"):
-                continue
-            if source is None or goal["source"] == source:
-                return goal
-        return None
-
     def _queued_raw(self, source: str | None = None) -> list[dict[str, Any]]:
         rows = [
             g for g in self._goals
