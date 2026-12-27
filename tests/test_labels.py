@@ -21,3 +21,7 @@ def test_status_label_and_tool_label():
     assert tool_label("shovel") == "铲子"
     assert tool_label("") == "合适的工具"
     assert tool_label("hammer") == "合适的工具"
+
+
+def test_place_station_label_and_core_reasons_translated():
+    assert task_label("place.station") == "放置工作站"

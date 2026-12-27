@@ -570,3 +570,16 @@ def test_v7_database_upgrade_adds_notification_columns_with_empty_defaults(tmp_p
         assert row["notified"] == 0 and row["notify_detail"] == ""
     finally:
         store.close()
+
+
+REQUIRED_REASON_LABELS = [
+    "block_not_allowed", "capability_unavailable", "food_full", "no_held_item",
+    "no_open_window", "not_connected", "not_food", "not_found", "not_interactable",
+    "target_occupied", "unsupported_target",
+]
+
+
+def test_core_reasons_have_chinese_labels():
+    for reason in REQUIRED_REASON_LABELS:
+        out = translate_reason(reason)
+        assert out and out != "执行失败" and out != reason, reason

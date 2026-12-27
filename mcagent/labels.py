@@ -10,6 +10,7 @@ TASK_LABELS = {
     "mine.collect": "采集",
     "build.structure": "建造",
     "build.design": "按图建造",
+    "place.station": "放置工作站",
     "craft.item": "合成",
     "ensure.item": "备料",
     "smelt.item": "熔炼",

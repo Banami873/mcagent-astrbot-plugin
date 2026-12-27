@@ -56,6 +56,7 @@ _REASON_LABELS = {
     "unknown": "未知原因",
     "unknown_error": "未知错误",
     "verification_failed": "结果核对未通过",
+    "collect_unconfirmed": "拾取未确认",
     "no_targets": "没有可操作目标",
     "target_not_found": "找不到目标",
     "out_of_range": "目标超出范围",
@@ -75,6 +76,17 @@ _REASON_LABELS = {
     "interrupted": "被中断",
     "invalid_params": "参数无效",
     "busy": "角色正忙",
+    "block_not_allowed": "这种方块不允许操作",
+    "capability_unavailable": "该能力当前不可用",
+    "food_full": "现在不饿",
+    "no_held_item": "主手没有拿物品",
+    "no_open_window": "没有打开的容器窗口",
+    "not_connected": "角色未连接",
+    "not_food": "这不是食物",
+    "not_found": "找不到目标",
+    "not_interactable": "这个方块不能交互",
+    "target_occupied": "目标位置被占用",
+    "unsupported_target": "不支持这种目标",
 }
 
 
