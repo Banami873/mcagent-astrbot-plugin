@@ -82,11 +82,24 @@ def reset_mc_platform_state() -> None:
     _platform = None
 
 
-def publish_mc_chat(*, server_id: str, server_name: str, player: str, text: str) -> bool:
+def publish_mc_chat(
+    *, server_id: str, server_name: str, player: str, text: str, followup: bool = False
+) -> bool:
     platform = _platform
     if platform is None:
         return False
-    return platform.publish(server_id=server_id, server_name=server_name, player=player, text=text)
+    return platform.publish(
+        server_id=server_id, server_name=server_name, player=player, text=text, followup=followup
+    )
+
+
+def publish_mc_event(*, server_id: str, server_name: str, text: str, sender: str = "事件") -> bool:
+    """把系统事件（任务做完/停下/失败）作为一条普通消息放进 MC 公屏会话，唤醒模型。"""
+
+    platform = _platform
+    if platform is None:
+        return False
+    return platform.publish_event(server_id=server_id, server_name=server_name, text=text, sender=sender)
 
 
 def _safe_server_id(server: str) -> str:
@@ -154,12 +167,29 @@ class MCChatPlatform(Platform):
         if _platform is self:
             _platform = None
 
-    def publish(self, *, server_id: str, server_name: str, player: str, text: str) -> bool:
+    def publish(self, *, server_id: str, server_name: str, player: str, text: str, followup: bool = False) -> bool:
+        return self._commit(
+            server_id=server_id, server_name=server_name, sender=player, text=text,
+            extras={"mcagent_mc_followup": True} if followup else None,
+        )
+
+    def publish_event(self, *, server_id: str, server_name: str, text: str, sender: str = "事件") -> bool:
+        body = str(text or "").strip()
+        if not body:
+            return False
+        return self._commit(
+            server_id=server_id, server_name=server_name, sender=sender, text=body,
+            extras={"mcagent_mc_event": body, "mcagent_event_wake": True},
+        )
+
+    def _commit(
+        self, *, server_id: str, server_name: str, sender: str, text: str, extras: dict[str, Any] | None = None
+    ) -> bool:
         sid = _safe_server_id(server_id)
         label = str(server_name or "").strip() or sid
-        player_name = str(player or "").strip()
+        sender_name = str(sender or "").strip()
         body = str(text or "")
-        if not player_name or not body:
+        if not sender_name or not body:
             return False
         message = AstrBotMessage()
         message.type = MessageType.GROUP_MESSAGE
@@ -167,14 +197,16 @@ class MCChatPlatform(Platform):
         message.session_id = sid
         message.message_id = uuid4().hex
         message.group = Group(sid, label)
-        message.sender = MessageMember(player_name, player_name)
+        message.sender = MessageMember(sender_name, sender_name)
         message.message = [Plain(body)]
         message.message_str = body
-        message.raw_message = {"server": label, "player_name": player_name, "message": body}
+        message.raw_message = {"server": label, "player_name": sender_name, "message": body}
         event = MCChatEvent(self, message)
         event.is_wake = True
         event.is_at_or_wake_command = True
         event.set_extra("mcagent_mc_server", label)
+        for key, value in (extras or {}).items():
+            event.set_extra(key, value)
         self.commit_event(event)
         return True
 

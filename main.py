@@ -482,6 +482,8 @@ class MCAgentPlugin(Star):
         self._tasks: set[asyncio.Task] = set()
         self._started = False
         self._mc_chat_warned: set[str] = set()
+        self._mc_chat_window_player = ""
+        self._mc_chat_window_until = 0.0
 
         try:
             self._build()
@@ -594,6 +596,7 @@ class MCAgentPlugin(Star):
                 link=self.link,
                 send_qq=self._send_task_notification_qq,
                 publish_mc=self._publish_task_notification_mc,
+                wake_mc=self._wake_task_event_mc,
                 audit=self.audit,
                 logger=logger,
             )
@@ -1350,7 +1353,9 @@ class MCAgentPlugin(Star):
             if event == "player.join":
                 self.identity.on_player_join(str(data.get("player_name", "")))
             elif event == "player.leave":
-                self.identity.on_player_leave(str(data.get("player_name", "")))
+                player_name = str(data.get("player_name", ""))
+                self.identity.on_player_leave(player_name)
+                self._mc_chat_window_on_leave(player_name)
             elif event == "identity.bind":
                 mc_name = str(data.get("mc_name", ""))
                 outcome = self.identity.self_bind_from_mc(str(data.get("qq", "")), mc_name)
@@ -1408,6 +1413,20 @@ class MCAgentPlugin(Star):
         lowered = text.lower()
         return any(name in lowered for name in names)
 
+    def _mc_chat_window_seconds(self) -> float:
+        cfg = self.cfg
+        mc = getattr(cfg, "mc_chat", None) if cfg is not None else None
+        try:
+            value = float(getattr(mc, "conversation_window_seconds", 90) or 0)
+        except (TypeError, ValueError):
+            return 0.0
+        return max(0.0, value)
+
+    def _mc_chat_window_on_leave(self, player: str) -> None:
+        if player and self._mc_chat_window_player.lower() == player.lower():
+            self._mc_chat_window_player = ""
+            self._mc_chat_window_until = 0.0
+
     async def _handle_mc_chat(self, data: dict) -> None:
         cfg = self.cfg
         if cfg is None:
@@ -1444,8 +1463,25 @@ class MCAgentPlugin(Star):
         if cfg is None:
             return
         text = str(data.get("message", "") or "").strip()
-        if not text or not self._mc_chat_mentions(text):
+        if not text:
             return
+        mentioned = self._mc_chat_mentions(text)
+        window = self._mc_chat_window_seconds()
+        now = time.monotonic()
+        in_window = (
+            window > 0
+            and bool(player)
+            and self._mc_chat_window_player.lower() == player.lower()
+            and now < self._mc_chat_window_until
+        )
+        if not mentioned and not in_window:
+            return
+        if mentioned:
+            self._mc_chat_window_player = player
+            self._mc_chat_window_until = now + window if window > 0 else 0.0
+        else:
+            self._mc_chat_window_until = now + window
+        followup = not mentioned
         if MC_PLATFORM_ID not in cfg.adapters.llm:
             self._warn_mc_chat_once(
                 "not_in_llm",
@@ -1504,12 +1540,13 @@ class MCAgentPlugin(Star):
                     player=player,
                     text=text,
                     woke=woke,
+                    followup=followup,
                 )
             )
             return
         self._begin_mc_turn()
         published = mc_platform.publish_mc_chat(
-            server_id=server_key, server_name=server_name, player=player, text=text
+            server_id=server_key, server_name=server_name, player=player, text=text, followup=followup
         )
         if not published:
             self._end_mc_turn()
@@ -1520,11 +1557,12 @@ class MCAgentPlugin(Star):
                     "player": player[:16],
                     "published": bool(published),
                     "woke": woke,
+                    "followup": followup,
                 }
             )
 
     async def _publish_mc_chat_when_idle(
-        self, *, server_key: str, server_name: str, player: str, text: str, woke: bool
+        self, *, server_key: str, server_name: str, player: str, text: str, woke: bool, followup: bool = False
     ) -> None:
         deadline = time.monotonic() + MC_TURN_WAIT_TIMEOUT
         while self._mc_turn_active():
@@ -1539,7 +1577,7 @@ class MCAgentPlugin(Star):
                 continue
         self._begin_mc_turn()
         published = mc_platform.publish_mc_chat(
-            server_id=server_key, server_name=server_name, player=player, text=text
+            server_id=server_key, server_name=server_name, player=player, text=text, followup=followup
         )
         if not published:
             self._end_mc_turn()
@@ -1550,6 +1588,7 @@ class MCAgentPlugin(Star):
                     "player": player[:16],
                     "published": bool(published),
                     "woke": woke,
+                    "followup": followup,
                 }
             )
 
@@ -1572,6 +1611,52 @@ class MCAgentPlugin(Star):
         except Exception:  # noqa: BLE001
             return False
         return result.startswith("已在游戏内发言")
+
+    async def _wake_task_event_mc(self, task: dict[str, Any], text: str) -> bool:
+        """任务做完/停下/失败时，把事件作为一条普通消息放进 MC 公屏会话唤醒模型。"""
+
+        cfg = self.cfg
+        event_text = str(text or "").strip()
+        if cfg is None or self.skills is None or not event_text:
+            return False
+        if MC_PLATFORM_ID not in cfg.adapters.llm:
+            return False
+        if mc_platform.current_mc_platform() is None:
+            return False
+        if self._mc_turn_active():
+            return False
+        try:
+            status = await self.skills.probe_status(timeout=1.0)
+        except Exception:  # noqa: BLE001
+            status = None
+        state = connection_state(status) if isinstance(status, dict) else "unknown"
+        if state != "connected":
+            return False
+        session = getattr(self.link, "session", None) if self.link is not None else None
+        server_key = str(getattr(session, "node_id", "") or "").strip()
+        server_name = str(getattr(session, "server_name", "") or "").strip() or server_key
+        self._begin_mc_turn()
+        published = False
+        try:
+            published = bool(
+                mc_platform.publish_mc_event(
+                    server_id=server_key, server_name=server_name, text=event_text
+                )
+            )
+        except Exception:  # noqa: BLE001
+            published = False
+        if not published:
+            self._end_mc_turn()
+        if self.audit is not None:
+            self.audit.write(
+                {
+                    "kind": "mc_chat.event_wake",
+                    "published": published,
+                    "task": sanitize_text(str(task.get("task_name") or task.get("goal") or ""), 64),
+                    "status": str(task.get("status") or ""),
+                }
+            )
+        return published
 
     async def _notify_mc_player(self, player: str, text: str) -> None:
         """Private in-game reply for binding results; never broadcasts to public chat."""
@@ -1731,6 +1816,11 @@ class MCAgentPlugin(Star):
     def _task_origin(event: AstrMessageEvent) -> tuple[str, str]:
         adapter_id = str(event.get_platform_id() or "")
         if adapter_id == MC_PLATFORM_ID:
+            try:
+                if event.get_extra("mcagent_event_wake"):
+                    return "mc_event", ""
+            except Exception:  # noqa: BLE001
+                pass
             return "mc", ""
         umo = str(getattr(event, "unified_msg_origin", "") or "").strip()
         if umo:
@@ -2050,6 +2140,18 @@ class MCAgentPlugin(Star):
             caller_mc_name = ""
             caller_position = ""
             character_position = ""
+            body_state = ""
+            mc_chat_event = ""
+            mc_chat_followup = False
+            if is_mc_chat:
+                try:
+                    raw_event = event.get_extra("mcagent_mc_event")
+                    if isinstance(raw_event, str):
+                        mc_chat_event = raw_event.strip()
+                    mc_chat_followup = bool(event.get_extra("mcagent_mc_followup"))
+                except Exception:  # noqa: BLE001
+                    mc_chat_event = ""
+                    mc_chat_followup = False
             if not autonomy_turn and getattr(actor, "mc_names", None):
                 timeout = min(
                     float(getattr(getattr(self.cfg, "link", None), "request_timeout_seconds", 5.0)), 2.0
@@ -2073,6 +2175,17 @@ class MCAgentPlugin(Star):
                     pos = self_position(status) if isinstance(status, dict) else None
                     if pos:
                         character_position = format_position({"x": pos[0], "y": pos[1], "z": pos[2]})
+            if (
+                not autonomy_turn
+                and self.skills is not None
+                and getattr(self.cfg.features, "tools", False)
+            ):
+                snapshot = getattr(self.skills, "body_state_text", None)
+                if callable(snapshot):
+                    try:
+                        body_state = str(await snapshot() or "")
+                    except Exception:  # noqa: BLE001
+                        body_state = ""
             note = build_llm_context(
                 is_private=bool(event.is_private_chat()),
                 group_id=str(event.get_group_id() or ""),
@@ -2084,11 +2197,14 @@ class MCAgentPlugin(Star):
                 approval_enabled=bool(self.cfg.features.approval),
                 embodiment_enabled=bool(self.skills is not None and self.cfg.features.tools),
                 mc_chat=is_mc_chat,
+                mc_chat_followup=mc_chat_followup,
+                mc_chat_event=mc_chat_event,
                 mc_server=mc_server,
                 autonomy=bool(autonomy_turn),
                 caller_mc_name=caller_mc_name,
                 caller_position=caller_position,
                 character_position=character_position,
+                body_state=body_state,
             )
             wake_note = build_wake_note(event.get_extra("mcagent_wake"))
             if wake_note:
@@ -2533,25 +2649,26 @@ class MCAgentPlugin(Star):
 
     @filter.llm_tool(name="mc_do")
     async def mc_do(self, event: AstrMessageEvent, action: str = "", params: Any = None) -> str:
-        """对你自己在游戏里的 MC 角色执行一个基本动作，或提交一个已注册任务（先用 mc_actions 查看可用的动作/任务与参数）。
+        """让你自己在游戏里的 MC 角色做事：做一个基本动作，或做一件多步骤的事（整平、砍树、采集、合成、建造等；先用 mc_actions 查看可用的动作/事情与参数）。
 
         action 填基本动作名（go_to / dig_block / place_block / open / take / put / craft / equip / eat / close / observe）
-        或已注册任务名（如 woodcut.gather / terrain.flatten / build.structure / craft.item）。params 是参数 JSON 对象，无参数可省略或 {}。
+        或已注册事情名（如 woodcut.gather / terrain.flatten / build.structure / craft.item）。params 是参数 JSON 对象，无参数可省略或 {}。
+        返回的是角色此刻的状态和结果（做完了 / 停下了缺什么 / 正在做及进度）；对玩家请用第一人称自然地说，不要提任务号、任务名、参数名或错误码。
         go_to 可用 x/y/z 坐标或 place（已登记地点名）；写方块、打开容器、用工作台必须落在授权范围内，越界会被拒绝；
         容器操作必须先 open 拿到返回里的 window_id，再把同一个 window_id 传给 take/put/close（不传或编号不符会失败）；
         place_block 必须显式给 item；craft 合成 3×3 配方需显式给 station 或 station_radius（2×2 手搓不需要）；eat 不传 item 时自动选背包食物；
         terrain.flatten 还可用 option（auto/gravel/sponge/hand，缺省 auto）指定排水填坑方案，dry_run=true 只勘察并返回备货报价（不动方块）；
-        缺料或方案不适用时任务会停下，用 mc_task(action=status) 能看到备货报价和缺口：把报价告诉用户让其备料，或用 option 换方案后重新提交。
-        任务只填区域、地点、物品、数量、尺寸等语义参数：region 可填 mc_actions 任务目录里列出的已登记区域名，也可直接填坐标
+        缺料或方案不适用时会停下，用 mc_task(action=status) 能看到备货报价和缺口：把报价告诉用户让其备料，或用 option 换方案后重新提交。
+        只填区域、地点、物品、数量、尺寸等语义参数：region 可填 mc_actions 任务目录里列出的已登记区域名，也可直接填坐标
         {min:[x,y,z], max:[x,y,z]}、{center:[x,y,z], radius} 或 "x1,y1,z1,x2,y2,z2"；place/anchor 可填已登记地点名或坐标 {x,y,z,range}；
         坐标是否允许受配置的区域白名单/黑名单约束，越界会被拒绝。用户用自然语言说范围时，按上下文里的调用方/角色位置和用户所指自行选区域或坐标，
         不要让用户点任务名或区域 ID；例如 terrain.flatten 填 region 与可选 height/fill，
-        build.structure 填 region、shape、width/height/length 与可选 material/anchor，craft.item 填 item 与可选 count/region），
+        build.structure 填 region、shape、width/height/length 与可选 material/anchor，craft.item 填 item 与可选 count/region，
         禁止逐块坐标清单。一次只能做一个改变世界的动作；
         超时或结果未知时不要重发，先用 mc_observe 或 mc_task(action=status) 核对；做不到时如实说明原因。
 
         Args:
-            action(string): 基本动作名或已注册任务名
+            action(string): 基本动作名或已注册事情名
             params(object): 参数 JSON 对象（键值对），无参数可省略或 {}
         """
         actor, err = self._authorize_tool(event)
@@ -2607,13 +2724,14 @@ class MCAgentPlugin(Star):
 
     @filter.llm_tool(name="mc_task")
     async def mc_task(self, event: AstrMessageEvent, action: str = "status", task_id: str = "") -> str:
-        """查看或取消任务（任务由 mc_do 提交；也可查看基本动作的运行状态）。
+        """查看或叫停正在做的事（由 mc_do 发起；也可查看基本动作的运行状态）。
 
-        status 会显示任务状态、原因和结果摘要；缺料或勘察类任务会带备货报价（各方案物料、缺口、推荐方案）。
+        status 会显示状态、原因和结果摘要；缺料、缺工具或停下时会带备货报价；返回里不含任务号。
+        cancel 叫停当前正在做的事（不填 task_id 时优先叫停用户交代的事）。
 
         Args:
-            action(string): status（默认，查看当前/最近任务的状态、原因、结果与备货报价）/ cancel（叫停任务）
-            task_id(string): 可选任务编号；留空表示当前或最近的任务
+            action(string): status（默认，查看当前/最近的状态、原因、结果与备货报价）/ cancel（叫停）
+            task_id(string): 可选内部编号；一般留空即可
         """
         actor, err = self._authorize_tool(event)
         if actor is None:

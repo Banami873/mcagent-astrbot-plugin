@@ -158,6 +158,7 @@ class AuditConfig:
 class MCChatConfig:
     bot_names: list[str] = field(default_factory=list)
     allowed_players: list[str] = field(default_factory=list)
+    conversation_window_seconds: int = 90
 
 
 @dataclass
@@ -213,6 +214,13 @@ def _as_int(value: Any, default: int, name: str) -> int:
         return int(value)
     except (TypeError, ValueError) as exc:
         raise ConfigError(f"{name} 必须是整数") from exc
+
+
+def _as_mc_chat_window(value: Any) -> int:
+    seconds = _as_int(value, 90, "mc_chat.conversation_window_seconds")
+    if seconds < 0 or seconds > 3600:
+        raise ConfigError("mc_chat.conversation_window_seconds 必须在 0–3600 之间")
+    return seconds
 
 
 def _as_float(value: Any, default: float, name: str) -> float:
@@ -384,6 +392,7 @@ def load_config(raw: Mapping[str, Any] | None, env: Mapping[str, str] | None = N
         mc_chat=MCChatConfig(
             bot_names=_as_str_list(mc_chat_raw.get("bot_names"), "mc_chat.bot_names"),
             allowed_players=_as_str_list(mc_chat_raw.get("allowed_players"), "mc_chat.allowed_players"),
+            conversation_window_seconds=_as_mc_chat_window(mc_chat_raw.get("conversation_window_seconds")),
         ),
         autonomy=AutonomyConfig(
             enabled=_as_bool(autonomy_raw.get("enabled"), False),

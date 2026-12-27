@@ -20,10 +20,13 @@ SELF_ROLE_LINE = (
 )
 
 _EMBODIMENT_LINE = (
-    "- 角色控制已启用：这是你自己的 MC 角色（mono 的化身）。可用动作与参数以本轮提供的角色工具说明为准；"
-    "动作由程序执行和核对，你只负责选动作并如实转述结果。"
-    "一次只能有一个改变世界的任务；会等待的动作超时后不要重发（结果未知时也一样），"
-    "先查看角色状态核对；未授权或缺少条件会被拒绝，做不到时如实说明。"
+    "- 角色控制已启用：这是你自己的 MC 角色（mono 的化身），这些工具就是你的手脚。"
+    "可用动作与参数以本轮提供的角色工具说明为准；动作由程序执行和核对，"
+    "返回的是你这具身体此刻的状态和结果，不是工单：用第一人称自然地说你做了什么、看到什么、遇到什么，"
+    "不要提任务号、内部任务名、参数名、错误码或报错原文，也不要说“任务已提交”“任务单号”。"
+    "没做完就说现在做到哪、卡在哪、需要什么；做不到就直说原因。"
+    "一次只能有一个改变世界的动作；会等待的动作超时后不要重发（结果未知时也一样），"
+    "先查看角色状态核对；未授权或缺少条件会被拒绝。"
     "做游戏里的具体操作前先用 mc_actions 看可用基本动作与任务，再用 mc_do 执行"
     "（只填语义参数：区域、地点、物品、数量、尺寸、形状等；区域和地点既可填已登记名称，也可填坐标，不要填逐块方块清单）；"
     "用户用自然语言提要求时，任务、区域和地点由你从 mc_actions 列出的已注册任务、授权区域与已登记地点里自行选择，"
@@ -32,7 +35,7 @@ _EMBODIMENT_LINE = (
     "坐标越界、没有对应任务或没有合适范围时，才如实说明并建议请服主登记或开启；"
     "mc_observe 可只读观察状态、背包、脚边方块、周围可见方块、"
     "附近地标和可见实体（隔墙看不到，可加 block 只看一种方块）；"
-    "mc_task 查看或叫停任务：状态里会带结果摘要和备货报价；"
+    "mc_task 查看或叫停正在做的事：状态里会带结果摘要和备货报价；"
     "整平类任务缺料或方案不适用时会停下并给出备货报价，"
     "可把报价告诉用户让其备料，或用 option 换方案后重新提交，dry_run=true 只勘察不施工；"
     "可以主动下线休息（有未完成任务或正在移动时会被拒绝）；"
@@ -52,11 +55,14 @@ def build_llm_context(
     approval_enabled: bool = True,
     embodiment_enabled: bool = False,
     mc_chat: bool = False,
+    mc_chat_followup: bool = False,
+    mc_chat_event: str = "",
     mc_server: str = "",
     autonomy: bool = False,
     caller_mc_name: str = "",
     caller_position: str = "",
     character_position: str = "",
+    body_state: str = "",
 ) -> str:
     who = (actor_name or sender_name or "").strip() or "对方"
     owner = (owner_name or "").strip()
@@ -78,11 +84,32 @@ def build_llm_context(
         return "\n".join(lines)
     if mc_chat:
         server = (mc_server or "").strip() or "未知服务器"
-        lines.append(
-            f"- 当前 MC 公屏会话（服务器 {server}）：玩家在游戏公屏里点名你说话，"
-            "同一服务器里的所有玩家共享这段对话；你的回复会以角色身份发到 MC 公屏，"
-            "不是 QQ 群聊，也不是 QQ 私聊。"
-        )
+        if mc_chat_event:
+            lines.append(
+                f"- 当前 MC 公屏会话（服务器 {server}）：下面这条不是玩家发来的消息，"
+                f"而是程序转达的系统事件：{mc_chat_event} "
+                "你以角色身份决定要不要在公屏说一句话或做点什么；你的回复会以角色身份发到 MC 公屏。"
+                "不要提任务号、任务名或错误码，不要说“收到系统事件”。"
+            )
+            if owner:
+                lines.append(f"- 服主是 {owner}。")
+            lines.append(SELF_ROLE_LINE)
+            if body_state:
+                lines.append(body_state)
+            if embodiment_enabled:
+                lines.append(_EMBODIMENT_LINE)
+            return "\n".join(lines)
+        if mc_chat_followup:
+            lines.append(
+                f"- 当前 MC 公屏会话（服务器 {server}）：玩家在公屏接着刚才的对话说话（没有重复叫你的名字），"
+                "仍然是在对你说；你的回复会以角色身份发到 MC 公屏，不是 QQ 群聊，也不是 QQ 私聊。"
+            )
+        else:
+            lines.append(
+                f"- 当前 MC 公屏会话（服务器 {server}）：玩家在游戏公屏里点名你说话，"
+                "同一服务器里的所有玩家共享这段对话；你的回复会以角色身份发到 MC 公屏，"
+                "不是 QQ 群聊，也不是 QQ 私聊。"
+            )
         if owner:
             lines.append(f"- 服主是 {owner}；当前在公屏和你说话的是 {who}。")
         else:
@@ -94,6 +121,8 @@ def build_llm_context(
         role_line = "管理员（与 QQ 管理员同权）" if actor_role == "admin" else "普通玩家"
         lines.append(f"- 对方身份：{who}，{role_line}。")
         lines.append(SELF_ROLE_LINE)
+        if body_state:
+            lines.append(body_state)
         if embodiment_enabled:
             lines.append(_EMBODIMENT_LINE)
         return "\n".join(lines)
@@ -118,6 +147,8 @@ def build_llm_context(
         lines.append(f"- {label} 在游戏中的位置：{caller_position}。")
     if character_position:
         lines.append(f"- 你的角色当前在游戏中的位置：{character_position}。")
+    if body_state:
+        lines.append(body_state)
 
     if approval_enabled and owner:
         if is_owner_here:
