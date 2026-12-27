@@ -470,6 +470,19 @@ def test_queue_autonomy_turn_publishes_cron_event_with_marker():
     assert event.unified_msg_origin == f"{MC_PLATFORM_ID}:GroupMessage:node-1"
 
 
+def test_queue_autonomy_turn_drops_when_event_queue_full():
+    main = _load_plugin_main()
+    plugin = make_plugin(main)
+    plugin.cfg.limits.event_queue_max = 10
+    queue = asyncio.Queue()
+    for i in range(10):
+        queue.put_nowait(i)
+    plugin.context = SimpleNamespace(get_event_queue=lambda: queue)
+
+    run(main.MCAgentPlugin._queue_autonomy_turn(plugin, "t-1", "PROMPT", "node-1"))
+    assert queue.qsize() == 10
+
+
 def test_autonomy_decide_waits_for_matching_response():
     main = _load_plugin_main()
     plugin = make_plugin(main)

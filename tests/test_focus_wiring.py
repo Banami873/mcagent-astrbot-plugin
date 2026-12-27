@@ -473,7 +473,7 @@ def test_focus_event_turn_injects_block_quiets_side_messages_and_saves_note(tmp_
     event = FocusEvent(autonomy_turn="t-1")
     req = SimpleNamespace(
         system_prompt="BASE",
-        func_tool=FakeToolSet2(["mc_character", "mc_do", "mc_status", "mc_observe", "mc_tell_user"]),
+        func_tool=FakeToolSet2(["mc_place", "mc_do", "mc_status", "mc_observe", "mc_tell_user"]),
         extra_user_content_parts=[],
     )
     run(main.MCAgentPlugin.on_llm_request(plugin, event, req))
@@ -484,7 +484,7 @@ def test_focus_event_turn_injects_block_quiets_side_messages_and_saves_note(tmp_
     assert "文字回复不会发给用户" in text and "只作为你自己的笔记" in text
     assert "退出专注" in text
     assert "woodcut.gather" in text and "白名单" in text
-    assert "mc_character" not in req.func_tool.names
+    assert "mc_place" not in req.func_tool.names
     assert "mc_do" not in req.func_tool.names
     assert "mc_status" in req.func_tool.names and "mc_observe" in req.func_tool.names
     assert "mc_tell_user" in req.func_tool.names
@@ -516,7 +516,7 @@ def test_focus_user_turn_keeps_reply_and_injects_user_block(tmp_path, monkeypatc
     event = FocusEvent()
     req = SimpleNamespace(
         system_prompt="BASE",
-        func_tool=FakeToolSet2(["mc_character", "mc_tell_user"]),
+        func_tool=FakeToolSet2(["mc_place", "mc_tell_user"]),
         extra_user_content_parts=[],
     )
     run(main.MCAgentPlugin.on_llm_request(plugin, event, req))
@@ -661,3 +661,18 @@ def test_focus_block_lists_allowed_tasks_and_readonly_tools():
     assert "自主白名单为空" in empty
     user = build_focus_block(focus, wake_turn=False)
     assert "用户发来的消息" in user and "白名单" not in user
+
+
+def test_focus_tool_sets_pauses_resumes_and_stops_goal(tmp_path, monkeypatch):
+    main = _load_plugin_main()
+    plugin, seen, state, clock = make_focus_plugin(main, tmp_path, monkeypatch)
+    try:
+        call = lambda **kw: run(main.MCAgentPlugin.mc_focus_end(plugin, None, **kw))
+        assert "已设置长期目标" in call(action="set", goal="盖房子", max_turns=5)
+        assert "长期目标：盖房子" in call(action="status")
+        assert "已暂停" in call(action="pause", reason="先休息")
+        assert "已恢复" in call(action="resume")
+        assert '\"was_focused\": true' in call(action="stop", reason="不做了")
+        assert "action 只能是" in call(action="bogus")
+    finally:
+        state.close()

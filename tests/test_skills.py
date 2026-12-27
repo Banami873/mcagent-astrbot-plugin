@@ -1057,7 +1057,9 @@ def test_l2_catalog_and_actions_catalog_combine_actions_and_tasks(env):
     assert "基本动作" in text and "go_to" in text and "x:number" in text
     assert env.client.calls[-1] == ("l2_actions",)
 
-    assert run(env.skills.actions_catalog("actions")) == text
+    actions_text = run(env.skills.actions_catalog("actions"))
+    assert actions_text.startswith(text)
+    assert "角色动作" in actions_text and "say" in actions_text
     tasks_only = run(env.skills.actions_catalog("tasks"))
     assert "已注册任务" in tasks_only and "woodcut.gather" in tasks_only
     both = run(env.skills.actions_catalog("all"))

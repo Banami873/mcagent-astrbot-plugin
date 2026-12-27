@@ -142,7 +142,7 @@ def build_focus_block(
     if note:
         lines.append(f"你上一轮写的笔记：{note}")
     lines.append(
-        "总目标完成了、做不下去了、或者用户要你停下时，调用 mc_focus_end 或 mc_character(focus_stop) 退出专注模式。"
+        "总目标完成了、做不下去了、或者用户要你停下时，调用 mc_focus_end 退出专注模式（action 默认 end）。"
     )
     return "<minecraft_focus>\n" + "\n".join(lines) + "\n</minecraft_focus>"
 

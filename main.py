@@ -26,10 +26,8 @@ Copyright (c) 2026 MagicFoxDemon，MIT 许可）：保留我方回合流程、�
 """
 
 import asyncio
-import inspect
 import json
 import logging
-import math
 import os
 import re
 import time
@@ -112,6 +110,7 @@ from .mcagent.queries import (
     format_position,
     format_status_for_llm,
 )
+from .mcagent.knowledge import KnowledgeService
 from .mcagent.state import StateStore
 from .mcagent.wakes import WAKE_GIVE_UP_SECONDS, WAKE_RETRY_SECONDS, WakeStore
 from .mcagent.link.outbound import OutboundLink
@@ -124,6 +123,58 @@ from .mcagent.link.server import (
 from .mcagent.pipeline import PolicyEngine
 from .mcagent.snapshot import collect_snapshot
 from .mcagent.player_client import connection_state, create_player_client
+from .mcagent.tool_args import (
+    _check_tool_arg_keys,
+    _parse_tool_args,
+    _tool_bool_arg,
+    _tool_int_arg,
+    _tool_number_arg,
+    _tool_str_arg,
+    _tool_xyz_arg,
+)
+from .mcagent.mc_chat_flow import (
+    _begin_turn,
+    _end_turn,
+    _mc_chat_window_audit,
+    _mc_chat_window_close,
+    _mc_chat_window_expire,
+    _turn_active,
+)
+from .mcagent.tool_output import (
+    TOOL_OUTPUT_LIMIT,
+    _autonomy_result_state,
+    _clean,
+    _focus_json,
+    _format_command_result,
+    _is_silent_placeholder,
+    _result_plain_text,
+)
+from .mcagent.wake_queue import (
+    PENDING_WAKE_LIMIT,
+    _activity_of,
+    _audit_wake,
+    _audit_wake_dropped,
+    _deliver_task_fallback,
+    _drop_wakes,
+    _enqueue_pending_wake,
+    _expire_pending_wakes,
+    _flush_pending_wakes,
+    _has_pending_wakes,
+    _load_pending_wakes,
+    _mark_wake_failure,
+    _maybe_schedule_wake_flush,
+    _mc_wake_unavailable_reason,
+    _normalize_wake_record,
+    _pending_wake_queue,
+    _publish_mc_wake_event,
+    _publish_merged_wake,
+    _remove_wake_batch,
+    _sync_wake_mirror,
+    _wake_session,
+    _wake_store,
+)
+
+KNOWLEDGE_SERVER_ID = "default"
 from .mcagent.notifications import (
     TaskNotifier,
     character_name_from_status,
@@ -138,7 +189,6 @@ from .mcagent.small_ai import CallableSmallAI, UnavailableSmallAI
 
 PLUGIN_NAME = "astrbot_plugin_mcagent"
 MC_NAME_RE = re.compile(r"^[A-Za-z0-9_]{1,16}$")
-TOOL_OUTPUT_LIMIT = 2000
 _OP_GROUP_SEND_TIMEOUT = 10.0
 AUTONOMY_SOURCE_PREFIX = "mcagent_autonomy:"
 AUTONOMY_TURN_TIMEOUT = 120.0
@@ -152,8 +202,6 @@ MC_TURN_STALE_SECONDS = 240.0
 MC_TURN_SETTLE_SECONDS = 5.0
 # 插件先于平台管理器加载平台实例，启动初期的“平台实例缺失”告警先等宽限期结束。
 PLATFORM_LOAD_GRACE_SECONDS = 120.0
-# 会话正忙时排队的唤醒事件上限；空闲后合并成一条发出。
-PENDING_WAKE_LIMIT = 8
 GAP_HINT_TEXT = "和服务器之间的连接中断过，期间发生的事可能没看到"
 
 # The custom filter runs in the waking stage, before the plugin instance is
@@ -227,19 +275,6 @@ class CharacterWakeFilter(CustomFilter):
         return bool(getattr(event, "is_at_or_wake_command", False))
 
 
-def _activity_of(plugin: Any) -> ActivityLog:
-    """Return the plugin's activity log, lazily creating it for lightweight test doubles."""
-
-    log = getattr(plugin, "_activity", None)
-    if not isinstance(log, ActivityLog):
-        log = ActivityLog()
-        try:
-            plugin._activity = log
-        except Exception:  # noqa: BLE001
-            pass
-    return log
-
-
 def _note_link_gap_activity(plugin: Any) -> None:
     """Record one gap hint when the link reconnected or the event sequence jumped."""
 
@@ -280,519 +315,6 @@ def _note_link_gap_activity(plugin: Any) -> None:
             plugin._activity_link_seen_gaps = gaps
         except Exception:  # noqa: BLE001
             pass
-
-
-def _mc_chat_window_audit(
-    plugin: Any, action: str, player: str, reason: str, remaining: float
-) -> None:
-    audit = getattr(plugin, "audit", None)
-    if audit is None:
-        return
-    try:
-        audit.write(
-            {
-                "kind": "mc_chat.window",
-                "action": action,
-                "reason": reason,
-                "player": str(player or "")[:16],
-                "remaining": round(max(0.0, float(remaining)), 1),
-            }
-        )
-    except Exception:  # noqa: BLE001
-        pass
-
-
-def _mc_chat_window_close(plugin: Any, reason: str, now: float) -> None:
-    player = str(getattr(plugin, "_mc_chat_window_player", "") or "")
-    if not player:
-        return
-    try:
-        until = float(getattr(plugin, "_mc_chat_window_until", 0.0) or 0.0)
-    except (TypeError, ValueError):
-        until = 0.0
-    remaining = max(0.0, until - now)
-    try:
-        plugin._mc_chat_window_player = ""
-        plugin._mc_chat_window_until = 0.0
-    except Exception:  # noqa: BLE001
-        pass
-    _mc_chat_window_audit(plugin, "close", player, reason, remaining)
-
-
-def _mc_chat_window_expire(plugin: Any, now: float | None = None) -> bool:
-    now = time.monotonic() if now is None else float(now)
-    player = str(getattr(plugin, "_mc_chat_window_player", "") or "")
-    if not player:
-        return False
-    try:
-        until = float(getattr(plugin, "_mc_chat_window_until", 0.0) or 0.0)
-    except (TypeError, ValueError):
-        return False
-    if until <= 0 or now < until:
-        return False
-    _mc_chat_window_close(plugin, "timeout", now)
-    return True
-
-
-def _turn_active(plugin: Any) -> bool:
-    fn = getattr(plugin, "_mc_turn_active", None)
-    if callable(fn):
-        return bool(fn())
-    return bool(getattr(plugin, "_mc_turn_busy", False))
-
-
-def _begin_turn(plugin: Any) -> None:
-    fn = getattr(plugin, "_begin_mc_turn", None)
-    if callable(fn):
-        fn()
-
-
-def _end_turn(plugin: Any) -> None:
-    fn = getattr(plugin, "_end_mc_turn", None)
-    if callable(fn):
-        fn()
-
-
-def _audit_wake(
-    plugin: Any,
-    *,
-    source: str,
-    published: bool,
-    queued: bool = False,
-    merged: bool = False,
-    task: dict[str, Any] | None = None,
-    reason: str = "",
-    kind: str = "",
-    attempts: int | None = None,
-) -> None:
-    audit = getattr(plugin, "audit", None)
-    if audit is None:
-        return
-    if not kind:
-        kind = "mc_chat.death_wake" if source == "death" else "mc_chat.event_wake"
-    record: dict[str, Any] = {
-        "kind": kind,
-        "source": source,
-        "published": bool(published),
-        "queued": bool(queued),
-        "merged": bool(merged),
-    }
-    if isinstance(task, dict) and task:
-        record["task"] = sanitize_text(str(task.get("task_name") or task.get("goal") or ""), 64)
-        record["status"] = str(task.get("status") or "")
-    if reason:
-        record["reason"] = reason
-    if attempts is not None:
-        record["attempts"] = int(attempts)
-    try:
-        audit.write(record)
-    except Exception:  # noqa: BLE001
-        pass
-
-
-async def _mc_wake_unavailable_reason(plugin: Any) -> str:
-    """Check whether an MC system-event wake can be published right now."""
-
-    cfg = getattr(plugin, "cfg", None)
-    skills = getattr(plugin, "skills", None)
-    if cfg is None or skills is None:
-        return "unavailable"
-    if MC_PLATFORM_ID not in cfg.adapters.llm:
-        return "not_in_llm"
-    if mc_platform.current_mc_platform() is None:
-        return "platform_missing"
-    try:
-        status = await skills.probe_status(timeout=1.0)
-    except Exception:  # noqa: BLE001
-        status = None
-    state = connection_state(status) if isinstance(status, dict) else "unknown"
-    if state != "connected":
-        return f"character_{state}"
-    return ""
-
-
-async def _publish_mc_wake_event(plugin: Any, text: str) -> bool:
-    session = getattr(getattr(plugin, "link", None), "session", None)
-    server_key = str(getattr(session, "node_id", "") or "").strip()
-    server_name = str(getattr(session, "server_name", "") or "").strip() or server_key
-    _begin_turn(plugin)
-    published = False
-    try:
-        published = bool(
-            mc_platform.publish_mc_event(
-                server_id=server_key, server_name=server_name, text=text
-            )
-        )
-    except Exception:  # noqa: BLE001
-        published = False
-    if not published:
-        _end_turn(plugin)
-    return published
-
-
-def _wake_session(plugin: Any) -> str:
-    """待发唤醒所属的 MC 公屏会话标识（只记录会话，不绑定游戏实例）。"""
-
-    session = getattr(getattr(plugin, "link", None), "session", None)
-    node_id = str(getattr(session, "node_id", "") or "").strip()
-    sid = mc_platform.session_id_for_server(node_id) if node_id else ""
-    if not sid:
-        return MC_PLATFORM_ID
-    return f"{MC_PLATFORM_ID}:{MessageType.GROUP_MESSAGE.value}:{sid}"
-
-
-def _wake_store(plugin: Any) -> WakeStore | None:
-    store = getattr(plugin, "_wake_store", None)
-    if isinstance(store, WakeStore):
-        return store
-    state = getattr(plugin, "state", None)
-    if state is None or not hasattr(state, "query") or not hasattr(state, "transaction"):
-        return None
-    try:
-        store = WakeStore(state)
-        plugin._wake_store = store
-    except Exception:  # noqa: BLE001
-        return None
-    return store
-
-
-def _sync_wake_mirror(plugin: Any, items: list[dict[str, Any]]) -> None:
-    try:
-        plugin._pending_wake_events = list(items)
-    except Exception:  # noqa: BLE001
-        pass
-
-
-def _pending_wake_queue(plugin: Any) -> list[dict[str, Any]]:
-    queue = getattr(plugin, "_pending_wake_events", None)
-    if not isinstance(queue, list):
-        queue = []
-        try:
-            plugin._pending_wake_events = queue
-        except Exception:  # noqa: BLE001
-            pass
-    return queue
-
-
-def _normalize_wake_record(plugin: Any, record: dict[str, Any]) -> dict[str, Any]:
-    item = dict(record or {})
-    item.setdefault("session", _wake_session(plugin))
-    item.setdefault("source", "task")
-    item.setdefault("text", "")
-    item.setdefault("fallback", "")
-    item.setdefault("task", None)
-    item.setdefault("created_at", time.time())
-    item.setdefault("attempts", 0)
-    item.setdefault("retry_at", 0.0)
-    item.setdefault("last_error", "")
-    return item
-
-
-def _load_pending_wakes(plugin: Any) -> list[dict[str, Any]]:
-    store = _wake_store(plugin)
-    if store is not None:
-        try:
-            items = store.pending()
-        except Exception:  # noqa: BLE001
-            items = list(_pending_wake_queue(plugin))
-        else:
-            _sync_wake_mirror(plugin, items)
-        return list(items)
-    return list(_pending_wake_queue(plugin))
-
-
-def _has_pending_wakes(plugin: Any) -> bool:
-    store = _wake_store(plugin)
-    if store is not None:
-        try:
-            return bool(store.pending())
-        except Exception:  # noqa: BLE001
-            return bool(_pending_wake_queue(plugin))
-    return bool(_pending_wake_queue(plugin))
-
-
-def _enqueue_pending_wake(plugin: Any, record: dict[str, Any]) -> None:
-    item = _normalize_wake_record(plugin, record)
-    store = _wake_store(plugin)
-    if store is not None:
-        try:
-            store.add(item, limit=PENDING_WAKE_LIMIT)
-            _sync_wake_mirror(plugin, store.pending())
-            return
-        except Exception:  # noqa: BLE001
-            logger.exception("[mcagent] 待发唤醒写入状态库失败，退回内存队列")
-    queue = _pending_wake_queue(plugin)
-    queue.append(item)
-    while len(queue) > PENDING_WAKE_LIMIT:
-        queue.pop(0)
-
-
-def _remove_wake_batch(plugin: Any, batch: list[dict[str, Any]]) -> None:
-    """发送前先把批次从待发视图取出，发送期间新到的唤醒不会被合并进去。"""
-
-    store = _wake_store(plugin)
-    if store is not None:
-        batch_ids = {int(r["id"]) for r in batch if isinstance(r.get("id"), int)}
-        try:
-            remaining = [r for r in store.pending() if int(r.get("id", 0)) not in batch_ids]
-        except Exception:  # noqa: BLE001
-            remaining = []
-        _sync_wake_mirror(plugin, remaining)
-        return
-    queue = _pending_wake_queue(plugin)
-    drop_ids = {id(r) for r in batch}
-    queue[:] = [r for r in queue if id(r) not in drop_ids]
-
-
-def _drop_wakes(plugin: Any, batch: list[dict[str, Any]]) -> None:
-    store = _wake_store(plugin)
-    if store is not None:
-        ids = [int(r["id"]) for r in batch if isinstance(r.get("id"), int)]
-        try:
-            store.drop(ids)
-            _sync_wake_mirror(plugin, store.pending())
-        except Exception:  # noqa: BLE001
-            logger.exception("[mcagent] 删除已送达唤醒失败")
-        return
-    queue = _pending_wake_queue(plugin)
-    drop_ids = {id(r) for r in batch}
-    queue[:] = [r for r in queue if id(r) not in drop_ids]
-
-
-def _audit_wake_dropped(plugin: Any, item: dict[str, Any], *, reason: str, attempts: int) -> None:
-    _audit_wake(
-        plugin,
-        source=str(item.get("source") or "task"),
-        published=False,
-        task=item.get("task") if isinstance(item.get("task"), dict) else None,
-        reason=reason,
-        kind="mc_chat.wake_dropped",
-        attempts=attempts,
-    )
-
-
-def _expire_pending_wakes(plugin: Any, now: float | None = None) -> int:
-    """丢弃超过一天仍无法投递的唤醒并记审计；返回丢弃条数。"""
-
-    stamp = time.time() if now is None else float(now)
-    items = _load_pending_wakes(plugin)
-    expired = [
-        item
-        for item in items
-        if stamp - float(item.get("created_at") or stamp) >= WAKE_GIVE_UP_SECONDS
-    ]
-    if not expired:
-        return 0
-    for item in expired:
-        _audit_wake_dropped(
-            plugin,
-            item,
-            reason="undeliverable_for_a_day",
-            attempts=int(item.get("attempts") or 0) + 1,
-        )
-    _drop_wakes(plugin, expired)
-    return len(expired)
-
-
-def _mark_wake_failure(plugin: Any, batch: list[dict[str, Any]], *, now: float, reason: str) -> None:
-    expired = [
-        item
-        for item in batch
-        if now - float(item.get("created_at") or now) >= WAKE_GIVE_UP_SECONDS
-    ]
-    retry: list[dict[str, Any]] = []
-    for item in batch:
-        if item not in expired:
-            retry.append(item)
-    if expired:
-        for item in expired:
-            _audit_wake_dropped(
-                plugin,
-                item,
-                reason="undeliverable_for_a_day",
-                attempts=int(item.get("attempts") or 0) + 1,
-            )
-        _drop_wakes(plugin, expired)
-    if not retry:
-        return
-    retry_at = now + WAKE_RETRY_SECONDS
-    store = _wake_store(plugin)
-    if store is not None:
-        ids = [int(r["id"]) for r in retry if isinstance(r.get("id"), int)]
-        try:
-            store.fail(ids, retry_at=retry_at, error=reason)
-            _sync_wake_mirror(plugin, store.pending())
-        except Exception:  # noqa: BLE001
-            logger.exception("[mcagent] 记录唤醒重试失败")
-        return
-    queue = _pending_wake_queue(plugin)
-    for item in retry:
-        item["attempts"] = int(item.get("attempts") or 0) + 1
-        item["retry_at"] = retry_at
-        item["last_error"] = str(reason or "")[:200]
-        queue.append(item)
-
-
-async def _deliver_task_fallback(plugin: Any, text: str) -> bool:
-    body = str(text or "").strip()
-    if not body:
-        return False
-    publisher = getattr(plugin, "_publish_task_notification_mc", None)
-    if callable(publisher):
-        try:
-            result = publisher(text=body)
-            if inspect.isawaitable(result):
-                result = await result
-            return bool(result)
-        except Exception:  # noqa: BLE001
-            return False
-    skills = getattr(plugin, "skills", None)
-    say = getattr(skills, "say", None)
-    if not callable(say):
-        return False
-    try:
-        result = say(body)
-        if inspect.isawaitable(result):
-            result = await result
-        return str(result).startswith("已在游戏内发言")
-    except Exception:  # noqa: BLE001
-        return False
-
-
-async def _publish_merged_wake(plugin: Any, batch: list[dict[str, Any]]) -> tuple[bool, str]:
-    lines = [
-        str(item.get("text") or "").strip()
-        for item in batch
-        if isinstance(item, dict) and str(item.get("text") or "").strip()
-    ]
-    if not lines:
-        return True, ""
-    merged_text = "\n".join(lines)
-    reason = await _mc_wake_unavailable_reason(plugin)
-    published = False
-    if not reason:
-        published = await _publish_mc_wake_event(plugin, merged_text)
-    if published:
-        for item in batch:
-            if not isinstance(item, dict):
-                continue
-            _audit_wake(
-                plugin,
-                source=str(item.get("source") or "task"),
-                published=True,
-                merged=True,
-                task=item.get("task"),
-            )
-        return True, ""
-    failure_reason = reason or "publish_failed"
-    for item in batch:
-        if not isinstance(item, dict):
-            continue
-        if int(item.get("attempts") or 0) > 0:
-            continue  # 首次失败已回退并记审计，重试失败不再重复回退
-        source = str(item.get("source") or "task")
-        if source == "task":
-            task = item.get("task") if isinstance(item.get("task"), dict) else {}
-            fallback = str(item.get("fallback") or "").strip() or str(item.get("text") or "").strip()
-            await _deliver_task_fallback(plugin, fallback)
-            _audit_wake(
-                plugin,
-                source="task",
-                published=False,
-                merged=True,
-                task=task,
-                reason=failure_reason,
-            )
-        else:
-            text = str(item.get("text") or "").strip()
-            if text:
-                _activity_of(plugin).add(text)
-            _audit_wake(
-                plugin,
-                source=source,
-                published=False,
-                merged=True,
-                reason=failure_reason,
-            )
-    return False, failure_reason
-
-
-async def _flush_pending_wakes(plugin: Any) -> None:
-    if getattr(plugin, "_wake_flush_running", False):
-        return
-    try:
-        plugin._wake_flush_running = True
-    except Exception:  # noqa: BLE001
-        pass
-    try:
-        while True:
-            if _turn_active(plugin):
-                return
-            _expire_pending_wakes(plugin)
-            items = _load_pending_wakes(plugin)
-            if not items:
-                return
-            now = time.time()
-            by_session: dict[str, list[dict[str, Any]]] = {}
-            for item in items:
-                by_session.setdefault(str(item.get("session") or ""), []).append(item)
-            progressed = False
-            for group in by_session.values():
-                due = [r for r in group if float(r.get("retry_at") or 0.0) <= now]
-                if not due:
-                    continue
-                _remove_wake_batch(plugin, due)
-                ok, reason = await _publish_merged_wake(plugin, due)
-                if ok:
-                    _drop_wakes(plugin, due)
-                else:
-                    _mark_wake_failure(plugin, due, now=time.time(), reason=reason)
-                progressed = True
-                break
-            if not progressed:
-                return
-    finally:
-        try:
-            plugin._wake_flush_running = False
-        except Exception:  # noqa: BLE001
-            pass
-
-
-def _maybe_schedule_wake_flush(plugin: Any) -> None:
-    if getattr(plugin, "_wake_flush_running", False):
-        return
-    if not _has_pending_wakes(plugin):
-        return
-    link = getattr(plugin, "link", None)
-    if link is not None:
-        try:
-            if not link.is_connected():
-                return
-        except Exception:  # noqa: BLE001
-            return
-    items = _load_pending_wakes(plugin)
-    now = time.time()
-    if not any(float(item.get("retry_at") or 0.0) <= now for item in items):
-        return
-    task = getattr(plugin, "_wake_flush_task", None)
-    if task is not None and not task.done():
-        return
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        return
-    spawn = getattr(plugin, "_spawn", None)
-    try:
-        if callable(spawn):
-            new_task = spawn(_flush_pending_wakes(plugin))
-        else:
-            new_task = asyncio.create_task(_flush_pending_wakes(plugin))
-    except RuntimeError:
-        return
-    try:
-        plugin._wake_flush_task = new_task
-    except Exception:  # noqa: BLE001
-        pass
 
 
 async def _wake_death_event(plugin: Any, message: str) -> bool:
@@ -841,17 +363,6 @@ async def _handle_player_death_event(plugin: Any, data: dict) -> None:
         _activity_of(plugin).add(death_text(player, message))
 
 
-def _clean(text: Any, limit: int = TOOL_OUTPUT_LIMIT) -> str:
-    if not isinstance(text, str):
-        text = "" if text is None else str(text)
-    text = text.replace("\r\n", "\n").replace("\r", "\n")
-    text = "".join(ch for ch in text if ch == "\n" or ch == "\t" or ord(ch) >= 32)
-    text = text.replace("\x7f", "")
-    if len(text) > limit:
-        text = text[: limit - 1] + "…"
-    return text
-
-
 async def _lookup_player_detail(link: Any, name: str, timeout: float) -> dict[str, Any] | None:
     """Best-effort read-only player.get lookup; None when unavailable, offline or failed."""
 
@@ -867,19 +378,6 @@ async def _lookup_player_detail(link: Any, name: str, timeout: float) -> dict[st
 def safe_mc_name(name: Any) -> str:
     text = str(name or "")
     return text if MC_NAME_RE.match(text) else ""
-
-
-def _format_command_result(result: Any) -> str:
-    if isinstance(result, dict):
-        executed = bool(result.get("executed"))
-        output = _clean(str(result.get("output", "") or "")).strip()
-        if executed:
-            return "已执行：" + (output or "（无输出）")
-        reason = output or _clean(str(result.get("reason", "") or "")) or "未知原因"
-        return "执行失败：" + reason
-    if isinstance(result, str) and result.strip():
-        return _clean(result).strip()
-    return "执行失败：模组返回了无法识别的结果"
 
 
 _STATUS_QUERY_ALIASES = {
@@ -997,157 +495,27 @@ _TASK_ACTION_ALIASES = {
     "继续": "resume",
 }
 _META_TOOL_NAMES = ("mc_actions", "mc_do", "mc_observe", "mc_task")
+_ROLE_ACTION_NAMES = (
+    "status", "inventory", "sort_inventory", "say", "go", "turn", "swim", "shield",
+    "commission", "toss", "interact", "follow", "flee", "stop", "offline", "online",
+)
 _TELL_TOOL_NAME = "mc_tell_user"
 _FOCUS_END_TOOL_NAME = "mc_focus_end"
 _ALL_TOOL_NAMES = (
     "mc_status",
-    "mc_character",
     "mc_place",
     *_META_TOOL_NAMES,
+    "mc_knowledge",
     "mc_command_exec",
     _TELL_TOOL_NAME,
     _FOCUS_END_TOOL_NAME,
 )
-_CHARACTER_TOOL_NAMES = ("mc_character", "mc_place", *_META_TOOL_NAMES)
+_CHARACTER_TOOL_NAMES = ("mc_place", *_META_TOOL_NAMES)
 # 角色控制未启用时只保留只读查询；角色离线或链路未连接时只保留状态/唤醒类工具。
 _READONLY_TOOL_NAMES = ("mc_status",)
-_STATUS_WAKE_TOOL_NAMES = ("mc_status", "mc_character")
+_STATUS_WAKE_TOOL_NAMES = ("mc_status", "mc_do")
 # 自主专注的唤醒回合只留判断处境需要的只读观察工具，动作走决定行。
 _FOCUS_OBSERVE_TOOL_NAMES = ("mc_status", "mc_observe")
-
-
-def _parse_tool_args(raw: Any, label: str = "args") -> tuple[dict[str, Any], str]:
-    if raw is None:
-        return {}, ""
-    if isinstance(raw, str):
-        text = raw.strip()
-        if not text:
-            return {}, ""
-        try:
-            raw = json.loads(text)
-        except (TypeError, ValueError):
-            return {}, f"拒绝：{label} 不是合法 JSON 对象"
-    if not isinstance(raw, dict):
-        return {}, f"拒绝：{label} 必须是 JSON 对象（键值对）"
-    return raw, ""
-
-
-def _check_tool_arg_keys(args: dict[str, Any], allowed: tuple[str, ...]) -> str:
-    extra = [str(key) for key in args if key not in allowed]
-    if not extra:
-        return ""
-    allowed_text = "、".join(allowed) if allowed else "无"
-    return f"拒绝：未知参数 {'、'.join(extra)}（可用参数：{allowed_text}）"
-
-
-def _tool_number_arg(
-    args: dict[str, Any], key: str, *, required: bool = True, default: float = 0.0
-) -> tuple[float | None, str]:
-    if key not in args or args[key] is None:
-        if required:
-            return None, f"拒绝：缺少必需参数 {key}"
-        return float(default), ""
-    value = args[key]
-    if isinstance(value, bool):
-        return None, f"拒绝：参数 {key} 必须是数字"
-    try:
-        number = float(value)
-    except (TypeError, ValueError):
-        return None, f"拒绝：参数 {key} 必须是数字"
-    if not math.isfinite(number):
-        return None, f"拒绝：参数 {key} 必须是有限数字"
-    return number, ""
-
-
-def _tool_int_arg(
-    args: dict[str, Any],
-    key: str,
-    *,
-    required: bool = True,
-    default: int = 0,
-    minimum: int | None = None,
-) -> tuple[int | None, str]:
-    number, err = _tool_number_arg(args, key, required=required, default=float(default))
-    if err:
-        return None, err
-    assert number is not None
-    if number != int(number):
-        return None, f"拒绝：参数 {key} 必须是整数"
-    value = int(number)
-    if minimum is not None and value < minimum:
-        return None, f"拒绝：参数 {key} 不能小于 {minimum}"
-    return value, ""
-
-
-def _tool_bool_arg(args: dict[str, Any], key: str, *, default: bool = False) -> tuple[bool, str]:
-    if key not in args or args[key] is None:
-        return bool(default), ""
-    value = args[key]
-    if isinstance(value, bool):
-        return value, ""
-    if isinstance(value, str):
-        norm = value.strip().lower()
-        if norm in {"true", "1", "yes", "on"}:
-            return True, ""
-        if norm in {"false", "0", "no", "off"}:
-            return False, ""
-    if isinstance(value, (int, float)) and value in (0, 1):
-        return bool(value), ""
-    return False, f"拒绝：参数 {key} 必须是布尔值（true/false）"
-
-
-def _tool_str_arg(
-    args: dict[str, Any], key: str, *, required: bool = True, default: str = ""
-) -> tuple[str | None, str]:
-    if key not in args or args[key] is None:
-        if required:
-            return None, f"拒绝：缺少必需参数 {key}"
-        return str(default), ""
-    value = args[key]
-    if isinstance(value, (dict, list, tuple, set)):
-        return None, f"拒绝：参数 {key} 必须是字符串"
-    text = str(value).strip()
-    if required and not text:
-        return None, f"拒绝：缺少必需参数 {key}"
-    return text, ""
-
-
-def _tool_xyz_arg(args: dict[str, Any]) -> tuple[tuple[float, float, float] | None, str]:
-    x, err = _tool_number_arg(args, "x")
-    if err:
-        return None, err
-    y, err = _tool_number_arg(args, "y")
-    if err:
-        return None, err
-    z, err = _tool_number_arg(args, "z")
-    if err:
-        return None, err
-    assert x is not None and y is not None and z is not None
-    return (x, y, z), ""
-
-
-def _autonomy_result_state(text: Any) -> tuple[bool, bool, str]:
-    """把动作返回文本归为（成功, 中性, 失败说明）。"""
-
-    body = str(text or "").strip()
-    if not body:
-        return False, False, "没有拿到执行结果"
-    if "被叫停了" in body:
-        return False, True, ""
-    rejected_prefixes = (
-        "没做成",
-        "拒绝：",
-        "拒绝:",
-        "我现在不在线",
-        "我现在死了",
-        "当前执行后端不支持",
-        "现在正忙",
-        "受理结果未知",
-        "没受理",
-    )
-    if body.startswith(rejected_prefixes) or "没做成" in body or "停下了" in body or "没受理" in body:
-        return False, False, body[:160]
-    return True, False, ""
 
 
 def _append_temp_block(req: Any, text: str) -> None:
@@ -1177,42 +545,6 @@ def _append_temp_block(req: Any, text: str) -> None:
             except Exception:  # noqa: BLE001
                 pass
     req.system_prompt = (getattr(req, "system_prompt", "") or "") + "\n\n" + body
-
-
-def _is_silent_placeholder(text: Any) -> bool:
-    body = str(text or "").strip().strip("`").strip().strip("'\"").strip()
-    return body.upper() == SILENT_TOKEN
-
-
-def _result_plain_text(result: Any) -> str:
-    if result is None:
-        return ""
-    if isinstance(result, str):
-        return result.strip()
-    getter = getattr(result, "get_plain_text", None)
-    if callable(getter):
-        try:
-            return str(getter() or "").strip()
-        except Exception:  # noqa: BLE001
-            pass
-    text = getattr(result, "text", "") or ""
-    if text:
-        return str(text).strip()
-    chain = getattr(result, "chain", None)
-    if isinstance(chain, (list, tuple)):
-        parts = [str(getattr(item, "text", "") or "") for item in chain]
-        return "".join(parts).strip()
-    return ""
-
-
-def _focus_json(ok: bool, error: str = "", message: str = "", **extra: Any) -> str:
-    payload: dict[str, Any] = {"ok": bool(ok)}
-    if error:
-        payload["error"] = error
-    if message:
-        payload["message"] = message
-    payload.update(extra)
-    return json.dumps(payload, ensure_ascii=False)
 
 
 async def _probe_character_for_tools(skills: Any) -> tuple[dict[str, Any] | None, bool]:
@@ -1323,6 +655,35 @@ class MCAgentPlugin(Star):
             pass
         return path
 
+    def _load_knowledge_snapshot(self, path: Path) -> None:
+        if self.knowledge is None or not path.exists():
+            return
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            server_id = str(raw.get("server_id") or KNOWLEDGE_SERVER_ID)
+            self.knowledge.sync_snapshot(
+                server_id, str(raw.get("version") or ""), str(raw.get("mc_version") or ""), raw.get("recipes")
+            )
+            self._knowledge_server_id = server_id
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[mcagent] 知识库配方快照加载失败（保留旧快照）：{exc}")
+
+    async def _knowledge_inventory(self) -> dict[str, int]:
+        client = getattr(self, "player_client", None)
+        if client is None or not hasattr(client, "inventory"):
+            return {}
+        try:
+            data = await client.inventory()
+        except Exception:  # noqa: BLE001
+            return {}
+        items = data.get("items") if isinstance(data, dict) else None
+        out: dict[str, int] = {}
+        for item in items or []:
+            if isinstance(item, dict) and item.get("name"):
+                name = str(item["name"])
+                out[name] = out.get(name, 0) + int(item.get("count") or 0)
+        return out
+
     def _build(self) -> None:
         data_dir = self._resolve_data_dir()
         raw = dict(self.raw_config)
@@ -1338,7 +699,7 @@ class MCAgentPlugin(Star):
         audit_dir = Path(cfg.audit.dir) if cfg.audit.dir else data_dir / "audit"
         self.audit = AuditLog(audit_dir, enabled=cfg.audit.enabled, retention_days=cfg.audit.retention_days)
         self.identity = IdentityService(cfg, data_dir, unified_api=load_unified_api())
-        if cfg.features.privacy or cfg.features.approval or cfg.features.embodiment:
+        if cfg.features.privacy or cfg.features.approval or cfg.features.embodiment or cfg.features.knowledge:
             try:
                 self.state = StateStore(data_dir / "mono-a.sqlite3")
             except Exception as exc:  # noqa: BLE001
@@ -1351,6 +712,15 @@ class MCAgentPlugin(Star):
         if self.state is not None:
             self.tasks = TaskManager(self.state, stop_hook=self._stop_character)
             self._wake_store = WakeStore(self.state)
+        self.knowledge = None
+        self._knowledge_server_id = KNOWLEDGE_SERVER_ID
+        if cfg.features.knowledge:
+            if self.state is None:
+                logger.error("[mcagent] features.knowledge 已开启但本地状态库不可用，知识库关闭（fail-closed）")
+                cfg.features.knowledge = False
+            else:
+                self.knowledge = KnowledgeService(self.state)
+                self._load_knowledge_snapshot(data_dir / "knowledge.json")
         try:
             self.goals = GoalManager(data_dir / "goals.json", audit=self.audit)
         except Exception as exc:  # noqa: BLE001
@@ -1365,7 +735,7 @@ class MCAgentPlugin(Star):
             logger.error("[mcagent] 角色控制已开启但本地状态库不可用，角色控制关闭（fail-closed）")
             cfg.features.embodiment = False
         if cfg.features.embodiment:
-            self.player_client = create_player_client(cfg.player_client)
+            self.player_client = create_player_client(cfg.player_client, max_inflight=cfg.limits.max_inflight_requests)
             self.skills = CharacterSkills(
                 self.player_client, self.tasks, config=cfg, audit=self.audit, goals=self.goals
             )
@@ -2085,7 +1455,14 @@ class MCAgentPlugin(Star):
             extras={"mcagent_autonomy": turn_id},
             message_type=MessageType.GROUP_MESSAGE,
         )
-        await self.context.get_event_queue().put(event)
+        event_queue = self.context.get_event_queue()
+        limit = int(getattr(getattr(self.cfg, "limits", None), "event_queue_max", 0) or 0)
+        size_fn = getattr(event_queue, "qsize", None)
+        if limit > 0 and callable(size_fn) and size_fn() >= limit:
+            self._autonomy_audit({"kind": "event_queue_full", "limit": limit, "size": size_fn()})
+            logger.warning(f"[mcagent] 事件队列已满（{size_fn()}/{limit}），本次自主回合事件未入队")
+            return
+        await event_queue.put(event)
 
     async def _autonomy_decide(self, turn_id: str, server_id: str, prompt: str) -> ModelReply:
         loop = asyncio.get_running_loop()
@@ -3390,7 +2767,7 @@ class MCAgentPlugin(Star):
     @filter.on_llm_request()
     async def on_llm_request(self, event: AstrMessageEvent, req: ProviderRequest) -> None:
         """在请求 LLM 前追加当前会话事实：私聊/群聊、对方是谁、审批验证码是否就在本会话、MC 角色归属；
-        并按角色/能力/开关裁剪本轮暴露给模型的 MC 工具（非管理员看不到命令执行，无角色控制时看不到 mc_character）。"""
+        并按角色/能力/开关裁剪本轮暴露给模型的 MC 工具（非管理员看不到命令执行，无角色控制时看不到角色动作工具）。"""
         try:
             if self.cfg is None or self.router is None or self.identity is None:
                 return
@@ -3543,6 +2920,11 @@ class MCAgentPlugin(Star):
                             func_tool.remove_tool(name)
                 else:
                     keep = set(_ALL_TOOL_NAMES)
+                    if not (
+                        bool(getattr(self.cfg.features, "knowledge", False))
+                        and getattr(self, "knowledge", None) is not None
+                    ):
+                        keep.discard("mc_knowledge")
                     if self.skills is None:
                         keep &= set(_READONLY_TOOL_NAMES)
                     else:
@@ -3704,7 +3086,6 @@ class MCAgentPlugin(Star):
             return "角色控制未启用"
         return _clean(await self.skills.status())
 
-    @filter.llm_tool(name="mc_character")
     async def mc_character(self, event: AstrMessageEvent, action: str = "", args: Any = None) -> str:
         """控制你自己在游戏里的 MC 角色（mono 的化身）：用 action 选动作，args 传参数 JSON 对象（无参数可省略或 {}）。
 
@@ -4125,13 +3506,41 @@ class MCAgentPlugin(Star):
         return _focus_json(True)
 
     @filter.llm_tool(name="mc_focus_end")
-    async def mc_focus_end(self, event: AstrMessageEvent, reason: str = "") -> str:
-        """退出专注模式。总目标完成了、做不下去了需要用户决定、或者用户要你停下时调用。
-        退出后这一轮的文字回复就会直接发给用户，把情况写在回复里；已经下达的目标照常进行。
+    async def mc_focus_end(
+        self,
+        event: AstrMessageEvent,
+        action: str = "end",
+        goal: str = "",
+        reason: str = "",
+        max_turns: int = 0,
+        max_minutes: int = 0,
+    ) -> str:
+        """长期目标（专注模式）入口：结束、设置、查看、暂停或恢复专注。
+        action=end（默认）：退出专注模式（总目标完成了、做不下去了、用户要你停下时）。退出后这一轮的文字回复直接发给用户。
+        action=set：设置长期目标（goal 必填，可选 max_turns / max_minutes）；action=status：查看当前长期目标与最近笔记；
+        action=pause：暂停（可选 reason）；action=resume：恢复已暂停的长期目标。
 
         Args:
-            reason(string): 为什么停下，一句话
+            action(string): end（默认）/ set / status / pause / resume
+            goal(string): action=set 时的长期目标原文
+            reason(string): 结束或暂停的原因（可选）
+            max_turns(number): action=set 时的最多轮数（可选；0 用默认）
+            max_minutes(number): action=set 时的最长分钟数（可选；0 用默认）
         """
+        act = str(action or "end").strip().lower()
+        if act in ("set", "status", "pause", "resume"):
+            data: dict[str, Any] = {}
+            if act == "set":
+                data["goal"] = goal
+                if max_turns:
+                    data["max_turns"] = max_turns
+                if max_minutes:
+                    data["max_minutes"] = max_minutes
+            elif act == "pause":
+                data["reason"] = reason
+            return _clean(await self._run_focus_action(f"focus_{act}", data))
+        if act not in ("end", "stop"):
+            return _focus_json(False, "bad_argument", "action 只能是 end / set / status / pause / resume。")
         cfg = getattr(self, "cfg", None)
         mgr = getattr(self, "focus", None)
         if cfg is None or mgr is None or not bool(
@@ -4147,6 +3556,108 @@ class MCAgentPlugin(Star):
             was_focused=True,
             hint="专注模式结束了。这一轮的回复会直接发给用户：在回复里告诉用户结果和原因。",
         )
+
+    @filter.llm_tool(name="mc_knowledge")
+    async def mc_knowledge(
+        self,
+        event: AstrMessageEvent,
+        action: str = "recipe",
+        item: str = "",
+        count: int = 1,
+        question: str = "",
+        answer: str = "",
+    ) -> str:
+        """查询本地知识库（MC 配方与缺料、已确认经验），或记录一条经验。只在 features.knowledge 开启时可用。
+        action=recipe：查某物品的配方（item 必填）；action=missing：按当前角色背包算做 count 个 item 缺什么材料；
+        action=experience：查某问题已确认的经验（question 必填）；action=remember：记录经验（question、answer 必填，服主记为已确认，其他人记为待确认）。
+        资料不足或没有快照时如实说"无法确认"，不要编造。
+
+        Args:
+            action(string): recipe（默认）/ missing / experience / remember
+            item(string): 物品 ID（recipe、missing 必填）
+            count(number): missing 时要做的数量（默认 1）
+            question(string): 问题（experience、remember 必填）
+            answer(string): 经验内容（remember 必填）
+        """
+        actor, err = self._authorize_tool(event)
+        if actor is None:
+            return err
+        kb = getattr(self, "knowledge", None)
+        if kb is None or not bool(getattr(getattr(self.cfg, "features", None), "knowledge", False)):
+            return "知识库未启用。"
+        act = str(action or "recipe").strip().lower()
+        sid = getattr(self, "_knowledge_server_id", KNOWLEDGE_SERVER_ID)
+        if act == "recipe":
+            name, e = _tool_str_arg({"item": item}, "item", required=True)
+            if e:
+                return e
+            found = kb.lookup(sid, name)
+            if not found:
+                return f"本地知识库没有 {name} 的配方（或尚未导入配方快照），无法确认。"
+            parts = []
+            for ing in found["ingredients"]:
+                if ing.get("item"):
+                    parts.append(f"{ing['item']}×{ing['count']}")
+                else:
+                    parts.append(f"{ing.get('tag', 'tag')}×{ing['count']}（可用：{'/'.join(ing.get('alternatives') or []) or '未知'}）")
+            return _clean(
+                f"{found['result']}×{found['count']} 需要：{'、'.join(parts)}。来源：{found['source']}，"
+                f"版本 {found['version']} / MC {found['mc_version']}，同步状态 {found['sync_status']}"
+            )
+        if act == "missing":
+            name, e = _tool_str_arg({"item": item}, "item", required=True)
+            if e:
+                return e
+            qty, e = _tool_int_arg({"count": count}, "count", required=False, default=1)
+            if e:
+                return e
+            if qty is None or qty <= 0:
+                return "拒绝：count 必须为正整数。"
+            inventory = await self._knowledge_inventory()
+            ans = kb.missing_for(sid, name, batches=1, per_batch=qty, inventory=inventory)
+            if ans is None:
+                return f"本地知识库查不到 {name} 的配方（或尚未导入配方快照），无法确认缺料。"
+            missing = "、".join(f"{k} 缺 {v}" for k, v in ans.missing.items() if v > 0) or "材料都不缺"
+            return _clean(
+                f"做 {qty} 个 {name}：{missing}。依据 {ans.source}，版本 {ans.version} / MC {ans.mc_version}，"
+                f"同步状态 {ans.sync_status}（按当前角色背包计算）"
+            )
+        if act == "experience":
+            q, e = _tool_str_arg({"question": question}, "question", required=True)
+            if e:
+                return e
+            row = kb._active(sid)
+            if row is None:
+                return "尚未导入配方快照，无法确定适用版本，不能确认经验。"
+            hit = kb.confirmed_answer("general", q, version=str(row["version"]))
+            if not hit:
+                return "没有找到这条问题的已确认经验。"
+            return _clean(f"已确认经验（{hit['source']}，适用版本 {hit['version']}）：{hit['answer']}")
+        if act == "remember":
+            q, e = _tool_str_arg({"question": question}, "question", required=True)
+            if e:
+                return e
+            a, e = _tool_str_arg({"answer": answer}, "answer", required=True)
+            if e:
+                return e
+            row = kb._active(sid)
+            if row is None:
+                return "尚未导入配方快照，无法标注适用版本，暂不能记录经验。"
+            admin = str(getattr(actor, "role", "")) == "admin"
+            out = kb.submit_experience(
+                a,
+                version=str(row["version"]),
+                source="admin" if admin else "player",
+                status="verified" if admin else "pending",
+                module="general",
+                question=q,
+            )
+            if not out.ok:
+                return f"没记上：{out.message}"
+            if not out.created:
+                return "已存在相同条目，未重复记录。"
+            return "已记录为已确认经验。" if admin else "已记录为待确认经验（需服主确认）。"
+        return "拒绝：action 只能是 recipe / missing / experience / remember。"
 
     @filter.llm_tool(name="mc_actions")
     async def mc_actions(self, event: AstrMessageEvent, category: str = "all") -> str:
@@ -4173,8 +3684,10 @@ class MCAgentPlugin(Star):
     async def mc_do(self, event: AstrMessageEvent, action: str = "", params: Any = None) -> str:
         """让你自己在游戏里的 MC 角色做事：做一个基本动作，或做一件多步骤的事（整平、砍树、采集、合成、建造等；先用 mc_actions 查看可用的动作/事情与参数）。
 
-        action 填基本动作名（go_to / dig_block / place_block / open / take / put / craft / equip / eat / close / observe）
-        或已注册事情名（如 woodcut.gather / terrain.flatten / build.structure / craft.item）。params 是参数 JSON 对象，无参数可省略或 {}。
+        action 填基本动作名（go_to / dig_block / place_block / open / take / put / craft / equip / eat / close / observe）、
+        角色动作名（say 公屏发言 text / offline / online / follow player / stop / flee / turn / swim / shield / toss / interact /
+        sort_inventory / inventory / status / commission place / go），或已注册事情名（如 woodcut.gather / terrain.flatten / build.structure / craft.item）。
+        params 是参数 JSON 对象，无参数可省略或 {}；角色动作参数见 mc_actions 目录。
         返回的是角色此刻的状态和结果（做完了 / 停下了缺什么 / 正在做及进度）；对玩家请用第一人称自然地说，不要提任务号、任务名、参数名或错误码。
         go_to 可用 x/y/z 坐标或 place（已登记地点名）；写方块、打开容器、用工作台必须落在授权范围内，越界会被拒绝；
         容器操作必须先 open 拿到返回里的 window_id，再把同一个 window_id 传给 take/put/close（不传或编号不符会失败）；
@@ -4205,6 +3718,11 @@ class MCAgentPlugin(Star):
         if parse_err:
             return parse_err
         requester = str(actor.user_id or event.get_sender_id() or "")
+        if name in _ROLE_ACTION_NAMES:
+            try:
+                return await self._run_character_action(event, actor, requester, name, data)
+            except Exception as exc:  # noqa: BLE001
+                return _clean(f"角色动作执行失败：{sanitize_text(str(exc), 120)}")
         origin_kind, origin_ref = self._task_origin(event)
         try:
             return _clean(

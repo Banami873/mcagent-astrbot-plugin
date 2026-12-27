@@ -18,7 +18,6 @@ from astrbot.core.provider.register import llm_tools
 
 CORE_TOOLS = (
     "mc_status",
-    "mc_character",
     "mc_place",
     "mc_actions",
     "mc_do",
@@ -285,10 +284,7 @@ def test_core_tools_are_registered_with_compact_schemas():
     assert set(status_props) == {"what", "player"}
     assert status_props["what"]["type"] == "string"
 
-    character_props = llm_tools.get_func("mc_character").parameters["properties"]
-    assert set(character_props) == {"action", "args"}
-    assert character_props["action"]["type"] == "string"
-    assert character_props["args"]["type"] == "object"
+    assert "mc_character" not in registered
 
     command_props = llm_tools.get_func("mc_command_exec").parameters["properties"]
     assert set(command_props) == {"command"}
@@ -589,7 +585,7 @@ def test_on_llm_request_hides_unavailable_tools_per_request():
         req = SimpleNamespace(
             system_prompt="BASE",
             func_tool=_toolset(
-                "mc_status", "mc_character", "mc_place", "mc_actions", "mc_do",
+                "mc_status", "mc_place", "mc_actions", "mc_do",
                 "mc_observe", "mc_task", "mc_command_exec", "other_tool",
             ),
         )
@@ -599,7 +595,7 @@ def test_on_llm_request_hides_unavailable_tools_per_request():
 
     names, prompt = run(_actor(role="admin"), skills_obj=skills)
     assert names == {
-        "mc_status", "mc_character", "mc_place", "mc_actions", "mc_do", "mc_observe",
+        "mc_status", "mc_place", "mc_actions", "mc_do", "mc_observe",
         "mc_task", "mc_command_exec", "other_tool",
     }
     assert prompt.startswith("BASE")
@@ -608,7 +604,7 @@ def test_on_llm_request_hides_unavailable_tools_per_request():
 
     names, prompt = run(_actor(role="member"), skills_obj=skills)
     assert names == {
-        "mc_status", "mc_character", "mc_place", "mc_actions", "mc_do", "mc_observe",
+        "mc_status", "mc_place", "mc_actions", "mc_do", "mc_observe",
         "mc_task", "other_tool",
     }
     assert "只有管理员" not in prompt
@@ -837,7 +833,7 @@ def test_on_llm_request_hides_tools_by_character_control_and_link_state():
         req = SimpleNamespace(
             system_prompt="BASE",
             func_tool=_toolset(
-                "mc_status", "mc_character", "mc_place", "mc_actions", "mc_do",
+                "mc_status", "mc_place", "mc_actions", "mc_do",
                 "mc_observe", "mc_task", "mc_command_exec", "other_tool",
             ),
         )
@@ -851,17 +847,32 @@ def test_on_llm_request_hides_tools_by_character_control_and_link_state():
     # 在线：按角色暴露全部（普通成员无命令执行）
     names = run(_actor(role="admin"), skills_obj=ProbeSkills(connected))
     assert names == {
-        "mc_status", "mc_character", "mc_place", "mc_actions", "mc_do", "mc_observe",
+        "mc_status", "mc_place", "mc_actions", "mc_do", "mc_observe",
         "mc_task", "mc_command_exec", "other_tool",
     }
     names = run(_actor(role="member"), skills_obj=ProbeSkills(connected))
     assert names == {
-        "mc_status", "mc_character", "mc_place", "mc_actions", "mc_do", "mc_observe",
+        "mc_status", "mc_place", "mc_actions", "mc_do", "mc_observe",
         "mc_task", "other_tool",
     }
 
     # 角色离线或链路未连接：只留状态/唤醒类工具
     names = run(_actor(role="admin"), skills_obj=ProbeSkills(disconnected))
-    assert names == {"mc_status", "mc_character", "other_tool"}
+    assert names == {"mc_status", "mc_do", "other_tool"}
     names = run(_actor(role="member"), skills_obj=ProbeSkills(connected), link_connected=False)
-    assert names == {"mc_status", "mc_character", "other_tool"}
+    assert names == {"mc_status", "mc_do", "other_tool"}
+
+
+def test_mc_do_routes_legacy_role_actions():
+    skills = FakeSkills()
+    plugin = _plugin(skills=skills)
+    event = FakeEvent()
+    out = asyncio.run(plugin.mc_do(event, action="say", params={"text": "大家好"}))
+    assert "已说：大家好" in out
+    assert ("say", "大家好") in skills.calls
+    out = asyncio.run(plugin.mc_do(event, action="stop", params={}))
+    assert "已叫停" in out
+    assert ("stop",) in skills.calls
+    out = asyncio.run(plugin.mc_do(event, action="offline", params={"reason": "休息"}))
+    assert "已主动下线休息" in out
+    assert ("go_offline", "休息", "u-alice") in skills.calls
