@@ -1865,7 +1865,12 @@ class MCAgentPlugin(Star):
         if not is_bot and player and not self._mc_chat_admitted(player):
             if self.audit is not None:
                 self.audit.write(
-                    {"kind": "mc_chat.dropped", "reason": "not_allowed", "player": player[:16]}
+                    {
+                        "kind": "mc_chat.dropped",
+                        "reason": "not_allowed",
+                        "player": player[:16],
+                        "in_window": False,
+                    }
                 )
             return
         if self.bridge is not None:
@@ -1977,6 +1982,7 @@ class MCAgentPlugin(Star):
                             "kind": "mc_chat.wake_failed",
                             "player": player[:16],
                             "message": sanitize_text(message, 120),
+                            "in_window": bool(in_window),
                         }
                     )
                 return
@@ -2088,6 +2094,11 @@ class MCAgentPlugin(Star):
         except Exception:  # noqa: BLE001
             return False
         return result.startswith("已在游戏内发言")
+
+    async def _wake_death_event(self, message: str) -> bool:
+        """角色自己死亡时把死亡作为系统事件放进 MC 公屏会话唤醒模型。"""
+
+        return await _wake_death_event(self, message)
 
     async def _wake_task_event_mc(self, task: dict[str, Any], text: str) -> bool:
         """任务做完/停下/失败时，把事件作为一条普通消息放进 MC 公屏会话唤醒模型。"""
