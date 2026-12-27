@@ -263,13 +263,13 @@
         "description": "事件队列上限",
         "type": "int",
         "default": 1000,
-        "hint": "预留背压参数。"
+        "hint": "自主回合事件入队前检查队列长度；达到上限时本次事件不入队并记审计。"
       },
       "max_inflight_requests": {
         "description": "并发请求上限",
         "type": "int",
         "default": 8,
-        "hint": "预留背压参数。"
+        "hint": "对执行后端的并发 HTTP 请求上限；超过时排队等待空位。"
       }
     }
   },
@@ -296,10 +296,10 @@
         "hint": "关闭后所有 T2 与需审批的 T1 命令直接拒绝。"
       },
       "knowledge": {
-        "description": "预留：知识库",
+        "description": "知识库（配方/缺料/经验）",
         "type": "bool",
         "default": false,
-        "hint": "阶段 5 接入；当前先以 knowledge.py 单元测试覆盖，运行开关保持关闭。"
+        "hint": "开启后提供 mc_knowledge 工具：查本地配方与缺料、记录和查询经验；配方快照从插件数据目录 knowledge.json 读取，缺失时如实返回无法确认。"
       },
       "embodiment": {
         "description": "角色控制（L1，通过本机执行后端）",
