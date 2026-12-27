@@ -232,3 +232,49 @@ def test_task_append_records_requirement_and_running_step_blocks_replan(tmp_path
     terminal = run(env.skills.task_append("叫停后追加", "t1"))
     assert "没追加成功" in terminal and "目标已结束" in terminal
     env.state.close()
+
+def test_task_append_replans_and_submits_pending_step(tmp_path):
+    from mcagent.goals import validate_plan
+
+    env = make_env(tmp_path)
+    steps, err = validate_plan(
+        [{"task": "woodcut.gather", "params": {"region": "yard"}}],
+        env.client.catalog["tasks"],
+    )
+    assert err == ""
+    goal = env.goals.create_goal(description="砍树", source="user", steps=steps).goal
+    gid = goal["goal_id"]
+    assert env.goals.get(gid)["auto_advance"] is False
+
+    out = run(env.skills.task_append("顺便留点树苗"))
+    assert "已把要求记到当前目标上" in out
+    updated = env.goals.get(gid)
+    assert updated["auto_advance"] is True
+    assert updated["steps"][0]["status"] == "running"
+    assert updated["steps"][0]["task_id"]
+    assert any(call[0] == "task_run" for call in env.client.calls)
+    assert any(r["kind"] == "goal.replanned" for r in env.audit.records)
+    env.state.close()
+
+def test_task_append_replans_and_submits_pending_step(tmp_path):
+    from mcagent.goals import validate_plan
+
+    env = make_env(tmp_path)
+    steps, err = validate_plan(
+        [{"task": "woodcut.gather", "params": {"region": "yard"}}],
+        env.client.catalog["tasks"],
+    )
+    assert err == ""
+    goal = env.goals.create_goal(description="砍树", source="user", steps=steps).goal
+    gid = goal["goal_id"]
+    assert env.goals.get(gid)["auto_advance"] is False
+
+    out = run(env.skills.task_append("顺便留点树苗"))
+    assert "已把要求记到当前目标上" in out
+    updated = env.goals.get(gid)
+    assert updated["auto_advance"] is True
+    assert updated["steps"][0]["status"] == "running"
+    assert updated["steps"][0]["task_id"]
+    assert any(call[0] == "task_run" for call in env.client.calls)
+    assert any(r["kind"] == "goal.replanned" for r in env.audit.records)
+    env.state.close()

@@ -2643,8 +2643,8 @@ class CharacterSkills:
         tail = f"；{launch}" if launch else "；当前步骤等待执行"
         return f"已恢复目标：{result.goal.get('description')}；继续第 {index + 1}/{max(1, len(steps))} 步 {title}{tail}"
 
-    async def task_append(self, text: Any, task_id: str | None = None) -> str:
-        """给当前目标追加一条要求（只追加，不中断正在执行的步骤）。"""
+    async def task_append(self, text: Any, task_id: str | None = None, *, replan: bool = True) -> str:
+        """给当前目标追加一条要求；replan 时把等待中的计划步骤重新展开提交。"""
 
         if self.goals is None:
             return "现在没有可追加的目标记录。"
@@ -2652,12 +2652,17 @@ class CharacterSkills:
         if goal is None:
             return "现在没有进行中的目标，没处追加要求。"
         try:
-            result = self.goals.append_requirement(goal["goal_id"], text)
+            result = self.goals.append_requirement(goal["goal_id"], text, replan=replan)
         except Exception:  # noqa: BLE001
             return "没追加成功：目标记录暂时不可用。"
         if not result.ok:
             return f"没追加成功：{result.message}"
-        return f"已把要求记到当前目标上：{str(text or '').strip()[:80]}"
+        out = f"已把要求记到当前目标上：{str(text or '').strip()[:80]}"
+        if getattr(result, "replanned", False):
+            launch = await self._advance_goal(goal["goal_id"])
+            if launch:
+                out += f"；{launch}"
+        return out
 
     async def task_plan(self, plan: Any, task_id: str | None = None) -> str:
         """按任务目录校验并替换当前目标的计划步骤；不合法直接拒绝并说明原因。"""

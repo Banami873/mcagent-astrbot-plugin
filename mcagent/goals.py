@@ -1,5 +1,8 @@
 """持久目标与计划：目标状态机、有序步骤、校验、排队与追加要求。
 
+追加要求后按需重新展开计划（replan）的语义对照自 Cogito 的 amend_goal
+（提交 12c227c2，MIT，Copyright (c) 2026 MagicFoxDemon）。
+
 目标与计划落盘在 ``data_dir/goals.json``（临时文件 + 原子替换），读不到或
 损坏时安全降级为空表并记审计，不阻塞主流程。同一时刻同一来源只允许一条
 进行中的目标，其余目标排队等待；步骤绑定已注册任务与语义参数，改计划必须
@@ -50,6 +53,7 @@ class GoalResult:
     message: str = ""
     queued: bool = False
     position: int = 0
+    replanned: bool = False
 
 
 def _canonical_params(params: Any) -> str:
@@ -1414,7 +1418,7 @@ class GoalManager:
             return None
         return self.stop_goal(goal["goal_id"], reason)
 
-    def append_requirement(self, goal_id: str, text: Any) -> GoalResult:
+    def append_requirement(self, goal_id: str, text: Any, *, replan: bool = True) -> GoalResult:
         if self._expire_due():
             self._save()
         goal = self._find(str(goal_id or "").strip())
@@ -1429,14 +1433,33 @@ class GoalManager:
         requirements = goal.get("requirements") if isinstance(goal.get("requirements"), list) else []
         requirements.append({"text": note, "at": now})
         goal["requirements"] = requirements[-MAX_REQUIREMENTS:]
+        replanned = False
+        if replan and goal["status"] == "active":
+            current = self._current_step(goal)
+            if (
+                isinstance(current, dict)
+                and str(current.get("status") or "") == "pending"
+                and not str(current.get("task_id") or "").strip()
+            ):
+                goal["auto_advance"] = True
+                goal["reason"] = ""
+                replanned = True
         goal["updated_at"] = now
         self._save()
         self._audit({
             "kind": "goal.requirement.appended",
             "goal_id": goal["goal_id"],
             "text": note,
+            "replan": bool(replan),
+            "replanned": replanned,
         })
-        return GoalResult(True, False, self._copy(goal), "")
+        if replanned:
+            self._audit({
+                "kind": "goal.replanned",
+                "goal_id": goal["goal_id"],
+                "step_index": int(goal.get("current_step") or 0),
+            })
+        return GoalResult(True, False, self._copy(goal), "", replanned=replanned)
 
     def resume_goal(self, goal_id: str) -> GoalResult:
         if self._expire_due():

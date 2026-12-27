@@ -18,6 +18,8 @@ from mcagent.activity import (
 )
 from mcagent.config import MC_PLATFORM_ID, load_config
 from mcagent.identity import IdentityService
+from mcagent.state import StateStore
+from mcagent.wakes import WAKE_GIVE_UP_SECONDS, WAKE_RETRY_SECONDS
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 _LOADED = {}
@@ -583,3 +585,98 @@ def test_conversation_window_audits_and_in_window_flags(monkeypatch):
         and r.get("player") == "Alice"
         for r in plugin.audit.records
     )
+
+# ------------------------------------------------------------------ 落库、重启恢复与重试
+
+
+def test_pending_wakes_persist_in_sqlite_and_resume_after_reload(tmp_path, monkeypatch):
+    main = _load_plugin_main()
+    state = StateStore(tmp_path / "mono-a.sqlite3")
+    try:
+        plugin = _make_plugin(main, monkeypatch=monkeypatch)
+        plugin.state = state
+        plugin._begin_mc_turn()
+        assert asyncio.run(plugin._wake_task_event_mc({"task_name": "woodcut.gather"}, "事件一")) is True
+        assert asyncio.run(plugin._wake_task_event_mc({"task_name": "woodcut.gather"}, "事件二")) is True
+        assert asyncio.run(plugin._wake_death_event("mono died")) is True
+        assert plugin.events == []
+        rows = state.query("SELECT * FROM wake ORDER BY id")
+        assert [r["text"] for r in rows] == ["事件一", "事件二", "你刚才死了：mono died。"]
+        assert rows[0]["session"] == "mcagent_mc:GroupMessage:node-1"
+        assert rows[0]["source"] == "task" and rows[2]["source"] == "death"
+        assert rows[0]["created_at"] > 0 and rows[0]["attempts"] == 0
+        assert len(plugin._pending_wake_events) == 3
+
+        reloaded = _make_plugin(main, monkeypatch=monkeypatch)
+        reloaded.state = state
+        reloaded._mc_turn_busy = False
+        assert reloaded.events == []
+        asyncio.run(main._flush_pending_wakes(reloaded))
+        assert len(reloaded.events) == 1, "重载后继续投递并合并成一条"
+        assert reloaded.events[0]["text"].splitlines() == ["事件一", "事件二", "你刚才死了：mono died。"]
+        assert state.query("SELECT * FROM wake") == []
+        reloaded._end_mc_turn()
+    finally:
+        state.close()
+
+
+def test_wake_publish_failure_retries_then_succeeds_without_repeating_fallback(tmp_path, monkeypatch):
+    main = _load_plugin_main()
+    state = StateStore(tmp_path / "mono-a.sqlite3")
+    try:
+        plugin = _make_plugin(main, monkeypatch=monkeypatch, publish_result=False)
+        plugin.state = state
+
+        async def scenario():
+            plugin._begin_mc_turn()
+            await plugin._wake_task_event_mc(
+                {"task_name": "woodcut.gather", "status": "completed"}, "你刚才做的砍树做完了。"
+            )
+            plugin._mc_turn_busy = False
+            await main._flush_pending_wakes(plugin)
+            rows = state.query("SELECT * FROM wake")
+            assert len(rows) == 1 and rows[0]["attempts"] == 1
+            assert rows[0]["retry_at"] > main.time.time() - 1
+            assert plugin.skills.said == ["砍树做完了"]
+            assert main._has_pending_wakes(plugin) is True
+
+            # 未到重试间隔不重发
+            attempts_seen = len(plugin.events)
+            await main._flush_pending_wakes(plugin)
+            assert len(plugin.events) == attempts_seen
+            # 到点后重试成功，不再重复回退
+            with state.transaction() as conn:
+                conn.execute("UPDATE wake SET retry_at = 0")
+            plugin.publish_state["publish_ok"] = True
+            await main._flush_pending_wakes(plugin)
+            assert len(plugin.events) == attempts_seen + 1
+            assert state.query("SELECT * FROM wake") == []
+            assert plugin.skills.said == ["砍树做完了"]
+
+        asyncio.run(scenario())
+    finally:
+        state.close()
+
+
+def test_wake_undeliverable_for_a_day_is_dropped_and_audited(tmp_path, monkeypatch):
+    main = _load_plugin_main()
+    state = StateStore(tmp_path / "mono-a.sqlite3")
+    try:
+        plugin = _make_plugin(main, monkeypatch=monkeypatch, publish_result=False)
+        plugin.state = state
+        old = main.time.time() - WAKE_GIVE_UP_SECONDS - 5
+        main._enqueue_pending_wake(
+            plugin,
+            {"source": "task", "text": "过期的唤醒", "created_at": old, "retry_at": 0},
+        )
+        assert len(state.query("SELECT * FROM wake")) == 1
+        asyncio.run(main._flush_pending_wakes(plugin))
+        assert state.query("SELECT * FROM wake") == []
+        assert plugin.events == []
+        assert any(
+            r.get("kind") == "mc_chat.wake_dropped"
+            and r.get("reason") == "undeliverable_for_a_day"
+            for r in plugin.audit.records
+        )
+    finally:
+        state.close()
