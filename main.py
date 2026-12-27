@@ -1,5 +1,9 @@
 """AstrBot plugin entry for MC Agent.
 
+唤醒队列落库与重试、工具按场景隐藏参考并改写自 Cogito 插件
+（https://github.com/Kitsunegami-HI/astrbot_plugin_cogito，提交 12c227c24270b98f2918f9151843e3ac57bf75d0，
+MIT，Copyright (c) 2026 MagicFoxDemon）；只借鉴语义，不引入其 Link 协议、客户端模组与游戏实例绑定。
+
 Responsibilities:
   * run the WebSocket link server that the Fabric mod connects to;
   * hard-intercept messages from ``adapters.ops`` before they can reach the LLM
@@ -108,6 +112,7 @@ from .mcagent.queries import (
     format_status_for_llm,
 )
 from .mcagent.state import StateStore
+from .mcagent.wakes import WAKE_GIVE_UP_SECONDS, WAKE_RETRY_SECONDS, WakeStore
 from .mcagent.link.outbound import OutboundLink
 from .mcagent.link.server import (
     LinkNotConnected,
@@ -356,12 +361,16 @@ def _audit_wake(
     merged: bool = False,
     task: dict[str, Any] | None = None,
     reason: str = "",
+    kind: str = "",
+    attempts: int | None = None,
 ) -> None:
     audit = getattr(plugin, "audit", None)
     if audit is None:
         return
+    if not kind:
+        kind = "mc_chat.death_wake" if source == "death" else "mc_chat.event_wake"
     record: dict[str, Any] = {
-        "kind": "mc_chat.death_wake" if source == "death" else "mc_chat.event_wake",
+        "kind": kind,
         "source": source,
         "published": bool(published),
         "queued": bool(queued),
@@ -372,6 +381,8 @@ def _audit_wake(
         record["status"] = str(task.get("status") or "")
     if reason:
         record["reason"] = reason
+    if attempts is not None:
+        record["attempts"] = int(attempts)
     try:
         audit.write(record)
     except Exception:  # noqa: BLE001
@@ -418,6 +429,39 @@ async def _publish_mc_wake_event(plugin: Any, text: str) -> bool:
     return published
 
 
+def _wake_session(plugin: Any) -> str:
+    """待发唤醒所属的 MC 公屏会话标识（只记录会话，不绑定游戏实例）。"""
+
+    session = getattr(getattr(plugin, "link", None), "session", None)
+    node_id = str(getattr(session, "node_id", "") or "").strip()
+    sid = mc_platform.session_id_for_server(node_id) if node_id else ""
+    if not sid:
+        return MC_PLATFORM_ID
+    return f"{MC_PLATFORM_ID}:{MessageType.GROUP_MESSAGE.value}:{sid}"
+
+
+def _wake_store(plugin: Any) -> WakeStore | None:
+    store = getattr(plugin, "_wake_store", None)
+    if isinstance(store, WakeStore):
+        return store
+    state = getattr(plugin, "state", None)
+    if state is None or not hasattr(state, "query") or not hasattr(state, "transaction"):
+        return None
+    try:
+        store = WakeStore(state)
+        plugin._wake_store = store
+    except Exception:  # noqa: BLE001
+        return None
+    return store
+
+
+def _sync_wake_mirror(plugin: Any, items: list[dict[str, Any]]) -> None:
+    try:
+        plugin._pending_wake_events = list(items)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _pending_wake_queue(plugin: Any) -> list[dict[str, Any]]:
     queue = getattr(plugin, "_pending_wake_events", None)
     if not isinstance(queue, list):
@@ -429,11 +473,163 @@ def _pending_wake_queue(plugin: Any) -> list[dict[str, Any]]:
     return queue
 
 
+def _normalize_wake_record(plugin: Any, record: dict[str, Any]) -> dict[str, Any]:
+    item = dict(record or {})
+    item.setdefault("session", _wake_session(plugin))
+    item.setdefault("source", "task")
+    item.setdefault("text", "")
+    item.setdefault("fallback", "")
+    item.setdefault("task", None)
+    item.setdefault("created_at", time.time())
+    item.setdefault("attempts", 0)
+    item.setdefault("retry_at", 0.0)
+    item.setdefault("last_error", "")
+    return item
+
+
+def _load_pending_wakes(plugin: Any) -> list[dict[str, Any]]:
+    store = _wake_store(plugin)
+    if store is not None:
+        try:
+            items = store.pending()
+        except Exception:  # noqa: BLE001
+            items = list(_pending_wake_queue(plugin))
+        else:
+            _sync_wake_mirror(plugin, items)
+        return list(items)
+    return list(_pending_wake_queue(plugin))
+
+
+def _has_pending_wakes(plugin: Any) -> bool:
+    store = _wake_store(plugin)
+    if store is not None:
+        try:
+            return bool(store.pending())
+        except Exception:  # noqa: BLE001
+            return bool(_pending_wake_queue(plugin))
+    return bool(_pending_wake_queue(plugin))
+
+
 def _enqueue_pending_wake(plugin: Any, record: dict[str, Any]) -> None:
+    item = _normalize_wake_record(plugin, record)
+    store = _wake_store(plugin)
+    if store is not None:
+        try:
+            store.add(item, limit=PENDING_WAKE_LIMIT)
+            _sync_wake_mirror(plugin, store.pending())
+            return
+        except Exception:  # noqa: BLE001
+            logger.exception("[mcagent] 待发唤醒写入状态库失败，退回内存队列")
     queue = _pending_wake_queue(plugin)
-    queue.append(record)
+    queue.append(item)
     while len(queue) > PENDING_WAKE_LIMIT:
         queue.pop(0)
+
+
+def _remove_wake_batch(plugin: Any, batch: list[dict[str, Any]]) -> None:
+    """发送前先把批次从待发视图取出，发送期间新到的唤醒不会被合并进去。"""
+
+    store = _wake_store(plugin)
+    if store is not None:
+        batch_ids = {int(r["id"]) for r in batch if isinstance(r.get("id"), int)}
+        try:
+            remaining = [r for r in store.pending() if int(r.get("id", 0)) not in batch_ids]
+        except Exception:  # noqa: BLE001
+            remaining = []
+        _sync_wake_mirror(plugin, remaining)
+        return
+    queue = _pending_wake_queue(plugin)
+    drop_ids = {id(r) for r in batch}
+    queue[:] = [r for r in queue if id(r) not in drop_ids]
+
+
+def _drop_wakes(plugin: Any, batch: list[dict[str, Any]]) -> None:
+    store = _wake_store(plugin)
+    if store is not None:
+        ids = [int(r["id"]) for r in batch if isinstance(r.get("id"), int)]
+        try:
+            store.drop(ids)
+            _sync_wake_mirror(plugin, store.pending())
+        except Exception:  # noqa: BLE001
+            logger.exception("[mcagent] 删除已送达唤醒失败")
+        return
+    queue = _pending_wake_queue(plugin)
+    drop_ids = {id(r) for r in batch}
+    queue[:] = [r for r in queue if id(r) not in drop_ids]
+
+
+def _audit_wake_dropped(plugin: Any, item: dict[str, Any], *, reason: str, attempts: int) -> None:
+    _audit_wake(
+        plugin,
+        source=str(item.get("source") or "task"),
+        published=False,
+        task=item.get("task") if isinstance(item.get("task"), dict) else None,
+        reason=reason,
+        kind="mc_chat.wake_dropped",
+        attempts=attempts,
+    )
+
+
+def _expire_pending_wakes(plugin: Any, now: float | None = None) -> int:
+    """丢弃超过一天仍无法投递的唤醒并记审计；返回丢弃条数。"""
+
+    stamp = time.time() if now is None else float(now)
+    items = _load_pending_wakes(plugin)
+    expired = [
+        item
+        for item in items
+        if stamp - float(item.get("created_at") or stamp) >= WAKE_GIVE_UP_SECONDS
+    ]
+    if not expired:
+        return 0
+    for item in expired:
+        _audit_wake_dropped(
+            plugin,
+            item,
+            reason="undeliverable_for_a_day",
+            attempts=int(item.get("attempts") or 0) + 1,
+        )
+    _drop_wakes(plugin, expired)
+    return len(expired)
+
+
+def _mark_wake_failure(plugin: Any, batch: list[dict[str, Any]], *, now: float, reason: str) -> None:
+    expired = [
+        item
+        for item in batch
+        if now - float(item.get("created_at") or now) >= WAKE_GIVE_UP_SECONDS
+    ]
+    retry: list[dict[str, Any]] = []
+    for item in batch:
+        if item not in expired:
+            retry.append(item)
+    if expired:
+        for item in expired:
+            _audit_wake_dropped(
+                plugin,
+                item,
+                reason="undeliverable_for_a_day",
+                attempts=int(item.get("attempts") or 0) + 1,
+            )
+        _drop_wakes(plugin, expired)
+    if not retry:
+        return
+    retry_at = now + WAKE_RETRY_SECONDS
+    store = _wake_store(plugin)
+    if store is not None:
+        ids = [int(r["id"]) for r in retry if isinstance(r.get("id"), int)]
+        try:
+            store.fail(ids, retry_at=retry_at, error=reason)
+            _sync_wake_mirror(plugin, store.pending())
+        except Exception:  # noqa: BLE001
+            logger.exception("[mcagent] 记录唤醒重试失败")
+        return
+    queue = _pending_wake_queue(plugin)
+    for item in retry:
+        item["attempts"] = int(item.get("attempts") or 0) + 1
+        item["retry_at"] = retry_at
+        item["last_error"] = str(reason or "")[:200]
+        queue.append(item)
 
 
 async def _deliver_task_fallback(plugin: Any, text: str) -> bool:
@@ -462,14 +658,14 @@ async def _deliver_task_fallback(plugin: Any, text: str) -> bool:
         return False
 
 
-async def _publish_merged_wake(plugin: Any, batch: list[dict[str, Any]]) -> bool:
+async def _publish_merged_wake(plugin: Any, batch: list[dict[str, Any]]) -> tuple[bool, str]:
     lines = [
         str(item.get("text") or "").strip()
         for item in batch
         if isinstance(item, dict) and str(item.get("text") or "").strip()
     ]
     if not lines:
-        return False
+        return True, ""
     merged_text = "\n".join(lines)
     reason = await _mc_wake_unavailable_reason(plugin)
     published = False
@@ -486,11 +682,13 @@ async def _publish_merged_wake(plugin: Any, batch: list[dict[str, Any]]) -> bool
                 merged=True,
                 task=item.get("task"),
             )
-        return True
+        return True, ""
     failure_reason = reason or "publish_failed"
     for item in batch:
         if not isinstance(item, dict):
             continue
+        if int(item.get("attempts") or 0) > 0:
+            continue  # 首次失败已回退并记审计，重试失败不再重复回退
         source = str(item.get("source") or "task")
         if source == "task":
             task = item.get("task") if isinstance(item.get("task"), dict) else {}
@@ -515,7 +713,7 @@ async def _publish_merged_wake(plugin: Any, batch: list[dict[str, Any]]) -> bool
                 merged=True,
                 reason=failure_reason,
             )
-    return False
+    return False, failure_reason
 
 
 async def _flush_pending_wakes(plugin: Any) -> None:
@@ -527,12 +725,31 @@ async def _flush_pending_wakes(plugin: Any) -> None:
         pass
     try:
         while True:
-            queue = _pending_wake_queue(plugin)
-            if not queue or _turn_active(plugin):
+            if _turn_active(plugin):
                 return
-            batch = list(queue)
-            queue.clear()
-            await _publish_merged_wake(plugin, batch)
+            _expire_pending_wakes(plugin)
+            items = _load_pending_wakes(plugin)
+            if not items:
+                return
+            now = time.time()
+            by_session: dict[str, list[dict[str, Any]]] = {}
+            for item in items:
+                by_session.setdefault(str(item.get("session") or ""), []).append(item)
+            progressed = False
+            for group in by_session.values():
+                due = [r for r in group if float(r.get("retry_at") or 0.0) <= now]
+                if not due:
+                    continue
+                _remove_wake_batch(plugin, due)
+                ok, reason = await _publish_merged_wake(plugin, due)
+                if ok:
+                    _drop_wakes(plugin, due)
+                else:
+                    _mark_wake_failure(plugin, due, now=time.time(), reason=reason)
+                progressed = True
+                break
+            if not progressed:
+                return
     finally:
         try:
             plugin._wake_flush_running = False
@@ -543,7 +760,18 @@ async def _flush_pending_wakes(plugin: Any) -> None:
 def _maybe_schedule_wake_flush(plugin: Any) -> None:
     if getattr(plugin, "_wake_flush_running", False):
         return
-    if not _pending_wake_queue(plugin):
+    if not _has_pending_wakes(plugin):
+        return
+    link = getattr(plugin, "link", None)
+    if link is not None:
+        try:
+            if not link.is_connected():
+                return
+        except Exception:  # noqa: BLE001
+            return
+    items = _load_pending_wakes(plugin)
+    now = time.time()
+    if not any(float(item.get("retry_at") or 0.0) <= now for item in items):
         return
     task = getattr(plugin, "_wake_flush_task", None)
     if task is not None and not task.done():
@@ -583,6 +811,15 @@ async def _wake_death_event(plugin: Any, message: str) -> bool:
     published = await _publish_mc_wake_event(plugin, text)
     if not published:
         _activity_of(plugin).add(text)
+        _enqueue_pending_wake(
+            plugin,
+            {
+                **record,
+                "attempts": 1,
+                "retry_at": time.time() + WAKE_RETRY_SECONDS,
+                "last_error": "publish_failed",
+            },
+        )
     _audit_wake(
         plugin,
         source="death",
@@ -771,6 +1008,9 @@ _ALL_TOOL_NAMES = (
     _FOCUS_END_TOOL_NAME,
 )
 _CHARACTER_TOOL_NAMES = ("mc_character", "mc_place", *_META_TOOL_NAMES)
+# 角色控制未启用时只保留只读查询；角色离线或链路未连接时只保留状态/唤醒类工具。
+_READONLY_TOOL_NAMES = ("mc_status",)
+_STATUS_WAKE_TOOL_NAMES = ("mc_status", "mc_character")
 
 
 def _parse_tool_args(raw: Any, label: str = "args") -> tuple[dict[str, Any], str]:
@@ -967,6 +1207,29 @@ def _focus_json(ok: bool, error: str = "", message: str = "", **extra: Any) -> s
     return json.dumps(payload, ensure_ascii=False)
 
 
+async def _probe_character_for_tools(skills: Any) -> tuple[dict[str, Any] | None, bool]:
+    """短超时探测角色是否在线；没有 probe_status 的轻量替身返回未探测。"""
+
+    probe = getattr(skills, "probe_status", None) if skills is not None else None
+    if not callable(probe):
+        return None, False
+    try:
+        status = await asyncio.wait_for(probe(timeout=0.8), timeout=1.0)
+    except Exception:  # noqa: BLE001
+        return None, True
+    return (status if isinstance(status, dict) else None), True
+
+
+def _link_connected_for_tools(plugin: Any) -> bool:
+    link = getattr(plugin, "link", None)
+    if link is None:
+        return True
+    try:
+        return bool(link.is_connected())
+    except Exception:  # noqa: BLE001
+        return False
+
+
 @register(
     PLUGIN_NAME,
     "MorningStarBNN",
@@ -1019,6 +1282,7 @@ class MCAgentPlugin(Star):
         self._activity_link_session: Any = None
         self._activity_link_seen_gaps = 0
         self._pending_wake_events: list[dict[str, Any]] = []
+        self._wake_store: WakeStore | None = None
         self._wake_flush_running = False
         self._focus_acted_turn = False
         self._focus_tell_last: dict[str, float] = {}
@@ -1078,6 +1342,7 @@ class MCAgentPlugin(Star):
             cfg.features.approval = False
         if self.state is not None:
             self.tasks = TaskManager(self.state, stop_hook=self._stop_character)
+            self._wake_store = WakeStore(self.state)
         try:
             self.goals = GoalManager(data_dir / "goals.json", audit=self.audit)
         except Exception as exc:  # noqa: BLE001
@@ -1297,6 +1562,7 @@ class MCAgentPlugin(Star):
             logger.error(f"[mcagent] {self.broken}")
             return
         self._spawn(self._maintenance_loop())
+        _maybe_schedule_wake_flush(self)
 
     async def terminate(self) -> None:
         now = time.monotonic()
@@ -1325,6 +1591,8 @@ class MCAgentPlugin(Star):
                 _mc_chat_window_expire(self)
                 self._check_mc_chat_platform()
                 await self._poll_task_notifications()
+                _expire_pending_wakes(self)
+                _maybe_schedule_wake_flush(self)
                 self._maybe_spawn_autonomy()
             except asyncio.CancelledError:
                 raise
@@ -2615,6 +2883,16 @@ class MCAgentPlugin(Star):
             )
             return True
         published = await _publish_mc_wake_event(self, event_text)
+        if not published:
+            _enqueue_pending_wake(
+                self,
+                {
+                    **record,
+                    "attempts": 1,
+                    "retry_at": time.time() + WAKE_RETRY_SECONDS,
+                    "last_error": "publish_failed",
+                },
+            )
         _audit_wake(
             self,
             source="task",
@@ -3135,15 +3413,23 @@ class MCAgentPlugin(Star):
             if is_mc_chat:
                 _note_link_gap_activity(self)
                 activity_text = _activity_of(self).render(drain=True)
+            tools_on = bool(getattr(self.cfg.features, "tools", False))
+            character_status: dict[str, Any] | None = None
+            character_probed = False
+            if not autonomy_turn and self.skills is not None and tools_on:
+                character_status, character_probed = await _probe_character_for_tools(self.skills)
             if not autonomy_turn:
-                tools_on = bool(getattr(self.cfg.features, "tools", False))
                 if (self.skills is not None and tools_on) or activity_text:
+                    snapshot_kwargs: dict[str, Any] = {}
+                    if self.skills is not None and tools_on and character_probed:
+                        snapshot_kwargs = {"status": character_status, "status_loaded": True}
                     snapshot = await collect_snapshot(
                         skills=self.skills if tools_on else None,
                         tasks=getattr(self, "tasks", None) if tools_on else None,
                         goals=getattr(self, "goals", None) if tools_on else None,
                         activity=activity_text,
                         config=self.cfg,
+                        **snapshot_kwargs,
                     )
             note = build_llm_context(
                 is_private=bool(event.is_private_chat()),
@@ -3224,15 +3510,28 @@ class MCAgentPlugin(Star):
                             continue
                         func_tool.remove_tool(name)
                 else:
+                    keep = set(_ALL_TOOL_NAMES)
                     if self.skills is None:
-                        for name in _CHARACTER_TOOL_NAMES:
-                            func_tool.remove_tool(name)
+                        keep &= set(_READONLY_TOOL_NAMES)
+                    else:
+                        online = _link_connected_for_tools(self) and (
+                            not character_probed
+                            or (
+                                isinstance(character_status, dict)
+                                and connection_state(character_status) == "connected"
+                            )
+                        )
+                        if not online:
+                            keep &= set(_STATUS_WAKE_TOOL_NAMES)
                     if actor.role != "admin":
-                        func_tool.remove_tool("mc_command_exec")
+                        keep.discard("mc_command_exec")
                     if not focus_turn:
-                        func_tool.remove_tool(_TELL_TOOL_NAME)
+                        keep.discard(_TELL_TOOL_NAME)
                     if not focus_kind:
-                        func_tool.remove_tool(_FOCUS_END_TOOL_NAME)
+                        keep.discard(_FOCUS_END_TOOL_NAME)
+                    for name in _ALL_TOOL_NAMES:
+                        if name not in keep:
+                            func_tool.remove_tool(name)
             if self.conversation is not None:
                 if adapter_id == MC_PLATFORM_ID:
                     policy = self.conversation.recall_for(KIND_MC_PUBLIC)
@@ -3923,12 +4222,14 @@ class MCAgentPlugin(Star):
         plan: Any = None,
         template: str = "",
         params: Any = None,
+        replan: bool = True,
     ) -> str:
         """查看、叫停、追加要求、改计划、启动组合模板或恢复暂停目标（由 mc_do 发起；也可查看基本动作的运行状态）。
 
         status 会显示状态、原因、结果摘要，以及当前目标、计划进度、补做记录与卡点；缺料、缺工具或停下时会带备货报价；返回里不含任务号。
         cancel 叫停当前正在做的事（不填 task_id 时优先叫停用户交代的事），关联目标一并停下。
-        append 给当前目标追加一条要求（text 必填，只记录不打断当前步骤）。
+        append 给当前目标追加一条要求（text 必填，不打断正在执行的步骤；replan 默认 true，
+        当前步骤还没开始时会按新要求重新展开并提交计划；已暂停的目标不会自动恢复）。
         plan 修改当前目标的计划步骤（plan 传步骤 JSON 数组，每步 {"task":"已注册任务名","params":{...}}，
         只允许任务目录里的任务和语义参数；不合法会被拒绝并说明原因；当前步骤执行中需先叫停）。
         template 启动管理员预定义组合模板（template 填模板名，params 传模板参数对象，如 {"region":"yard"}）；
@@ -3942,6 +4243,7 @@ class MCAgentPlugin(Star):
             plan(object): action=plan 时的步骤 JSON 数组，如 [{"task":"woodcut.gather","params":{"count":2}}]
             template(string): action=template 时的模板名（先用 mc_actions(category=tasks) 查看可用模板）
             params(object): action=template 时的模板参数对象，如 {"region":"yard"}
+            replan(boolean): action=append 时是否重新展开等待中的计划，默认 true
         """
         actor, err = self._authorize_tool(event)
         if actor is None:
@@ -3962,7 +4264,10 @@ class MCAgentPlugin(Star):
                 note, err = _tool_str_arg({"text": text}, "text", required=True)
                 if err:
                     return err
-                return _clean(await self.skills.task_append(note, tid or None))
+                replan_flag, err = _tool_bool_arg({"replan": replan}, "replan", default=True)
+                if err:
+                    return err
+                return _clean(await self.skills.task_append(note, tid or None, replan=replan_flag))
             if act == "plan":
                 steps = plan
                 if steps is None:

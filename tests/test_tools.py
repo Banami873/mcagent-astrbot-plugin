@@ -174,7 +174,7 @@ class FakeSkills:
         self.calls.append(("task_status", task_id))
         return "任务状态：running"
 
-    async def task_append(self, text, task_id=None):
+    async def task_append(self, text, task_id=None, *, replan=True):
         self.calls.append(("task_append", text, task_id))
         return f"已追加要求：{text}"
 
@@ -311,7 +311,7 @@ def test_core_tools_are_registered_with_compact_schemas():
     assert observe_props["block"]["type"] == "string"
 
     task_props = llm_tools.get_func("mc_task").parameters["properties"]
-    assert set(task_props) == {"action", "task_id", "text", "plan", "template", "params"}
+    assert set(task_props) == {"action", "task_id", "text", "plan", "template", "params", "replan"}
     assert task_props["action"]["type"] == "string"
     assert task_props["task_id"]["type"] == "string"
     assert task_props["text"]["type"] == "string"
@@ -817,3 +817,51 @@ def test_meta_tools_require_enabled_tools_and_character_control():
     for call in calls:
         assert call(_plugin(skills=None)) == "角色控制未启用"
         assert call(_plugin(skills=FakeSkills(), tools_enabled=False)) == "MC Agent 工具已关闭"
+
+def test_on_llm_request_hides_tools_by_character_control_and_link_state():
+    event = FakeEvent()
+
+    class ProbeSkills(FakeSkills):
+        def __init__(self, status):
+            super().__init__()
+            self._status = status
+
+        async def probe_status(self, timeout=1.0):
+            return self._status
+
+    connected = {"state": "connected", "connected": True}
+    disconnected = {"state": "disconnected", "connected": False}
+
+    def run(actor, *, skills_obj, link_connected=True):
+        plugin = _plugin(actor=actor, skills=skills_obj, connected=link_connected)
+        req = SimpleNamespace(
+            system_prompt="BASE",
+            func_tool=_toolset(
+                "mc_status", "mc_character", "mc_place", "mc_actions", "mc_do",
+                "mc_observe", "mc_task", "mc_command_exec", "other_tool",
+            ),
+        )
+        asyncio.run(plugin.on_llm_request(event, req))
+        return {t.name for t in req.func_tool.tools}
+
+    # 角色控制未启用：只留只读查询，管理员也不再看到命令执行
+    names = run(_actor(role="admin"), skills_obj=None)
+    assert names == {"mc_status", "other_tool"}
+
+    # 在线：按角色暴露全部（普通成员无命令执行）
+    names = run(_actor(role="admin"), skills_obj=ProbeSkills(connected))
+    assert names == {
+        "mc_status", "mc_character", "mc_place", "mc_actions", "mc_do", "mc_observe",
+        "mc_task", "mc_command_exec", "other_tool",
+    }
+    names = run(_actor(role="member"), skills_obj=ProbeSkills(connected))
+    assert names == {
+        "mc_status", "mc_character", "mc_place", "mc_actions", "mc_do", "mc_observe",
+        "mc_task", "other_tool",
+    }
+
+    # 角色离线或链路未连接：只留状态/唤醒类工具
+    names = run(_actor(role="admin"), skills_obj=ProbeSkills(disconnected))
+    assert names == {"mc_status", "mc_character", "other_tool"}
+    names = run(_actor(role="member"), skills_obj=ProbeSkills(connected), link_connected=False)
+    assert names == {"mc_status", "mc_character", "other_tool"}

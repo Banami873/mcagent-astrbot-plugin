@@ -201,3 +201,43 @@ def test_deadline_expires_goal_and_promotes_next(tmp_path):
     assert mgr.get(first.goal["goal_id"])["reason"] == "超出时限"
     assert mgr.active_goal("user")["goal_id"] == second.goal["goal_id"]
     assert any(r["kind"] == "goal.expired" for r in audit.records)
+
+def test_append_requirement_replans_pending_step_and_can_be_disabled(tmp_path):
+    mgr, audit = make(tmp_path)
+    steps, _ = validate_plan([{"task": "woodcut.gather", "params": {}}], CATALOG)
+    goal = mgr.create_goal(description="砍树", source="user", steps=steps).goal
+    gid = goal["goal_id"]
+    assert goal["auto_advance"] is False
+
+    appended = mgr.append_requirement(gid, "顺便留点树苗")
+    assert appended.ok and appended.replanned is True
+    updated = mgr.get(gid)
+    assert updated["auto_advance"] is True
+    assert updated["requirements"][-1]["text"] == "顺便留点树苗"
+    assert any(r["kind"] == "goal.replanned" for r in audit.records)
+
+    other = mgr.create_goal(description="再砍一次", source="autonomous", steps=steps).goal
+    disabled = mgr.append_requirement(other["goal_id"], "只记录", replan=False)
+    assert disabled.ok and disabled.replanned is False
+    assert mgr.get(other["goal_id"])["auto_advance"] is False
+    assert mgr.get(other["goal_id"])["requirements"][-1]["text"] == "只记录"
+
+def test_append_requirement_replans_pending_step_and_can_be_disabled(tmp_path):
+    mgr, audit = make(tmp_path)
+    steps, _ = validate_plan([{"task": "woodcut.gather", "params": {}}], CATALOG)
+    goal = mgr.create_goal(description="砍树", source="user", steps=steps).goal
+    gid = goal["goal_id"]
+    assert goal["auto_advance"] is False
+
+    appended = mgr.append_requirement(gid, "顺便留点树苗")
+    assert appended.ok and appended.replanned is True
+    updated = mgr.get(gid)
+    assert updated["auto_advance"] is True
+    assert updated["requirements"][-1]["text"] == "顺便留点树苗"
+    assert any(r["kind"] == "goal.replanned" for r in audit.records)
+
+    other = mgr.create_goal(description="再砍一次", source="autonomous", steps=steps).goal
+    disabled = mgr.append_requirement(other["goal_id"], "只记录", replan=False)
+    assert disabled.ok and disabled.replanned is False
+    assert mgr.get(other["goal_id"])["auto_advance"] is False
+    assert mgr.get(other["goal_id"])["requirements"][-1]["text"] == "只记录"

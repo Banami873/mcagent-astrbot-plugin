@@ -13,6 +13,7 @@ EXPECTED_TABLES = {
     "snapshot",
     "experience",
     "task",
+    "wake",
 }
 
 

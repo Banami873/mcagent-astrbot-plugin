@@ -2,6 +2,8 @@
 
 Business modules own their own record rules; this module only owns storage
 plumbing for ``mono-a.sqlite3``.
+
+wake 表迁移语义参考 Cogito link.py 的 Store.wakes（提交 12c227c2，MIT，Copyright (c) 2026 MagicFoxDemon）。
 """
 
 from __future__ import annotations
@@ -13,7 +15,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 
 _MIGRATIONS: dict[int, list[str]] = {
     1: [
@@ -185,6 +187,23 @@ _MIGRATIONS: dict[int, list[str]] = {
         "ALTER TABLE task ADD COLUMN origin_ref TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE task ADD COLUMN notified INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE task ADD COLUMN notify_detail TEXT NOT NULL DEFAULT ''",
+    ],
+    9: [
+        """
+        CREATE TABLE IF NOT EXISTS wake (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session TEXT NOT NULL,
+            source TEXT NOT NULL,
+            text TEXT NOT NULL,
+            fallback TEXT NOT NULL DEFAULT '',
+            task TEXT NOT NULL DEFAULT '',
+            created_at REAL NOT NULL,
+            attempts INTEGER NOT NULL DEFAULT 0,
+            retry_at REAL NOT NULL DEFAULT 0,
+            last_error TEXT NOT NULL DEFAULT ''
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_wake_session ON wake(session, id)",
     ],
 }
 
