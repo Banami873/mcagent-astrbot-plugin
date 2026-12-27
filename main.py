@@ -134,6 +134,7 @@ MC_TURN_SETTLE_SECONDS = 5.0
 PLATFORM_LOAD_GRACE_SECONDS = 120.0
 # 会话正忙时排队的唤醒事件上限；空闲后合并成一条发出。
 PENDING_WAKE_LIMIT = 8
+GAP_HINT_TEXT = "和服务器之间的连接中断过，期间发生的事可能没看到"
 
 # The custom filter runs in the waking stage, before the plugin instance is
 # guaranteed to be reachable from the filter, so the active ops adapter ids live
@@ -217,6 +218,100 @@ def _activity_of(plugin: Any) -> ActivityLog:
         except Exception:  # noqa: BLE001
             pass
     return log
+
+
+def _note_link_gap_activity(plugin: Any) -> None:
+    """Record one gap hint when the link reconnected or the event sequence jumped."""
+
+    link = getattr(plugin, "link", None)
+    session = getattr(link, "session", None) if link is not None else None
+    if session is None:
+        return
+    try:
+        gaps = int(getattr(session, "event_gaps", 0) or 0)
+    except (TypeError, ValueError):
+        gaps = 0
+    prev = getattr(plugin, "_activity_link_session", None)
+    if prev is not session:
+        reconnected = prev is not None
+        try:
+            plugin._activity_link_session = session
+            plugin._activity_link_seen_gaps = gaps if reconnected else 0
+        except Exception:  # noqa: BLE001
+            pass
+        if reconnected:
+            _activity_of(plugin).add(GAP_HINT_TEXT)
+            return
+        if gaps <= 0:
+            return
+        _activity_of(plugin).add(GAP_HINT_TEXT)
+        try:
+            plugin._activity_link_seen_gaps = gaps
+        except Exception:  # noqa: BLE001
+            pass
+        return
+    try:
+        seen = int(getattr(plugin, "_activity_link_seen_gaps", 0) or 0)
+    except (TypeError, ValueError):
+        seen = 0
+    if gaps > seen:
+        _activity_of(plugin).add(GAP_HINT_TEXT)
+        try:
+            plugin._activity_link_seen_gaps = gaps
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _mc_chat_window_audit(
+    plugin: Any, action: str, player: str, reason: str, remaining: float
+) -> None:
+    audit = getattr(plugin, "audit", None)
+    if audit is None:
+        return
+    try:
+        audit.write(
+            {
+                "kind": "mc_chat.window",
+                "action": action,
+                "reason": reason,
+                "player": str(player or "")[:16],
+                "remaining": round(max(0.0, float(remaining)), 1),
+            }
+        )
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _mc_chat_window_close(plugin: Any, reason: str, now: float) -> None:
+    player = str(getattr(plugin, "_mc_chat_window_player", "") or "")
+    if not player:
+        return
+    try:
+        until = float(getattr(plugin, "_mc_chat_window_until", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        until = 0.0
+    remaining = max(0.0, until - now)
+    try:
+        plugin._mc_chat_window_player = ""
+        plugin._mc_chat_window_until = 0.0
+    except Exception:  # noqa: BLE001
+        pass
+    _mc_chat_window_audit(plugin, "close", player, reason, remaining)
+
+
+def _mc_chat_window_expire(plugin: Any, now: float | None = None) -> bool:
+    now = time.monotonic() if now is None else float(now)
+    player = str(getattr(plugin, "_mc_chat_window_player", "") or "")
+    if not player:
+        return False
+    try:
+        until = float(getattr(plugin, "_mc_chat_window_until", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        return False
+    if until <= 0 or now < until:
+        return False
+    _mc_chat_window_close(plugin, "timeout", now)
+    return True
 
 
 def _turn_active(plugin: Any) -> bool:
@@ -788,6 +883,8 @@ class MCAgentPlugin(Star):
         self._mc_chat_window_player = ""
         self._mc_chat_window_until = 0.0
         self._activity = ActivityLog()
+        self._activity_link_session: Any = None
+        self._activity_link_seen_gaps = 0
         self._pending_wake_events: list[dict[str, Any]] = []
         self._wake_flush_running = False
         self._wake_flush_task: asyncio.Task | None = None
@@ -1057,6 +1154,11 @@ class MCAgentPlugin(Star):
         self._spawn(self._maintenance_loop())
 
     async def terminate(self) -> None:
+        now = time.monotonic()
+        if not _mc_chat_window_expire(self, now) and str(
+            getattr(self, "_mc_chat_window_player", "") or ""
+        ):
+            _mc_chat_window_close(self, "reload", now)
         for task in list(self._tasks):
             task.cancel()
         self._tasks.clear()
@@ -1075,6 +1177,7 @@ class MCAgentPlugin(Star):
                 if self.approval is not None:
                     self.approval.expire_stale()
                 await self._sync_online_state()
+                _mc_chat_window_expire(self)
                 self._check_mc_chat_platform()
                 await self._poll_task_notifications()
                 self._maybe_spawn_autonomy()
@@ -1414,6 +1517,7 @@ class MCAgentPlugin(Star):
 
         if self._mc_turn_active():
             return
+        _note_link_gap_activity(self)
         inputs.recent_activity = _activity_of(self).render(drain=True)
 
         async def decide(context: str) -> ModelReply:
@@ -1547,6 +1651,7 @@ class MCAgentPlugin(Star):
                 self.identity.mark_online_unknown()
             self._mc_connected = False
             return
+        _note_link_gap_activity(self)
         if self._mc_connected:
             return
         try:
@@ -1655,6 +1760,7 @@ class MCAgentPlugin(Star):
     async def _on_mc_event(self, event: str, data: dict) -> None:
         if self.cfg is None:
             return
+        _note_link_gap_activity(self)
         if event == "chat":
             await self._handle_mc_chat(data)
             return
@@ -1664,7 +1770,6 @@ class MCAgentPlugin(Star):
             elif event == "player.leave":
                 player_name = str(data.get("player_name", ""))
                 self.identity.on_player_leave(player_name)
-                self._mc_chat_window_on_leave(player_name)
             elif event == "identity.bind":
                 mc_name = str(data.get("mc_name", ""))
                 outcome = self.identity.self_bind_from_mc(str(data.get("qq", "")), mc_name)
@@ -1696,6 +1801,9 @@ class MCAgentPlugin(Star):
                 _activity_of(self).add(join_text(player_name))
         elif event == "player.leave":
             player_name = str(data.get("player_name", "") or "").strip()
+            window_handler = getattr(self, "_mc_chat_window_on_leave", None)
+            if callable(window_handler):
+                window_handler(player_name)
             if player_name and not data.get("is_bot"):
                 _activity_of(self).add(leave_text(player_name))
         elif event == "player.death":
@@ -1742,9 +1850,11 @@ class MCAgentPlugin(Star):
         return max(0.0, value)
 
     def _mc_chat_window_on_leave(self, player: str) -> None:
-        if player and self._mc_chat_window_player.lower() == player.lower():
-            self._mc_chat_window_player = ""
-            self._mc_chat_window_until = 0.0
+        now = time.monotonic()
+        _mc_chat_window_expire(self, now)
+        current = str(getattr(self, "_mc_chat_window_player", "") or "")
+        if player and current and current.lower() == player.lower():
+            _mc_chat_window_close(self, "leave", now)
 
     async def _handle_mc_chat(self, data: dict) -> None:
         cfg = self.cfg
@@ -1787,20 +1897,46 @@ class MCAgentPlugin(Star):
         mentioned = self._mc_chat_mentions(text)
         window = self._mc_chat_window_seconds()
         now = time.monotonic()
-        in_window = (
+        _mc_chat_window_expire(self, now)
+        current_player = str(getattr(self, "_mc_chat_window_player", "") or "")
+        current_until = float(getattr(self, "_mc_chat_window_until", 0.0) or 0.0)
+        in_window = bool(
             window > 0
-            and bool(player)
-            and self._mc_chat_window_player.lower() == player.lower()
-            and now < self._mc_chat_window_until
+            and player
+            and current_player
+            and current_player.lower() == player.lower()
+            and now < current_until
         )
         if not mentioned and not in_window:
             _activity_of(self).add(chat_text(player, text))
+            if self.audit is not None:
+                self.audit.write(
+                    {
+                        "kind": "mc_chat.dropped",
+                        "reason": "not_mentioned",
+                        "player": player[:16],
+                        "in_window": False,
+                    }
+                )
             return
         if mentioned:
-            self._mc_chat_window_player = player
-            self._mc_chat_window_until = now + window if window > 0 else 0.0
+            if window > 0:
+                if current_player and current_player.lower() != player.lower():
+                    _mc_chat_window_close(self, "switch", now)
+                    action = "open"
+                elif current_player and current_player.lower() == player.lower():
+                    action = "renew"
+                else:
+                    action = "open"
+                self._mc_chat_window_player = player
+                self._mc_chat_window_until = now + window
+                _mc_chat_window_audit(self, action, player, action, window)
+            else:
+                self._mc_chat_window_player = ""
+                self._mc_chat_window_until = 0.0
         else:
             self._mc_chat_window_until = now + window
+            _mc_chat_window_audit(self, "renew", player, "renew", window)
         followup = not mentioned
         if MC_PLATFORM_ID not in cfg.adapters.llm:
             self._warn_mc_chat_once(
@@ -1817,7 +1953,12 @@ class MCAgentPlugin(Star):
         if self.skills is None:
             if self.audit is not None:
                 self.audit.write(
-                    {"kind": "mc_chat.dropped", "reason": "character_disabled", "player": player[:16]}
+                    {
+                        "kind": "mc_chat.dropped",
+                        "reason": "character_disabled",
+                        "player": player[:16],
+                        "in_window": bool(in_window),
+                    }
                 )
             return
         status = await self.skills.probe_status()
@@ -1844,7 +1985,12 @@ class MCAgentPlugin(Star):
         if state != "connected":
             if self.audit is not None:
                 self.audit.write(
-                    {"kind": "mc_chat.dropped", "reason": f"character_{state}", "player": player[:16]}
+                    {
+                        "kind": "mc_chat.dropped",
+                        "reason": f"character_{state}",
+                        "player": player[:16],
+                        "in_window": bool(in_window),
+                    }
                 )
             return
         session = getattr(self.link, "session", None) if self.link is not None else None
@@ -1861,6 +2007,7 @@ class MCAgentPlugin(Star):
                     text=text,
                     woke=woke,
                     followup=followup,
+                    in_window=in_window,
                 )
             )
             return
@@ -1878,11 +2025,20 @@ class MCAgentPlugin(Star):
                     "published": bool(published),
                     "woke": woke,
                     "followup": followup,
+                    "in_window": bool(in_window),
                 }
             )
 
     async def _publish_mc_chat_when_idle(
-        self, *, server_key: str, server_name: str, player: str, text: str, woke: bool, followup: bool = False
+        self,
+        *,
+        server_key: str,
+        server_name: str,
+        player: str,
+        text: str,
+        woke: bool,
+        followup: bool = False,
+        in_window: bool = False,
     ) -> None:
         deadline = time.monotonic() + MC_TURN_WAIT_TIMEOUT
         while self._mc_turn_active():
@@ -1909,6 +2065,7 @@ class MCAgentPlugin(Star):
                     "published": bool(published),
                     "woke": woke,
                     "followup": followup,
+                    "in_window": bool(in_window),
                 }
             )
 
@@ -2500,6 +2657,7 @@ class MCAgentPlugin(Star):
                     except Exception:  # noqa: BLE001
                         body_state = ""
             if is_mc_chat:
+                _note_link_gap_activity(self)
                 recent_activity = _activity_of(self).render(drain=True)
             note = build_llm_context(
                 is_private=bool(event.is_private_chat()),
