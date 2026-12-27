@@ -2384,9 +2384,10 @@ class CharacterSkills:
         return values[0], values[1], values[2]
 
     def _region_scope_for_point(self, x: float, y: float, z: float) -> tuple[dict[str, Any] | None, str | None]:
-        """为写/交互目标找最小覆盖的已登记区域，只下发这一块区域（fail-closed）。"""
+        """为写/交互目标校验区域：白名单要求落在已登记区域内并下发该区域；黑名单只拒绝禁区内的点（fail-closed）。"""
         pc = getattr(self.config, "player_client", None)
         regions = list(getattr(pc, "regions", []) or [])
+        whitelist = bool(getattr(pc, "regions_whitelist", True))
         px, py, pz = math.floor(x), math.floor(y), math.floor(z)
         hits: list[tuple[float, dict[str, Any]]] = []
         for region in regions:
@@ -2399,6 +2400,12 @@ class CharacterSkills:
             if lx <= px <= hx and ly <= py <= hy and lz <= pz <= hz:
                 volume = (hx - lx + 1) * (hy - ly + 1) * (hz - lz + 1)
                 hits.append((volume, region))
+        if not whitelist:
+            if hits:
+                hits.sort(key=lambda item: (item[0], str(item[1].get("name"))))
+                names = "、".join(str(r.get("name")) for _, r in hits)
+                return None, f"拒绝：目标 ({px}, {py}, {pz}) 位于禁区 {names} 内（黑名单模式），未执行动作"
+            return None, None
         if not hits:
             available = "、".join(str(r.get("name")) for r in regions if isinstance(r, dict)) or "无"
             return None, (

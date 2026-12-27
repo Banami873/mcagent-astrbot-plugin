@@ -1096,6 +1096,20 @@ def test_run_do_l2_dig_block_resolves_minimal_region_scope_and_root_task(env):
     }
 
 
+def test_blacklist_mode_l2_point_allows_outside_and_rejects_forbidden(env):
+    env.skills.config = make_cfg(regions=TASK_REGIONS, places=TASK_PLACES, regions_whitelist=False)
+
+    out = run(env.skills.run_do("dig_block", {"x": 10, "y": 64, "z": 10}))
+    assert "已挖掉方块 0,64,0" in out
+    call = [c for c in env.client.calls if c[0] == "l2_run"][-1]
+    assert call[3] is None
+
+    before = len(env.client.calls)
+    out = run(env.skills.run_do("dig_block", {"x": 0, "y": 64, "z": 0}))
+    assert "位于禁区" in out and "黑名单模式" in out and "yard" in out
+    assert not [c for c in env.client.calls[before:] if c[0] == "l2_run"]
+
+
 def test_run_do_l2_rejects_bad_input_out_of_region_and_unknown_action(env):
     before_calls = len(env.client.calls)
     out = run(env.skills.run_do("dig_block", {"x": 20, "y": 64, "z": 0}))
