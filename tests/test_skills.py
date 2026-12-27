@@ -1102,7 +1102,9 @@ def test_blacklist_mode_l2_point_allows_outside_and_rejects_forbidden(env):
     out = run(env.skills.run_do("dig_block", {"x": 10, "y": 64, "z": 10}))
     assert "已挖掉方块 0,64,0" in out
     call = [c for c in env.client.calls if c[0] == "l2_run"][-1]
-    assert call[3] is None
+    assert call[3] == {
+        "regions": [{"id": "blacklist_point", "min": {"x": 10.0, "y": 64.0, "z": 10.0}, "max": {"x": 10.0, "y": 64.0, "z": 10.0}}],
+    }
 
     before = len(env.client.calls)
     out = run(env.skills.run_do("dig_block", {"x": 0, "y": 64, "z": 0}))

@@ -2405,7 +2405,14 @@ class CharacterSkills:
                 hits.sort(key=lambda item: (item[0], str(item[1].get("name"))))
                 names = "、".join(str(r.get("name")) for _, r in hits)
                 return None, f"拒绝：目标 ({px}, {py}, {pz}) 位于禁区 {names} 内（黑名单模式），未执行动作"
-            return None, None
+            # 侧车写动作必须带授权区域（fail-closed）；黑名单已排除禁区，只下发目标格这一小块。
+            return {
+                "regions": [{
+                    "id": "blacklist_point",
+                    "min": {"x": float(px), "y": float(py), "z": float(pz)},
+                    "max": {"x": float(px), "y": float(py), "z": float(pz)},
+                }]
+            }, None
         if not hits:
             available = "、".join(str(r.get("name")) for r in regions if isinstance(r, dict)) or "无"
             return None, (
