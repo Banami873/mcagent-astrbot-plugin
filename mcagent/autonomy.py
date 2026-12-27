@@ -76,6 +76,7 @@ class TurnInputs:
     places: list[dict[str, Any]] | None = None
     places_text: str = ""
     recent_task: dict[str, Any] | None = None
+    recent_activity: str = ""
     self_names: tuple[str, ...] = ()
     trigger: str = TRIGGER_IDLE
 
@@ -225,6 +226,7 @@ def build_turn_context(
     places: Iterable[dict[str, Any]] | None = None,
     places_text: str = "",
     recent_task: dict[str, Any] | None = None,
+    recent_activity: str = "",
     trigger: str = TRIGGER_IDLE,
     now: float | None = None,
 ) -> str:
@@ -259,6 +261,7 @@ def build_turn_context(
         "【角色状态】\n" + _format_character_status(character_status),
         "【在线玩家】\n" + players_text,
         "【最近任务结果】\n" + _format_recent_task(recent_task),
+        "【最近游戏动态】\n" + (str(recent_activity or "").strip() or "暂无"),
         "【允许自主执行的任务】\n" + tasks_block,
         "【已登记地点】\n" + places_block,
         (
@@ -485,6 +488,7 @@ class AutonomyRunner:
             places=places,
             places_text=inputs.places_text,
             recent_task=inputs.recent_task if inputs.recent_task is not None else self.state.last_task_result,
+            recent_activity=inputs.recent_activity,
             trigger=trigger,
             now=now,
         )

@@ -37,6 +37,14 @@ from astrbot.core.platform.message_type import MessageType
 from astrbot.core.star.filter.custom_filter import CustomFilter
 from astrbot.core.star.star_tools import StarTools
 
+from .mcagent.activity import (
+    ActivityLog,
+    chat_text,
+    death_text,
+    join_text,
+    leave_text,
+    self_death_text,
+)
 from .mcagent.approval import ApprovalManager
 from .mcagent.approval_flow import ApprovalFlow
 from .mcagent.audit import AuditLog
@@ -119,6 +127,8 @@ MC_TURN_STALE_SECONDS = 240.0
 MC_TURN_SETTLE_SECONDS = 5.0
 # 插件先于平台管理器加载平台实例，启动初期的“平台实例缺失”告警先等宽限期结束。
 PLATFORM_LOAD_GRACE_SECONDS = 120.0
+# 会话正忙时排队的唤醒事件上限；空闲后合并成一条发出。
+PENDING_WAKE_LIMIT = 8
 
 # The custom filter runs in the waking stage, before the plugin instance is
 # guaranteed to be reachable from the filter, so the active ops adapter ids live
@@ -189,6 +199,19 @@ class CharacterWakeFilter(CustomFilter):
         if not adapter_id or adapter_id not in _LLM_ADAPTER_IDS:
             return False
         return bool(getattr(event, "is_at_or_wake_command", False))
+
+
+def _activity_of(plugin: Any) -> ActivityLog:
+    """Return the plugin's activity log, lazily creating it for lightweight test doubles."""
+
+    log = getattr(plugin, "_activity", None)
+    if not isinstance(log, ActivityLog):
+        log = ActivityLog()
+        try:
+            plugin._activity = log
+        except Exception:  # noqa: BLE001
+            pass
+    return log
 
 
 def _clean(text: Any, limit: int = TOOL_OUTPUT_LIMIT) -> str:
@@ -484,6 +507,9 @@ class MCAgentPlugin(Star):
         self._mc_chat_warned: set[str] = set()
         self._mc_chat_window_player = ""
         self._mc_chat_window_until = 0.0
+        self._activity = ActivityLog()
+        self._pending_wake_events: list[str] = []
+        self._wake_flush_running = False
 
         try:
             self._build()
@@ -1106,6 +1132,7 @@ class MCAgentPlugin(Star):
 
         if self._mc_turn_active():
             return
+        inputs.recent_activity = _activity_of(self).render(drain=True)
 
         async def decide(context: str) -> ModelReply:
             return await self._autonomy_decide(turn_id, server_id, context)
@@ -1381,6 +1408,14 @@ class MCAgentPlugin(Star):
                 )
                 if self.audit is not None:
                     self.audit.write({"kind": "privacy.grant", "ok": outcome.ok, "item_ref": str(data.get("item_ref", ""))[:64]})
+        if event == "player.join":
+            player_name = str(data.get("player_name", "") or "").strip()
+            if player_name and not data.get("is_bot"):
+                _activity_of(self).add(join_text(player_name))
+        elif event == "player.leave":
+            player_name = str(data.get("player_name", "") or "").strip()
+            if player_name and not data.get("is_bot"):
+                _activity_of(self).add(leave_text(player_name))
         if event == "admin.request":
             await self._handle_admin_request(data)
         elif event == "approval.reply":
@@ -1475,6 +1510,7 @@ class MCAgentPlugin(Star):
             and now < self._mc_chat_window_until
         )
         if not mentioned and not in_window:
+            _activity_of(self).add(chat_text(player, text))
             return
         if mentioned:
             self._mc_chat_window_player = player
@@ -2141,6 +2177,7 @@ class MCAgentPlugin(Star):
             caller_position = ""
             character_position = ""
             body_state = ""
+            recent_activity = ""
             mc_chat_event = ""
             mc_chat_followup = False
             if is_mc_chat:
@@ -2186,6 +2223,8 @@ class MCAgentPlugin(Star):
                         body_state = str(await snapshot() or "")
                     except Exception:  # noqa: BLE001
                         body_state = ""
+            if is_mc_chat:
+                recent_activity = _activity_of(self).render(drain=True)
             note = build_llm_context(
                 is_private=bool(event.is_private_chat()),
                 group_id=str(event.get_group_id() or ""),
@@ -2205,6 +2244,7 @@ class MCAgentPlugin(Star):
                 caller_position=caller_position,
                 character_position=character_position,
                 body_state=body_state,
+                recent_activity=recent_activity,
             )
             wake_note = build_wake_note(event.get_extra("mcagent_wake"))
             if wake_note:
