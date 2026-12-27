@@ -372,7 +372,7 @@ def test_go_timeout_marks_unknown_then_verifies_without_resend(env):
     env.client.move_exc = PlayerClientTimeout("slow")
     env.client._status = connected_status(x=2.0, z=0.0)
     out = run(env.skills.go(5, 111, 0, task_id="t-to", range_radius=2))
-    assert "结果未知" in out and "已到达" in out
+    assert "结果不确定" in out and "已经到目标附近" in out
     task = env.mgr.get("t-to")
     assert task["status"] == "completed"
     moves = [c for c in env.client.calls if c[0] == "move"]
@@ -383,7 +383,7 @@ def test_go_timeout_far_away_pauses_and_never_resends(env):
     env.client.move_exc = PlayerClientTimeout("slow")
     env.client._status = connected_status(x=50.0, z=0.0)
     out = run(env.skills.go(5, 111, 0, task_id="t-to2"))
-    assert "结果未知" in out and "暂停" in out
+    assert "结果不确定" in out and "等确认" in out
     assert env.mgr.get("t-to2")["status"] == "paused"
     assert len([c for c in env.client.calls if c[0] == "move"]) == 1
 
@@ -391,7 +391,7 @@ def test_go_timeout_far_away_pauses_and_never_resends(env):
 def test_go_unavailable_after_intent_marks_unknown(env):
     env.client.move_exc = PlayerClientUnavailable("down")
     out = run(env.skills.go(5, 111, 0, task_id="t-down"))
-    assert "结果未知" in out
+    assert "结果不确定" in out
     assert env.mgr.get("t-down")["status"] == "unknown_result"
 
 
@@ -399,7 +399,7 @@ def test_go_timeout_when_status_unreadable_keeps_unknown(env):
     env.client.move_exc = PlayerClientTimeout("slow")
     env.client._status = [connected_status(), PlayerClientUnavailable("down")]
     out = run(env.skills.go(5, 111, 0, task_id="t-unk"))
-    assert "结果未知" in out and "不重发" in out
+    assert "结果不确定" in out and "没有重发" in out
     assert env.mgr.get("t-unk")["status"] == "unknown_result"
 
 
@@ -415,9 +415,9 @@ def test_stop_triggers_hook_once_and_reports(env):
     run(env.skills.go(5, 111, 0, task_id="t1"))
     env.stop_calls.clear()
     # task already stopped -> no duplicate signal
-    assert "无需叫停" in env.skills.stop("t1")
+    assert "不用再叫停" in env.skills.stop("t1")
     assert env.stop_calls == []
-    assert "没有进行中的任务" in env.skills.stop()
+    assert "没有正在做的事" in env.skills.stop()
 
 
 def test_stop_active_task_calls_stop_hook(env):
@@ -427,7 +427,7 @@ def test_stop_active_task_calls_stop_hook(env):
     assert "已叫停" in out
     assert env.stop_calls == ["t-run"]
     assert env.mgr.get("t-run")["status"] == "stopped"
-    assert "已是 stopped" in env.skills.stop("t-run")
+    assert "不用再叫停" in env.skills.stop("t-run")
 
 
 def test_stop_hook_failure_still_keeps_task_stopped(tmp_path):
@@ -485,11 +485,11 @@ def test_paused_task_does_not_block_new_submission(env):
     assert "已暂停" in out and env.mgr.get("t-stuck")["status"] == "paused"
     # paused 不占根任务槽：可以提交新任务；旧的 paused 任务仍在表里，可查可停
     out = run(env.skills.submit_task("woodcut.gather", {"region": "yard"}, task_id="t-new"))
-    assert "已提交任务 woodcut.gather" in out
+    assert "开始做砍树" in out
     assert env.mgr.get("t-new")["status"] == "running"
     assert env.mgr.get("t-stuck")["status"] == "paused"
-    assert "t-stuck" in run(env.skills.task_status("t-stuck"))
-    assert env.skills.stop("t-stuck").startswith("已叫停任务 t-stuck")
+    assert "已暂停" in run(env.skills.task_status("t-stuck"))
+    assert env.skills.stop("t-stuck") == "已叫停。"
     assert env.mgr.get("t-stuck")["status"] == "stopped"
 
 
@@ -932,7 +932,7 @@ def test_task_catalog_in_blacklist_mode_marks_regions_as_forbidden(env):
 
 def test_submit_task_creates_root_binds_run_and_audits(env):
     out = run(env.skills.submit_task("woodcut.gather", {"region": "home_yard", "count": 2}, task_id="t1", requester="u1"))
-    assert "已提交任务 woodcut.gather" in out and "t1" in out
+    assert "开始做砍树" in out and "t1" not in out
     row = env.mgr.get("t1")
     assert row["status"] == "running"
     assert row["run_id"] == "t1" and row["task_name"] == "woodcut.gather"
@@ -944,32 +944,32 @@ def test_submit_task_creates_root_binds_run_and_audits(env):
     assert env.audit.records[-1]["kind"] == "character.task.accepted"
     # 同号同目标且已运行：不重复提交
     again = run(env.skills.submit_task("woodcut.gather", {"region": "home_yard", "count": 2}, task_id="t1"))
-    assert "不重复提交" in again
+    assert "已经在做了" in again
     assert sum(1 for c in env.client.calls if c[0] == "task_run") == 1
 
 
 def test_submit_task_rejects_bad_input_offline_dead_and_second_task(env):
-    assert "任务名无效" in run(env.skills.submit_task("Bad Name", {}))
-    assert "JSON 对象" in run(env.skills.submit_task("woodcut.gather", ["x"]))
+    assert "任务名我不认识" in run(env.skills.submit_task("Bad Name", {}))
+    assert "参数格式不对" in run(env.skills.submit_task("woodcut.gather", ["x"]))
     assert env.client.calls == []
 
     env.client._status = {"state": "disconnected", "self": None}
-    assert "角色当前不在线" in run(env.skills.submit_task("woodcut.gather", {}))
+    assert "我现在不在线" in run(env.skills.submit_task("woodcut.gather", {}))
     env.client._status = connected_status(dead=True)
-    assert "角色已死亡" in run(env.skills.submit_task("woodcut.gather", {}))
+    assert "我现在死了" in run(env.skills.submit_task("woodcut.gather", {}))
 
     env.client._status = connected_status()
-    assert "已提交" in run(env.skills.submit_task("woodcut.gather", {}, task_id="t1"))
+    assert "开始做" in run(env.skills.submit_task("woodcut.gather", {}, task_id="t1"))
     second = run(env.skills.submit_task("terrain.flatten", {"region": "yard"}, task_id="t2"))
     assert "正在执行其他任务" in second
     assert env.mgr.get("t2") is None
-    assert "同号不同目标" in run(env.skills.submit_task("mine.collect", {}, task_id="t1"))
+    assert "已经用在别的事情上" in run(env.skills.submit_task("mine.collect", {}, task_id="t1"))
 
 
 def test_submit_task_backend_reject_and_ambiguous_result(env):
     env.client.task_run_exc = PlayerClientError("raw_coordinates_rejected")
     out = run(env.skills.submit_task("woodcut.gather", {"cells": [[1, 2, 3]]}, task_id="t1"))
-    assert "提交被拒绝" in out
+    assert "提交被拒绝了" in out
     assert env.mgr.get("t1")["status"] == "failed"
 
     env.client.task_run_exc = PlayerClientTimeout("slow")
@@ -979,7 +979,7 @@ def test_submit_task_backend_reject_and_ambiguous_result(env):
     assert row["status"] == "unknown_result" and row["run_status"] == "unknown"
     # 不自动重发
     assert sum(1 for c in env.client.calls if c[0] == "task_run") == 2
-    assert env.skills.stop("t2").startswith("已叫停任务 t2")
+    assert env.skills.stop("t2") == "已叫停。"
 
     env.client.task_run_exc = PlayerClientUnavailable("down")
     out = run(env.skills.submit_task("woodcut.gather", {}, task_id="t3"))
@@ -994,7 +994,8 @@ def test_task_status_syncs_backend_result_and_handles_restart(env):
         "suspended": [],
     }
     out = run(env.skills.task_status("t1"))
-    assert "状态 completed" in out and "后端 succeeded" in out
+    assert "正在做的事：砍树（已完成）" in out
+    assert "completed" not in out and "succeeded" not in out and "t1" not in out
     assert env.mgr.get("t1")["status"] == "completed"
 
     run(env.skills.submit_task("terrain.flatten", {}, task_id="t2"))
@@ -1004,8 +1005,9 @@ def test_task_status_syncs_backend_result_and_handles_restart(env):
         "suspended": [],
     }
     out = run(env.skills.task_status())
-    assert "任务 t2" in out and "paused" in out and "blocked" in out
-    assert env.skills.stop("t2").startswith("已叫停任务 t2")
+    assert "正在做的事：整平（已暂停）" in out
+    assert "blocked" not in out and "paused" not in out and "t2" not in out
+    assert env.skills.stop("t2") == "已叫停。"
 
     run(env.skills.submit_task("mine.collect", {}, task_id="t3"))
     env.client.task_status_result = {"runs": [], "active": None, "suspended": []}
@@ -1013,30 +1015,30 @@ def test_task_status_syncs_backend_result_and_handles_restart(env):
     assert "后端未找到该运行" in out and "不自动重发" in out
     assert env.mgr.get("t3")["status"] == "running"
 
-    assert "未找到任务" in run(env.skills.task_status("ghost"))
+    assert "没找到这件事的记录" in run(env.skills.task_status("ghost"))
 
 
 def test_submit_task_resolves_only_requested_scope_and_rejects_unregistered(env):
     # 无 region/place 的语义参数不带 scope
     out = run(env.skills.submit_task("terrain.flatten", {"target_y": 64}, task_id="tf1"))
-    assert "已提交任务 terrain.flatten" in out
+    assert "开始做整平" in out
     call = [c for c in env.client.calls if c[0] == "task_run"][-1]
     assert call[3] == {"target_y": 64} and call[4] is None
-    assert env.skills.stop("tf1").startswith("已叫停任务 tf1")
+    assert env.skills.stop("tf1") == "已叫停。"
 
     out = run(env.skills.submit_task("move.to", {"place": "station"}, task_id="mv1", requester="u1"))
-    assert "已提交任务 move.to" in out
+    assert "开始做走过去" in out
     call = [c for c in env.client.calls if c[0] == "task_run"][-1]
     assert call[4] == {"places": [{"id": "station", "x": 3.0, "y": 64.0, "z": 4.0, "range": 2}]}
-    assert env.skills.stop("mv1").startswith("已叫停任务 mv1")
+    assert env.skills.stop("mv1") == "已叫停。"
 
     out = run(env.skills.submit_task("woodcut.gather", {"region": "home_yard", "count": 1}, task_id="wc1"))
-    assert "已提交任务 woodcut.gather" in out
+    assert "开始做砍树" in out
     call = [c for c in env.client.calls if c[0] == "task_run"][-1]
     assert call[4] == {
         "regions": [{"id": "home_yard", "min": {"x": -4.0, "y": 63.0, "z": -4.0}, "max": {"x": 4.0, "y": 67.0, "z": 4.0}}],
     }
-    assert env.skills.stop("wc1").startswith("已叫停任务 wc1")
+    assert env.skills.stop("wc1") == "已叫停。"
 
     before = len(env.client.calls)
     out = run(env.skills.submit_task("move.to", {"place": "ghost"}, task_id="mv2"))
@@ -1064,12 +1066,12 @@ def test_l2_catalog_and_actions_catalog_combine_actions_and_tasks(env):
     env.client.l2_actions = None
     assert "不支持基本动作目录" in run(env.skills.l2_actions_text())
     assert "不支持基本动作目录" in run(env.skills.actions_catalog("all"))
-    assert "不支持基本动作" in run(env.skills.run_do("dig_block", {"x": 0, "y": 64, "z": 0}))
+    assert "没有能动的身体后端" in run(env.skills.run_do("dig_block", {"x": 0, "y": 64, "z": 0}))
 
 
 def test_run_do_l2_dig_block_resolves_minimal_region_scope_and_root_task(env):
     out = run(env.skills.run_do("dig_block", {"x": 0, "y": 65, "z": 0}, requester="u1"))
-    assert "动作 dig_block 成功" in out and "0,64,0" in out
+    assert "已挖掉方块 0,64,0" in out and "动作 dig_block 成功" not in out
     call = [c for c in env.client.calls if c[0] == "l2_run"][-1]
     assert call == ("l2_run", "dig_block", {"x": 0, "y": 65, "z": 0}, {
         "regions": [{"id": "yard", "min": {"x": -2.0, "y": 63.0, "z": -2.0}, "max": {"x": 2.0, "y": 67.0, "z": 2.0}}],
@@ -1106,15 +1108,15 @@ def test_run_do_l2_rejects_bad_input_out_of_region_and_unknown_action(env):
     )
     assert "station 必须是" in run(env.skills.run_do("craft", {"item": "stick", "station": "here"}))
     out = run(env.skills.run_do("craft", {"item": "stick", "station": {"x": 1, "y": 64, "z": 1}}))
-    assert "成功" in out
+    assert "已挖掉方块 0,64,0" in out
     call = [c for c in env.client.calls if c[0] == "l2_run"][-1]
     assert call[3]["regions"][0]["id"] == "yard"
     run(env.skills.run_do("craft", {"item": "stick"}))
     assert [c for c in env.client.calls if c[0] == "l2_run"][-1][3] is None
 
-    assert "动作名/任务名无效" in run(env.skills.run_do("Bad Name", {}))
-    assert "params 必须是 JSON 对象" in run(env.skills.run_do("dig_block", ["x"]))
-    assert "params 过大" in run(env.skills.run_do("dig_block", {"x": 0, "pad": "x" * 2400}))
+    assert "这个动作/任务名我不认识" in run(env.skills.run_do("Bad Name", {}))
+    assert "参数格式不对" in run(env.skills.run_do("dig_block", ["x"]))
+    assert "参数太多了" in run(env.skills.run_do("dig_block", {"x": 0, "pad": "x" * 2400}))
     assert "未知基本动作 fly" in run(env.skills.run_do("fly", {}))
 
 
@@ -1124,7 +1126,7 @@ def test_run_do_go_to_resolves_place_and_checks_distance(env):
         "reason": None, "at": 1, "data": {"moved": {"x": 3.0, "y": 64.0, "z": 4.0}},
     }
     out = run(env.skills.run_do("go_to", {"place": "station"}))
-    assert "动作 go_to 成功" in out
+    assert "已到达 3,64,4" in out and "动作 go_to 成功" not in out
     call = [c for c in env.client.calls if c[0] == "l2_run"][-1]
     assert call[1] == "go_to"
     assert call[2] == {"x": 3.0, "y": 64.0, "z": 4.0, "range": 2}
@@ -1174,22 +1176,22 @@ def test_run_do_maps_failed_receipt_and_unknown_outcomes(env):
     }
     before = {t["task_id"] for t in env.mgr.list_tasks()}
     out = run(env.skills.run_do("dig_block", {"x": 0, "y": 64, "z": 0}))
-    assert "失败" in out and "protected_block" in out and "受保护方块" in out
+    assert "没做成" in out and "目标方块受保护" in out and "受保护方块" in out
     row = _only_new_task(env, before)
     assert row["status"] == "failed" and row["reason"] == "protected_block"
 
     before = {t["task_id"] for t in env.mgr.list_tasks()}
     env.client.l2_run_exc = PlayerClientTimeout("slow")
     out = run(env.skills.run_do("dig_block", {"x": 0, "y": 64, "z": 0}))
-    assert "结果未知" in out and "不自动重发" in out
+    assert "结果不确定" in out and "没有重发" in out
     assert _only_new_task(env, before)["status"] == "unknown_result"
-    assert env.skills.stop().startswith("已叫停任务")
+    assert env.skills.stop() == "已叫停。"
     env.client.l2_run_exc = None
 
     before = {t["task_id"] for t in env.mgr.list_tasks()}
     env.client.l2_run_exc = PlayerClientUnavailable("down")
     out = run(env.skills.run_do("place_block", {"x": 0, "y": 64, "z": 0, "item": "dirt"}))
-    assert "结果未知" in out
+    assert "结果不确定" in out
     assert _only_new_task(env, before)["status"] == "unknown_result"
     env.skills.stop()
     env.client.l2_run_exc = None
@@ -1197,7 +1199,7 @@ def test_run_do_maps_failed_receipt_and_unknown_outcomes(env):
     before = {t["task_id"] for t in env.mgr.list_tasks()}
     env.client.l2_run_exc = PlayerClientError("unknown_action")
     out = run(env.skills.run_do("dig_block", {"x": 0, "y": 64, "z": 0}))
-    assert "被拒绝或执行失败" in out and "unknown_action" in out
+    assert "这一步被后端拒绝了" in out and "unknown_action" in out
     assert _only_new_task(env, before)["status"] == "failed"
     env.client.l2_run_exc = None
 
@@ -1208,7 +1210,7 @@ def test_run_do_maps_failed_receipt_and_unknown_outcomes(env):
     }
     before = {t["task_id"] for t in env.mgr.list_tasks()}
     out = run(env.skills.run_do("dig_block", {"x": 0, "y": 64, "z": 0}))
-    assert "结果未知" in out
+    assert "结果不确定" in out
     assert _only_new_task(env, before)["status"] == "unknown_result"
     env.skills.stop()
 
@@ -1220,12 +1222,12 @@ def test_run_do_go_to_timeout_receipt_uses_position_verification(env):
     }
     before = {t["task_id"] for t in env.mgr.list_tasks()}
     out = run(env.skills.run_do("go_to", {"x": 0, "y": 111, "z": 0}))
-    assert "已核对：角色已到达目标附近" in out
+    assert "我核对过了：已经到目标附近了" in out
     assert _only_new_task(env, before)["status"] == "completed"
 
     before = {t["task_id"] for t in env.mgr.list_tasks()}
     out = run(env.skills.run_do("go_to", {"x": 0, "y": 64, "z": 0}))
-    assert "已核对：角色尚未到达目标" in out
+    assert "我核对过了：还没到目标" in out
     assert _only_new_task(env, before)["status"] == "paused"
     env.skills.stop()
 
@@ -1235,7 +1237,7 @@ def test_run_do_go_to_timeout_receipt_uses_position_verification(env):
     }
     before = {t["task_id"] for t in env.mgr.list_tasks()}
     out = run(env.skills.run_do("go_to", {"x": 0, "y": 64, "z": 0}))
-    assert "失败" in out and "no_path" in out
+    assert "没做成" in out and "没有可行路径" in out
     assert _only_new_task(env, before)["status"] == "failed"
 
 
@@ -1397,7 +1399,7 @@ def test_observe_formats_status_inventory_and_entities_without_root_task(env):
 
 def test_run_do_dispatches_registered_tasks_and_rejects_unknown_task(env):
     out = run(env.skills.run_do("woodcut.gather", {"region": "yard", "count": 1}, requester="u1"))
-    assert "已提交任务 woodcut.gather" in out
+    assert "开始做砍树" in out
     call = [c for c in env.client.calls if c[0] == "task_run"][-1]
     assert call[2] == "woodcut.gather" and call[4] == {
         "regions": [{"id": "yard", "min": {"x": -2.0, "y": 63.0, "z": -2.0}, "max": {"x": 2.0, "y": 67.0, "z": 2.0}}],
@@ -1426,7 +1428,7 @@ def test_build_structure_anchor_resolves_place_scope_inside_region(env):
         task_id="bs1",
         requester="u1",
     ))
-    assert "已提交任务 build.structure" in out
+    assert "开始做建造" in out
     call = [c for c in env.client.calls if c[0] == "task_run"][-1]
     assert call[4] == {"regions": HOME_YARD_SCOPE["regions"], "places": [STATION_SCOPE]}
 
@@ -1439,7 +1441,7 @@ def test_build_structure_anchor_resolves_place_scope_inside_region(env):
     assert started["task"] == "build.structure" and started["task_id"] == "bs1"
     assert accepted["params"] == params and accepted["scope"] == started["scope"]
     assert accepted["run_id"] == "bs1"
-    assert env.skills.stop("bs1").startswith("已叫停任务 bs1")
+    assert env.skills.stop("bs1") == "已叫停。"
 
     # center/corner 是相对区域的位置，不额外申请地点授权
     for anchor in ("center", "corner"):
@@ -1449,10 +1451,10 @@ def test_build_structure_anchor_resolves_place_scope_inside_region(env):
             {"region": "home_yard", "anchor": anchor, "shape": "tower", "width": 2, "height": 3, "length": 2},
             task_id=tid,
         ))
-        assert "已提交任务 build.structure" in out
+        assert "开始做建造" in out
         call = [c for c in env.client.calls if c[0] == "task_run"][-1]
         assert call[4] == {"regions": HOME_YARD_SCOPE["regions"]}
-        assert env.skills.stop(tid).startswith(f"已叫停任务 {tid}")
+        assert env.skills.stop(tid) == "已叫停。"
 
 
 def test_build_structure_anchor_rejects_unregistered_bad_type_and_outside_region(env):
@@ -1486,7 +1488,7 @@ def test_task_status_audits_finished_with_reason_and_progress(env):
         "suspended": [],
     }
     out = run(env.skills.task_status("ts1"))
-    assert "状态 completed" in out
+    assert "正在做的事：砍树（已完成）" in out
     rec = env.audit.records[-1]
     assert rec["kind"] == "character.task.finished"
     assert rec["task_id"] == "ts1" and rec["run_id"] == "ts1"
@@ -1505,7 +1507,8 @@ def test_task_status_audits_finished_with_reason_and_progress(env):
         "suspended": [],
     }
     out = run(env.skills.task_status("ts2"))
-    assert "状态 stopped" in out and "user_cancel" in out
+    assert "正在做的事：整平（已叫停）" in out and "执行失败" in out
+    assert "user_cancel" not in out and "stopped" not in out and "ts2" not in out
     rec = env.audit.records[-1]
     assert rec["kind"] == "character.task.finished" and rec["task_id"] == "ts2"
     assert rec["status"] == "cancelled" and rec["reason"] == "user_cancel"
@@ -1546,7 +1549,8 @@ def test_task_status_shows_dry_run_quote(env):
         "suspended": [],
     }
     out = run(env.skills.task_status("tq1"))
-    assert "状态 completed" in out
+    assert "正在做的事：整平（已完成）" in out
+    assert "completed" not in out
     assert "勘察（未施工）" in out and "待挖 9 格" in out and "水格 4（最深 2 格）" in out
     assert "备货报价：" in out and "gravel(砂砾): dirt 2/2 [可开工]" in out
     assert "推荐方案：gravel" in out
@@ -1569,7 +1573,8 @@ def test_task_status_missing_materials_shows_gap_quote_and_hint(env):
         "suspended": [],
     }
     out = run(env.skills.task_status("tq2"))
-    assert "状态 paused" in out and "missing_materials" in out
+    assert "正在做的事：整平（已暂停）" in out and "缺少材料" in out
+    assert "missing_materials" not in out and "paused" not in out
     assert "缺口：dirt 缺 2（有 0，需 2）" in out
     assert "备货报价：" in out and "dirt 0/2(缺 2)" in out
     assert "推荐方案：无（都缺料）" in out
@@ -1577,7 +1582,7 @@ def test_task_status_missing_materials_shows_gap_quote_and_hint(env):
     # 再次查询（任务已暂停）仍能看到报价与缺口，不重复回写状态
     again = run(env.skills.task_status("tq2"))
     assert "备货报价" in again and "缺口：dirt 缺 2" in again
-    assert again.count("状态 paused") == 1
+    assert again.count("已暂停") == 1
 
 
 def test_submit_task_dry_run_waits_for_quote(env):
@@ -1595,7 +1600,7 @@ def test_submit_task_dry_run_waits_for_quote(env):
         "suspended": [],
     }
     out = run(env.skills.submit_task("terrain.flatten", {"region": "yard", "dry_run": True}, task_id="td1"))
-    assert "状态 completed" in out
+    assert "整平做完了" in out and "completed" not in out
     assert "勘察（未施工）" in out and "备货报价" in out and "hand(手填): dirt 1/1 [可开工]" in out
     call = [c for c in env.client.calls if c[0] == "task_run"][-1]
     assert call[3] == {"region": "yard", "dry_run": True}
@@ -1734,7 +1739,7 @@ def test_task_status_notes_recovery_from_self_defense_preemption(env):
         "active": None, "suspended": [], "needs": [],
     }
     out = run(env.skills.task_status("ts-rec"))
-    assert "状态 completed" in out
+    assert "正在做的事：砍树（已完成）" in out
     assert "已从自保抢占恢复（第 3 次尝试）" in out
 
 
@@ -1774,7 +1779,7 @@ def test_task_status_without_new_fields_output_is_unchanged(env):
         "suspended": [],
     }
     out = run(env.skills.task_status("ts-plain"))
-    assert out == "任务 ts-plain：状态 completed；任务名 woodcut.gather；运行 ts-plain；后端 succeeded；步骤 intent:task_run"
+    assert out == "正在做的事：砍树（已完成）；步骤：intent:task_run"
     assert "被自保反射暂停" not in out and "已从自保抢占恢复" not in out and "待处理缺料" not in out
 
     # 既有「后端未找到该运行」note 保留，且仍可附带 needs 摘要
@@ -1798,7 +1803,7 @@ def test_coordinate_region_and_place_resolve_to_custom_scope(env):
         task_id="tf-coord",
         requester="u1",
     ))
-    assert "已提交任务 terrain.flatten" in out
+    assert "开始做整平" in out
     call = [c for c in env.client.calls if c[0] == "task_run"][-1]
     assert call[3] == {"region": "custom_region_1"}
     assert call[4] == {"regions": [{
@@ -1809,7 +1814,7 @@ def test_coordinate_region_and_place_resolve_to_custom_scope(env):
     # 审计保留模型传入的原始坐标参数
     started = next(r for r in env.audit.records if r["kind"] == "character.task.started")
     assert started["params"] == '{"region":{"max":[4,67,4],"min":[0,63,0]}}'
-    assert env.skills.stop("tf-coord").startswith("已叫停任务 tf-coord")
+    assert env.skills.stop("tf-coord") == "已叫停。"
 
     # 字符串坐标形式
     out = run(env.skills.submit_task(
@@ -1817,7 +1822,7 @@ def test_coordinate_region_and_place_resolve_to_custom_scope(env):
         {"region": "-2,63,-2,2,67,2", "count": 1},
         task_id="wc-coord",
     ))
-    assert "已提交任务 woodcut.gather" in out
+    assert "开始做砍树" in out
     call = [c for c in env.client.calls if c[0] == "task_run"][-1]
     assert call[3]["region"] == "custom_region_1"
     assert call[4]["regions"][0]["min"] == {"x": -2.0, "y": 63.0, "z": -2.0}
@@ -1829,7 +1834,7 @@ def test_coordinate_region_and_place_resolve_to_custom_scope(env):
         {"region": {"center": [0, 65, 0], "radius": 2}},
         task_id="tf-center",
     ))
-    assert "已提交任务 terrain.flatten" in out
+    assert "开始做整平" in out
     call = [c for c in env.client.calls if c[0] == "task_run"][-1]
     assert call[3] == {"region": "custom_region_1"}
     assert call[4]["regions"][0]["min"] == {"x": -2.0, "y": 63.0, "z": -2.0}
@@ -1842,7 +1847,7 @@ def test_coordinate_region_and_place_resolve_to_custom_scope(env):
         {"place": {"x": 1, "y": 64, "z": 2, "range": 3}},
         task_id="mv-coord",
     ))
-    assert "已提交任务 move.to" in out
+    assert "开始做走过去" in out
     call = [c for c in env.client.calls if c[0] == "task_run"][-1]
     assert call[3] == {"place": "custom_place_1"}
     assert call[4] == {"places": [{"id": "custom_place_1", "x": 1.0, "y": 64.0, "z": 2.0, "range": 3}]}
@@ -1855,7 +1860,7 @@ def test_coordinate_region_and_place_resolve_to_custom_scope(env):
          "shape": "wall", "width": 3, "height": 2, "length": 1},
         task_id="bs-coord",
     ))
-    assert "已提交任务 build.structure" in out
+    assert "开始做建造" in out
     call = [c for c in env.client.calls if c[0] == "task_run"][-1]
     assert call[3]["anchor"] == "custom_place_1" and call[3]["region"] == "home_yard"
     assert call[4]["places"][0]["id"] == "custom_place_1"
@@ -1886,11 +1891,11 @@ def test_coordinate_scope_rejects_outside_whitelist_and_invalid_specs(env):
     out = run(env.skills.submit_task(
         "terrain.flatten", {"region": {"center": [0, 65, 0]}}, task_id="tf-bad-center"
     ))
-    assert "拒绝" in out
+    assert "没做成" in out
     out = run(env.skills.submit_task("terrain.flatten", {"region": "1,2,3"}, task_id="tf-bad-region"))
-    assert "拒绝" in out and "x1,y1,z1,x2,y2,z2" in out
+    assert "没做成" in out and "x1,y1,z1,x2,y2,z2" in out
     out = run(env.skills.submit_task("move.to", {"place": "1,2,3,999"}, task_id="mv-bad-range"))
-    assert "拒绝" in out and "1–64" in out
+    assert "没做成" in out and "1–64" in out
     assert len(env.mgr.list_tasks()) == before
 
 
@@ -1911,7 +1916,7 @@ def test_blacklist_mode_treats_registered_regions_as_forbidden(env):
     out = run(env.skills.submit_task(
         "terrain.flatten", {"region": {"min": [5, 63, 5], "max": [9, 67, 9]}}, task_id="bl-ok"
     ))
-    assert "已提交任务 terrain.flatten" in out
+    assert "开始做整平" in out
     call = [c for c in env.client.calls if c[0] == "task_run"][-1]
     assert call[3] == {"region": "custom_region_1"}
     assert call[4]["regions"][0]["id"] == "custom_region_1"
@@ -1927,3 +1932,133 @@ def test_blacklist_mode_treats_registered_regions_as_forbidden(env):
     out = run(env.skills.submit_task("move.to", {"place": [0, 64, 0]}, task_id="bl-place"))
     assert "位于禁区" in out and "黑名单模式" in out
     assert len(env.mgr.list_tasks()) == before
+
+
+# ---------------------------------------------------------------- 有界等待 / 状态快照 / 进度审计
+
+
+def test_submit_task_bounded_wait_returns_outcome_without_internal_ids(env):
+    env.client.task_status_result = {
+        "runs": [{
+            "run_id": "w1", "task": "woodcut.gather", "state": "finished",
+            "result_status": "succeeded", "result_data": {},
+        }],
+        "active": None,
+        "suspended": [],
+    }
+    out = run(env.skills.submit_task("woodcut.gather", {"region": "yard"}, task_id="w1"))
+    assert out == "砍树做完了"
+    assert env.mgr.get("w1")["status"] == "completed"
+
+
+def test_submit_task_bounded_wait_reports_blocked_no_tool(env):
+    env.client.task_status_result = {
+        "runs": [{
+            "run_id": "w2", "task": "mine.collect", "state": "finished",
+            "result_status": "blocked", "result_reason": "no_tool",
+            "result_data": {"required": "pickaxe"},
+        }],
+        "active": None,
+        "suspended": [],
+    }
+    out = run(env.skills.submit_task("mine.collect", {"region": "yard"}, task_id="w2"))
+    assert out == "采集停下了：需要镐子"
+    assert "w2" not in out and "no_tool" not in out and "mine.collect" not in out
+    row = env.mgr.get("w2")
+    assert row["status"] == "paused" and row["run_status"] == "blocked"
+
+
+def test_submit_task_bounded_wait_returns_progress_when_still_running(env):
+    env.skills.task_wait_seconds = 0.05
+    env.skills.task_wait_poll_interval = 0.01
+    env.client.task_status_result = {
+        "runs": [{
+            "run_id": "w3", "task": "mine.collect", "state": "running",
+            "progress": {"mined": 1, "target": 6},
+        }],
+        "active": "w3",
+        "suspended": [],
+    }
+    out = run(env.skills.submit_task("mine.collect", {"region": "yard"}, task_id="w3"))
+    assert out == "我正在做采集，目前挖了 1/6 块。做完或卡住我会告诉你。"
+    assert "w3" not in out and "mine.collect" not in out and "running" not in out
+    assert env.mgr.get("w3")["status"] == "running"
+
+
+def test_poll_task_runs_audits_progress_only_when_changed(env):
+    run(env.skills.submit_task("mine.collect", {"region": "yard"}, task_id="p1"))
+    env.client.task_status_result = {
+        "runs": [{
+            "run_id": "p1", "task": "mine.collect", "state": "running",
+            "progress": {"mined": 1, "target": 4},
+        }],
+        "active": "p1",
+        "suspended": [],
+    }
+    run(env.skills.poll_task_runs())
+    run(env.skills.poll_task_runs())
+    records = [r for r in env.audit.records if r["kind"] == "character.task.progress"]
+    assert len(records) == 1
+    assert records[0]["progress"] == {"mined": 1, "target": 4}
+
+    env.client.task_status_result["runs"][0]["progress"] = {"mined": 2, "target": 4}
+    run(env.skills.poll_task_runs())
+    records = [r for r in env.audit.records if r["kind"] == "character.task.progress"]
+    assert len(records) == 2 and records[-1]["progress"]["mined"] == 2
+
+
+def test_body_state_text_reports_position_stats_held_and_idle(env):
+    env.client._status = connected_status(x=1.0, y=64.0, z=2.0, self={
+        "x": 1.0, "y": 64.0, "z": 2.0, "health": 17, "food": 14,
+        "held": {"name": "iron_pickaxe", "count": 1},
+    })
+    out = run(env.skills.body_state_text())
+    assert "位置 (1.0, 64.0, 2.0)" in out
+    assert "生命 17" in out and "饥饿 14" in out
+    assert "主手拿着 iron_pickaxe" in out
+    assert "你现在没在做事" in out
+
+    env.client._status = connected_status(self={
+        "x": 0.0, "y": 64.0, "z": 0.0, "health": 20, "food": 20, "held": None,
+    })
+    assert "空手" in run(env.skills.body_state_text())
+
+
+def test_body_state_text_shows_active_task_progress_and_blocked_reason(env):
+    run(env.skills.submit_task("terrain.flatten", {"region": "yard"}, task_id="bs1"))
+    env.client.task_status_result = {
+        "runs": [{
+            "run_id": "bs1", "task": "terrain.flatten", "state": "running",
+            "progress": {"cut": 3, "filled": 2},
+        }],
+        "active": "bs1",
+        "suspended": [],
+    }
+    out = run(env.skills.body_state_text())
+    assert "你正在做的事：整平（进行中），目前挖了 3 格、填了 2 格" in out
+    assert "bs1" not in out and "terrain.flatten" not in out
+
+    env.client.task_status_result = {
+        "runs": [{
+            "run_id": "bs1", "task": "terrain.flatten", "state": "finished",
+            "result_status": "blocked", "result_reason": "no_tool",
+            "result_data": {"required": "pickaxe"},
+        }],
+        "active": None,
+        "suspended": [],
+    }
+    out = run(env.skills.body_state_text())
+    assert "你正在做的事：整平（停下了：需要镐子）" in out
+
+
+def test_body_state_text_offline_and_dead(env):
+    env.client._status = {"state": "disconnected", "connected": False, "self": None}
+    out = run(env.skills.body_state_text())
+    assert "已断线" in out
+
+    env.client._status = connected_status(dead=True, self={
+        "x": 0.0, "y": 64.0, "z": 0.0, "health": 0, "food": 20, "held": None,
+    })
+    out = run(env.skills.body_state_text())
+    assert "已经死亡、还没复活" in out
+    assert "空手" not in out

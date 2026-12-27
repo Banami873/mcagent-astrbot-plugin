@@ -183,7 +183,7 @@ def test_submit_task_autonomous_passes_source_and_priority(tmp_path):
             priority=AUTONOMOUS_PRIORITY,
         )
     )
-    assert "已提交任务" in text
+    assert "开始做" in text and "已提交" not in text
     assert env.client.task_runs[0]["priority"] == AUTONOMOUS_PRIORITY
     tasks = env.tasks.list_tasks()
     assert len(tasks) == 1 and tasks[0]["source"] == "autonomous"
@@ -193,10 +193,10 @@ def test_submit_task_autonomous_passes_source_and_priority(tmp_path):
 
 def test_user_task_submission_allowed_while_autonomous_task_runs(tmp_path):
     env = make_skills(tmp_path)
-    assert "已提交" in run(
+    assert "开始做" in run(
         env.skills.submit_task("woodcut.gather", {}, source="autonomous", priority=100, origin_kind="autonomous")
     )
-    assert "已提交" in run(env.skills.submit_task("woodcut.gather", {}, requester="Alex"))
+    assert "开始做" in run(env.skills.submit_task("woodcut.gather", {}, requester="Alex"))
     runs = env.client.task_runs
     assert len(runs) == 2
     assert runs[0]["priority"] == 100
@@ -210,10 +210,10 @@ def test_stop_without_id_prefers_user_task_then_autonomous(tmp_path):
     env = make_skills(tmp_path)
     run(env.skills.submit_task("woodcut.gather", {}, task_id="auto-1", source="autonomous", priority=100))
     run(env.skills.submit_task("woodcut.gather", {}, task_id="user-1"))
-    assert "user-1" in env.skills.stop()
+    assert env.skills.stop() == "已叫停。"
     assert env.tasks.get("user-1")["status"] == "stopped"
     assert env.tasks.get("auto-1")["status"] == "running"
-    assert "auto-1" in env.skills.stop()
+    assert env.skills.stop() == "已叫停。"
     assert env.tasks.get("auto-1")["status"] == "stopped"
     env.state.close()
 
@@ -222,7 +222,7 @@ def test_run_do_cancels_autonomous_task_before_l2_action(tmp_path):
     env = make_skills(tmp_path)
     run(env.skills.submit_task("woodcut.gather", {}, task_id="auto-1", source="autonomous", priority=100))
     result = run(env.skills.run_do("go_to", {"x": 1, "y": 64, "z": 1}, requester="Alex"))
-    assert "go_to 成功" in result
+    assert "已到达" in result and "go_to 成功" not in result
     assert env.tasks.get("auto-1")["status"] == "stopped"
     assert env.stop_calls == ["auto-1"]
     assert any(c[0] == "l2_run" and c[1] == "go_to" for c in env.client.calls)

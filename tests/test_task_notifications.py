@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from mcagent.notifications import (
     TaskNotifier,
     blocked_summary,
+    format_event_text,
     format_notification,
     translate_reason,
 )
@@ -95,7 +96,7 @@ def make_cfg(*, speak_qq=False, owner_name="owner"):
     )
 
 
-def make_env(tmp_path, *, status=None, speak_qq=False, send_qq=None, publish=None, path=None):
+def make_env(tmp_path, *, status=None, speak_qq=False, send_qq=None, publish=None, wake=None, path=None):
     path = path or tmp_path / "mono-a.sqlite3"
     st = StateStore(path)
     mgr = TaskManager(st, clock=lambda: 1000.0)
@@ -121,6 +122,7 @@ def make_env(tmp_path, *, status=None, speak_qq=False, send_qq=None, publish=Non
         link=FakeLink(),
         send_qq=send_qq or default_send_qq,
         publish_mc=publish or default_publish,
+        wake_mc=wake,
         audit=audit,
     )
     return SimpleNamespace(
@@ -136,7 +138,7 @@ def submit(env, task_id="t1", *, origin_kind="qq", origin_ref="ops-1:FriendMessa
             origin_kind=origin_kind, origin_ref=origin_ref,
         )
     )
-    assert "已提交" in out
+    assert "开始做" in out and "已提交" not in out
 
 
 def finish(env, run_id, result_status, *, reason=None, data=None):
@@ -160,13 +162,13 @@ def finish(env, run_id, result_status, *, reason=None, data=None):
 def test_notification_templates_and_reason_translation():
     assert format_notification(
         {"task_id": "t1", "task_name": "woodcut.gather", "status": "completed"}
-    ) == "woodcut.gather已完成（任务 t1）"
+    ) == "砍树做完了"
     assert format_notification(
         {"task_id": "t2", "task_name": "terrain.flatten", "status": "failed", "reason": "no_path"}
-    ) == "terrain.flatten失败：没有可行路径"
+    ) == "整平没做成：没有可行路径"
     assert format_notification(
         {"task_id": "t3", "task_name": "terrain.flatten", "status": "failed", "reason": "internal_code"}
-    ) == "terrain.flatten失败：执行失败"
+    ) == "整平没做成：执行失败"
     assert translate_reason("option_not_applicable") == "当前方案不适用"
     assert translate_reason("已经是中文原因") == "已经是中文原因"
 
@@ -177,15 +179,39 @@ def test_notification_templates_and_reason_translation():
         },
         "缺 dirt 64",
     )
-    assert blocked == "terrain.flatten停下了：缺 dirt 64，需要备货或调整方案"
+    assert blocked == "整平停下了：缺 dirt 64"
+    assert "t4" not in blocked and "terrain.flatten" not in blocked
     assert blocked_summary(
         {"material_request": {"items": [{"item": "dirt", "shortfall": 64}]}}, "missing_materials"
     ) == "缺 dirt 64"
+    assert blocked_summary({"required": "pickaxe"}, "no_tool") == "需要镐子"
+    assert format_notification(
+        {
+            "task_id": "t4b", "task_name": "mine.collect",
+            "status": "paused", "run_status": "blocked", "reason": "no_tool",
+        },
+        "需要镐子",
+    ) == "采集停下了：需要镐子"
     long = blocked_summary(
         {"material_request": {"summary": "缺料：" + "x" * 100}}, "missing_materials"
     )
     assert len(long) <= 60 and long.endswith("…")
     assert format_notification({"task_id": "t5", "task_name": "x", "status": "stopped"}) is None
+
+    assert format_event_text(
+        {"task_id": "e1", "task_name": "woodcut.gather", "status": "completed"}
+    ) == "你刚才做的砍树做完了。"
+    assert format_event_text(
+        {"task_id": "e2", "task_name": "terrain.flatten", "status": "failed", "reason": "no_path"}
+    ) == "你刚才做的整平没做成：没有可行路径。"
+    assert format_event_text(
+        {
+            "task_id": "e3", "task_name": "mine.collect",
+            "status": "paused", "run_status": "blocked", "reason": "no_tool",
+        },
+        "需要镐子",
+    ) == "你刚才做的采集停下了：需要镐子。"
+    assert format_event_text({"task_id": "e4", "task_name": "x", "status": "stopped"}) is None
 
 
 # ------------------------------------------------------------------ QQ / 去重 / 补发
@@ -196,7 +222,7 @@ def test_qq_notification_sent_once_and_task_marked_notified(tmp_path):
     submit(env)
     finish(env, "t1", "succeeded")
     assert asyncio.run(env.notifier.poll_once()) == ["t1"]
-    assert env.sent_qq == [("ops-1:FriendMessage:u1", "woodcut.gather已完成（任务 t1）")]
+    assert env.sent_qq == [("ops-1:FriendMessage:u1", "砍树做完了")]
     row = env.mgr.get("t1")
     assert row["status"] == "completed" and row["notified"] == 1
     assert asyncio.run(env.notifier.poll_once()) == []
@@ -219,7 +245,7 @@ def test_blocked_notification_uses_short_quote_and_is_sent_once(tmp_path):
     )
     assert asyncio.run(env.notifier.poll_once()) == ["b1"]
     assert env.sent_qq == [
-        ("ops-1:FriendMessage:u1", "terrain.flatten停下了：缺 dirt 64、cobblestone 16，需要备货或调整方案")
+        ("ops-1:FriendMessage:u1", "整平停下了：缺 dirt 64、cobblestone 16")
     ]
     row = env.mgr.get("b1")
     assert row["status"] == "paused" and row["run_status"] == "blocked"
@@ -241,7 +267,7 @@ def test_restart_sends_previously_unnotified_final_task(tmp_path):
 
     env2 = make_env(tmp_path, path=path)
     assert asyncio.run(env2.notifier.poll_once()) == ["r1"]
-    assert env2.sent_qq == [("ops-1:FriendMessage:u1", "woodcut.gather已完成（任务 r1）")]
+    assert env2.sent_qq == [("ops-1:FriendMessage:u1", "砍树做完了")]
     env2.st.close()
 
 
@@ -282,7 +308,8 @@ def test_stopped_task_run_status_syncs_to_cancelled_via_poll(tmp_path):
     row = env.mgr.get("s2")
     assert row["status"] == "stopped" and row["run_status"] == "cancelled"
     out = asyncio.run(env.skills.task_status("s2"))
-    assert "后端 cancelled" in out and "后端 running" not in out
+    assert "正在做的事：砍树（已叫停）" in out
+    assert "cancelled" not in out and "running" not in out and "s2" not in out
     assert asyncio.run(env.notifier.poll_once()) == []
     env.st.close()
 
@@ -293,7 +320,8 @@ def test_stopped_task_task_status_syncs_backend_status(tmp_path):
     assert "已叫停" in env.skills.stop("s3")
     finish(env, "s3", "cancelled", reason="cancelled")
     out = asyncio.run(env.skills.task_status("s3"))
-    assert "后端 cancelled" in out and "后端 running" not in out
+    assert "正在做的事：砍树（已叫停）" in out
+    assert "cancelled" not in out and "running" not in out and "s3" not in out
     assert env.mgr.get("s3")["run_status"] == "cancelled"
     env.st.close()
 
@@ -332,7 +360,7 @@ def test_mc_notification_publishes_with_character_name_and_server(tmp_path):
         "server_id": "node-1",
         "server_name": "测试服",
         "player": "Mono_official",
-        "text": "woodcut.gather已完成（任务 m1）",
+        "text": "砍树做完了",
     }]
     assert env.sent_qq == []
     env.st.close()
@@ -363,9 +391,9 @@ def test_autonomous_notification_routes_mc_and_owner_qq_when_speak_qq(tmp_path):
         "server_id": "node-1",
         "server_name": "测试服",
         "player": "Mono_official",
-        "text": "woodcut.gather失败：角色死亡",
+        "text": "砍树没做成：角色死亡",
     }]
-    assert env.sent_qq == [("ops-1:FriendMessage:owner-uid", "woodcut.gather失败：角色死亡")]
+    assert env.sent_qq == [("ops-1:FriendMessage:owner-uid", "砍树没做成：角色死亡")]
     env.st.close()
 
 
@@ -376,6 +404,91 @@ def test_autonomous_notification_only_mc_when_speak_qq_off(tmp_path):
     assert asyncio.run(env.notifier.poll_once()) == ["a2"]
     assert len(env.published) == 1
     assert env.sent_qq == []
+    env.st.close()
+
+
+def test_mc_notification_uses_event_wake_when_available(tmp_path):
+    woke = []
+    published = []
+
+    def wake(task, text):
+        woke.append((task["task_id"], text))
+        return True
+
+    def publish(**kwargs):
+        published.append(kwargs)
+        return True
+
+    env = make_env(tmp_path, wake=wake, publish=publish)
+    submit(env, task_id="w1", origin_kind="mc", origin_ref="")
+    finish(env, "w1", "succeeded")
+    assert asyncio.run(env.notifier.poll_once()) == ["w1"]
+    assert woke == [("w1", "你刚才做的砍树做完了。")]
+    assert published == []
+    assert env.mgr.get("w1")["notified"] == 1
+    assert env.sent_qq == []
+    env.st.close()
+
+
+def test_mc_notification_falls_back_when_wake_fails_or_raises(tmp_path):
+    published = []
+
+    def publish(**kwargs):
+        published.append(kwargs)
+        return True
+
+    env = make_env(tmp_path, wake=lambda task, text: False, publish=publish)
+    submit(env, task_id="w2", origin_kind="mc", origin_ref="")
+    finish(env, "w2", "failed", reason="died")
+    assert asyncio.run(env.notifier.poll_once()) == ["w2"]
+    assert published == [{
+        "server_id": "node-1",
+        "server_name": "测试服",
+        "player": "Mono_official",
+        "text": "砍树没做成：角色死亡",
+    }]
+    env.st.close()
+
+    published2 = []
+
+    def publish2(**kwargs):
+        published2.append(kwargs)
+        return True
+
+    def broken_wake(task, text):
+        raise RuntimeError("boom")
+
+    env2 = make_env(tmp_path, path=tmp_path / "mono-b.sqlite3", wake=broken_wake, publish=publish2)
+    submit(env2, task_id="w3", origin_kind="mc", origin_ref="")
+    finish(env2, "w3", "succeeded")
+    assert asyncio.run(env2.notifier.poll_once()) == ["w3"]
+    assert published2 and published2[0]["text"] == "砍树做完了"
+    env2.st.close()
+
+
+def test_mc_event_origin_notifies_fixed_text_without_waking(tmp_path):
+    woke = []
+    published = []
+
+    def wake(task, text):
+        woke.append(text)
+        return True
+
+    def publish(**kwargs):
+        published.append(kwargs)
+        return True
+
+    env = make_env(tmp_path, wake=wake, publish=publish)
+    submit(env, task_id="e1", origin_kind="mc_event", origin_ref="")
+    finish(env, "e1", "succeeded")
+    assert asyncio.run(env.notifier.poll_once()) == ["e1"]
+    assert woke == []
+    assert published == [{
+        "server_id": "node-1",
+        "server_name": "测试服",
+        "player": "Mono_official",
+        "text": "砍树做完了",
+    }]
     env.st.close()
 
 

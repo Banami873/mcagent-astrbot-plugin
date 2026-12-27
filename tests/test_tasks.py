@@ -199,3 +199,37 @@ def test_attach_run_rejects_invalid_and_unknown_result_not_completed(tmp_path):
     assert not mgr.apply_run_result("t1", status="succeeded").ok
     assert mgr.get("t1")["status"] == "unknown_result"
     st.close()
+
+
+def test_origin_kind_accepts_mc_event_and_rejects_unknown(tmp_path):
+    mgr, st = make(tmp_path)
+    ok = mgr.submit(
+        task_id="e1", source="user", requester="event", goal="task:woodcut.gather",
+        action_scope="task", origin_kind="mc_event", origin_ref="",
+    )
+    assert ok.ok and ok.created
+    assert mgr.get("e1")["origin_kind"] == "mc_event"
+
+    bad = mgr.submit(
+        task_id="e2", source="user", requester="event", goal="task:woodcut.gather",
+        action_scope="task", origin_kind="magic", origin_ref="",
+    )
+    assert not bad.ok and "mc_event" in bad.message
+    st.close()
+
+
+def test_origin_kind_accepts_mc_event_and_rejects_unknown(tmp_path):
+    mgr, st = make(tmp_path)
+    ok = mgr.submit(
+        task_id="e1", source="user", requester="event", goal="task:woodcut.gather",
+        action_scope="task", origin_kind="mc_event", origin_ref="",
+    )
+    assert ok.ok and ok.created
+    assert mgr.get("e1")["origin_kind"] == "mc_event"
+
+    bad = mgr.submit(
+        task_id="e2", source="user", requester="event", goal="task:woodcut.gather",
+        action_scope="task", origin_kind="magic", origin_ref="",
+    )
+    assert not bad.ok and "mc_event" in bad.message
+    st.close()

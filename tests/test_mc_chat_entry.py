@@ -35,11 +35,14 @@ def _load_plugin_main():
     return mod
 
 
-def _cfg(*, bot_names=("mono",), allowed=(), llm=(MC_PLATFORM_ID,), admins=()):
+def _cfg(*, bot_names=("mono",), allowed=(), llm=(MC_PLATFORM_ID,), admins=(), window=None):
+    mc_chat = {"bot_names": list(bot_names), "allowed_players": list(allowed)}
+    if window is not None:
+        mc_chat["conversation_window_seconds"] = window
     return load_config(
         {
             "adapters": {"llm": list(llm), "ops": ["ops-1"]},
-            "mc_chat": {"bot_names": list(bot_names), "allowed_players": list(allowed)},
+            "mc_chat": mc_chat,
             "admins": list(admins),
         },
         env={},
@@ -60,6 +63,12 @@ def test_mc_chat_config_parses_lists_and_defaults():
     defaults = load_config({}, env={})
     assert defaults.mc_chat.bot_names == []
     assert defaults.mc_chat.allowed_players == []
+    assert defaults.mc_chat.conversation_window_seconds == 90
+    assert load_config({"mc_chat": {"conversation_window_seconds": 0}}, env={}).mc_chat.conversation_window_seconds == 0
+    assert load_config({"mc_chat": {"conversation_window_seconds": 3600}}, env={}).mc_chat.conversation_window_seconds == 3600
+    for bad in (-1, 3601, "abc"):
+        with pytest.raises(ConfigError):
+            load_config({"mc_chat": {"conversation_window_seconds": bad}}, env={})
 
 
 def test_mc_chat_config_rejects_mc_platform_in_ops():
@@ -128,6 +137,47 @@ def test_mc_chat_context_says_public_mc_not_qq():
         mc_server="生存服",
     )
     assert "管理员（与 QQ 管理员同权）" in admin_note
+
+
+def test_mc_chat_context_marks_followup_event_and_body_state():
+    followup = build_llm_context(
+        is_private=False,
+        actor_name="Alice",
+        actor_role="member",
+        owner_name="Owner",
+        mc_chat=True,
+        mc_chat_followup=True,
+        mc_server="生存服",
+        body_state="- 你的角色现在：位置 (1.0, 64.0, 2.0)。\n- 你现在没在做事。",
+    )
+    assert "接着刚才的对话" in followup and "没有重复叫你的名字" in followup
+    assert "仍然是在对你说" in followup
+    assert "你的角色现在：位置 (1.0, 64.0, 2.0)" in followup
+    assert "你现在没在做事" in followup
+
+    event = build_llm_context(
+        is_private=False,
+        actor_name="事件",
+        actor_role="member",
+        owner_name="Owner",
+        mc_chat=True,
+        mc_chat_event="你刚才做的砍树做完了。",
+        mc_server="生存服",
+        body_state="- 你的角色现在：位置 (1.0, 64.0, 2.0)。",
+    )
+    assert "不是玩家发来的消息" in event and "系统事件" in event
+    assert "你刚才做的砍树做完了。" in event
+    assert "点名你说话" not in event
+    assert "你的角色现在" in event
+
+    plain = build_llm_context(
+        is_private=False,
+        group_id="g1",
+        actor_name="Alice",
+        actor_role="member",
+        body_state="- 你的角色现在：位置 (1.0, 64.0, 2.0)。",
+    )
+    assert "你的角色现在" in plain
 
 
 # ------------------------------------------------------------------ plugin entry filter
@@ -204,6 +254,8 @@ def _fake_plugin(main, *, skills, cfg=None, published=None, platform=True, monke
     plugin.conversation = FakeConversation()
     plugin.audit = FakeAudit()
     plugin._mc_chat_warned = set()
+    plugin._mc_chat_window_player = ""
+    plugin._mc_chat_window_until = 0.0
     plugin._mc_turn_busy = False
     plugin._mc_turn_started = 0.0
     plugin._mc_turn_idle = asyncio.Event()
@@ -214,10 +266,13 @@ def _fake_plugin(main, *, skills, cfg=None, published=None, platform=True, monke
         "_warn_mc_chat_once",
         "_mc_chat_admitted",
         "_mc_chat_mentions",
+        "_mc_chat_window_seconds",
+        "_mc_chat_window_on_leave",
         "_handle_mc_chat",
         "_enter_mc_chat_llm",
         "_deliver_mc_chat",
         "_publish_task_notification_mc",
+        "_wake_task_event_mc",
         "_mc_turn_active",
         "_cancel_mc_turn_release",
         "_begin_mc_turn",
@@ -274,6 +329,7 @@ def test_mentioned_message_publishes_when_character_connected(monkeypatch):
     assert published[0]["text"] == "@MONO 帮我砍树"
     assert published[0]["server_id"] == "node-1"
     assert published[0]["server_name"] == "测试服"
+    assert published[0]["followup"] is False
     assert plugin.skills.calls == [("probe_status", 1.0)]
 
 
@@ -604,3 +660,166 @@ def test_on_llm_request_injects_caller_and_character_positions_in_mc_chat():
     asyncio.run(main.MCAgentPlugin.on_llm_request(plugin, FakeMcEvent(), req))
     assert "Alice 在游戏中的位置：(10.00, 64.00, 20.00)" in req.system_prompt
     assert "你的角色当前在游戏中的位置：(1.00, 65.00, 2.00)" in req.system_prompt
+
+
+# ------------------------------------------------------------------ conversation window
+
+
+def test_followup_within_window_publishes_without_mention(monkeypatch):
+    main = _load_plugin_main()
+    published = []
+    plugin = _fake_plugin(main, skills=FakeSkills(CONNECTED), published=published, monkeypatch=monkeypatch)
+    asyncio.run(plugin._handle_mc_chat({"player_name": "Alice", "message": "mono 你好", "is_bot": False}))
+    plugin._end_mc_turn()
+    asyncio.run(plugin._handle_mc_chat({"player_name": "Alice", "message": "帮我砍棵树", "is_bot": False}))
+    assert len(published) == 2
+    assert published[0]["followup"] is False
+    assert published[1]["text"] == "帮我砍棵树"
+    assert published[1]["followup"] is True
+    assert any(r.get("kind") == "mc_chat.enter_llm" and r.get("followup") for r in plugin.audit.records)
+    assert plugin._mc_chat_window_player == "Alice"
+
+
+def test_followup_window_expires_and_other_player_does_not_borrow_it(monkeypatch):
+    main = _load_plugin_main()
+    published = []
+    plugin = _fake_plugin(main, skills=FakeSkills(CONNECTED), published=published, monkeypatch=monkeypatch)
+    asyncio.run(plugin._handle_mc_chat({"player_name": "Alice", "message": "mono 你好", "is_bot": False}))
+    plugin._end_mc_turn()
+    assert len(published) == 1
+
+    asyncio.run(plugin._handle_mc_chat({"player_name": "Bob", "message": "帮我砍棵树", "is_bot": False}))
+    assert len(published) == 1, "其他玩家不能借用 Alice 的窗口"
+
+    plugin._mc_chat_window_until = main.time.monotonic() - 1
+    asyncio.run(plugin._handle_mc_chat({"player_name": "Alice", "message": "帮我砍棵树", "is_bot": False}))
+    assert len(published) == 1, "窗口过期后不带称呼不进入模型"
+
+
+def test_other_player_mention_takes_over_window(monkeypatch):
+    main = _load_plugin_main()
+    published = []
+    plugin = _fake_plugin(main, skills=FakeSkills(CONNECTED), published=published, monkeypatch=monkeypatch)
+    asyncio.run(plugin._handle_mc_chat({"player_name": "Alice", "message": "mono 你好", "is_bot": False}))
+    plugin._end_mc_turn()
+    asyncio.run(plugin._handle_mc_chat({"player_name": "Bob", "message": "mono 在吗", "is_bot": False}))
+    plugin._end_mc_turn()
+    assert plugin._mc_chat_window_player == "Bob"
+    asyncio.run(plugin._handle_mc_chat({"player_name": "Alice", "message": "接着刚才说", "is_bot": False}))
+    assert len(published) == 2
+
+
+def test_player_leave_ends_window(monkeypatch):
+    main = _load_plugin_main()
+    published = []
+    plugin = _fake_plugin(main, skills=FakeSkills(CONNECTED), published=published, monkeypatch=monkeypatch)
+    asyncio.run(plugin._handle_mc_chat({"player_name": "Alice", "message": "mono 你好", "is_bot": False}))
+    plugin._end_mc_turn()
+    plugin._mc_chat_window_on_leave("alice")
+    assert plugin._mc_chat_window_player == "" and plugin._mc_chat_window_until == 0.0
+    asyncio.run(plugin._handle_mc_chat({"player_name": "Alice", "message": "接着刚才说", "is_bot": False}))
+    assert len(published) == 1
+
+
+def test_window_zero_disables_followup(monkeypatch):
+    main = _load_plugin_main()
+    published = []
+    plugin = _fake_plugin(
+        main, skills=FakeSkills(CONNECTED), cfg=_cfg(window=0), published=published, monkeypatch=monkeypatch,
+    )
+    asyncio.run(plugin._handle_mc_chat({"player_name": "Alice", "message": "mono 你好", "is_bot": False}))
+    plugin._end_mc_turn()
+    asyncio.run(plugin._handle_mc_chat({"player_name": "Alice", "message": "帮我砍棵树", "is_bot": False}))
+    assert len(published) == 1
+
+
+# ------------------------------------------------------------------ event wake / platform extras
+
+
+def test_wake_task_event_mc_publishes_event_and_holds_turn(monkeypatch):
+    main = _load_plugin_main()
+    published = []
+    plugin = _fake_plugin(main, skills=FakeSkills(CONNECTED), published=published, monkeypatch=monkeypatch)
+    events = []
+    monkeypatch.setattr(
+        main.mc_platform,
+        "publish_mc_event",
+        lambda **kwargs: events.append(kwargs) or True,
+    )
+    ok = asyncio.run(
+        plugin._wake_task_event_mc(
+            {"task_name": "woodcut.gather", "status": "completed"}, "你刚才做的砍树做完了。"
+        )
+    )
+    assert ok is True
+    assert events == [{
+        "server_id": "node-1",
+        "server_name": "测试服",
+        "text": "你刚才做的砍树做完了。",
+    }]
+    assert plugin._mc_turn_busy is True
+    assert any(r.get("kind") == "mc_chat.event_wake" and r.get("published") for r in plugin.audit.records)
+    assert published == [], "事件唤醒不是普通入站消息"
+    plugin._end_mc_turn()
+
+
+def test_wake_task_event_mc_fails_when_busy_or_offline(monkeypatch):
+    main = _load_plugin_main()
+    published = []
+    events = []
+    monkeypatch.setattr(main.mc_platform, "publish_mc_event", lambda **kwargs: events.append(kwargs) or True)
+    plugin = _fake_plugin(main, skills=FakeSkills(CONNECTED), published=published, monkeypatch=monkeypatch)
+    plugin._begin_mc_turn()
+    assert asyncio.run(plugin._wake_task_event_mc({"task_name": "woodcut.gather"}, "事件")) is False
+    plugin._end_mc_turn()
+
+    offline = _fake_plugin(
+        main, skills=FakeSkills(DISCONNECTED), published=published, monkeypatch=monkeypatch,
+    )
+    assert asyncio.run(offline._wake_task_event_mc({"task_name": "woodcut.gather"}, "事件")) is False
+    assert events == []
+
+
+def test_task_origin_marks_event_wake_as_mc_event():
+    main = _load_plugin_main()
+
+    class Event:
+        def __init__(self, extra):
+            self.extra = extra
+
+        def get_platform_id(self):
+            return MC_PLATFORM_ID
+
+        def get_extra(self, key=None, default=None):
+            return self.extra.get(key, default)
+
+        unified_msg_origin = "mcagent_mc:GroupMessage:node-1"
+
+    assert main.MCAgentPlugin._task_origin(Event({})) == ("mc", "")
+    assert main.MCAgentPlugin._task_origin(Event({"mcagent_event_wake": True})) == ("mc_event", "")
+
+
+def test_platform_publish_event_and_followup_extras():
+    main = _load_plugin_main()
+    platform, queue = _make_platform(main)
+    try:
+        assert platform.publish(
+            server_id="node-1", server_name="测试服", player="Alice", text="接着刚才说", followup=True
+        ) is True
+        event = queue.get_nowait()
+        assert event.get_extra("mcagent_mc_followup") is True
+        assert event.get_extra("mcagent_mc_event") is None
+
+        assert platform.publish_event(
+            server_id="node-1", server_name="测试服", text="你刚才做的砍树做完了。"
+        ) is True
+        event2 = queue.get_nowait()
+        assert event2.get_sender_name() == "事件"
+        assert event2.get_message_str() == "你刚才做的砍树做完了。"
+        assert event2.get_extra("mcagent_mc_event") == "你刚才做的砍树做完了。"
+        assert event2.get_extra("mcagent_event_wake") is True
+        assert event2.is_wake is True
+        assert platform.publish_event(server_id="node-1", server_name="测试服", text="  ") is False
+    finally:
+        asyncio.run(platform.terminate())
+        main.mc_platform.reset_mc_platform_state()
