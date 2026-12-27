@@ -113,6 +113,25 @@ def _progress_text(progress: Any) -> str:
     return "，".join(parts)
 
 
+def region_parts(regions: Any) -> list[str]:
+    """把已登记区域渲染成“名称（x..，y..，z..）”片段，供任务目录与快照共用。"""
+
+    parts: list[str] = []
+    for r in list(regions or []):
+        if not isinstance(r, dict) or not r.get("name"):
+            continue
+        lo = r.get("min") if isinstance(r.get("min"), dict) else {}
+        hi = r.get("max") if isinstance(r.get("max"), dict) else {}
+        try:
+            parts.append(
+                f"{r['name']}（x {float(lo['x']):g}..{float(hi['x']):g}，"
+                f"y {float(lo['y']):g}..{float(hi['y']):g}，z {float(lo['z']):g}..{float(hi['z']):g}）"
+            )
+        except (KeyError, TypeError, ValueError):
+            parts.append(str(r["name"]))
+    return parts
+
+
 def _coord_number(value: Any) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
@@ -1772,19 +1791,7 @@ class CharacterSkills:
         pc = getattr(self.config, "player_client", None)
         regions = list(getattr(pc, "regions", []) or [])
         whitelist = bool(getattr(pc, "regions_whitelist", True))
-        parts: list[str] = []
-        for r in regions:
-            if not isinstance(r, dict) or not r.get("name"):
-                continue
-            lo = r.get("min") if isinstance(r.get("min"), dict) else {}
-            hi = r.get("max") if isinstance(r.get("max"), dict) else {}
-            try:
-                parts.append(
-                    f"{r['name']}（x {float(lo['x']):g}..{float(hi['x']):g}，"
-                    f"y {float(lo['y']):g}..{float(hi['y']):g}，z {float(lo['z']):g}..{float(hi['z']):g}）"
-                )
-            except (KeyError, TypeError, ValueError):
-                parts.append(str(r["name"]))
+        parts = region_parts(regions)
         if whitelist:
             if not parts:
                 return (

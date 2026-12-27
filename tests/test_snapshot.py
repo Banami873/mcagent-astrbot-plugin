@@ -206,9 +206,45 @@ def test_snapshot_missing_data_reports_unknown_and_placeholder():
     assert "背包：未知" in snapshot
     assert "周围环境：未知" in snapshot
     assert "已登记地点：暂无" in snapshot
+    assert "已授权区域：未知" in snapshot
     assert "当前任务：未知（读不到任务表）" in snapshot
     assert "【最近动态" in snapshot and "- 暂无" in snapshot
     assert "原因：未知（读不到任务表）" in snapshot
+
+
+def test_snapshot_lists_authorized_regions_from_config():
+    config = SimpleNamespace(
+        player_client=SimpleNamespace(
+            regions=[{
+                "name": "lab",
+                "min": {"x": -52, "y": 149, "z": 4},
+                "max": {"x": -36, "y": 158, "z": 20},
+            }],
+            regions_whitelist=True,
+        )
+    )
+    snapshot = _run(collect_snapshot(skills=None, tasks=None, activity="", config=config))
+    assert "已授权区域（任务参数 region 可填区域名）：lab（x -52..-36，y 149..158，z 4..20）" in snapshot
+
+
+def test_snapshot_empty_whitelist_regions_and_blacklist_regions():
+    empty = SimpleNamespace(
+        player_client=SimpleNamespace(regions=[], regions_whitelist=True)
+    )
+    snapshot = _run(collect_snapshot(skills=None, tasks=None, activity="", config=empty))
+    assert "已授权区域：暂无（白名单模式，未登记任何区域）" in snapshot
+    blacklist = SimpleNamespace(
+        player_client=SimpleNamespace(
+            regions=[{
+                "name": "spawn",
+                "min": {"x": 0, "y": 60, "z": 0},
+                "max": {"x": 10, "y": 70, "z": 10},
+            }],
+            regions_whitelist=False,
+        )
+    )
+    snapshot = _run(collect_snapshot(skills=None, tasks=None, activity="", config=blacklist))
+    assert "已登记禁区（黑名单模式，这些范围不能操作）：spawn（x 0..10，y 60..70，z 0..10）" in snapshot
 
 
 def test_snapshot_observe_and_places_failures_are_unknown_or_unviewed():

@@ -1612,6 +1612,7 @@ class MCAgentPlugin(Star):
             status_loaded=True,
             places=places,
             places_loaded=True,
+            config=self.cfg,
         )
 
         async def decide(context: str) -> ModelReply:
@@ -2840,6 +2841,7 @@ class MCAgentPlugin(Star):
                         tasks=getattr(self, "tasks", None) if tools_on else None,
                         goals=getattr(self, "goals", None) if tools_on else None,
                         activity=activity_text,
+                        config=self.cfg,
                     )
             note = build_llm_context(
                 is_private=bool(event.is_private_chat()),

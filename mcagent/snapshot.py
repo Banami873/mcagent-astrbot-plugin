@@ -14,7 +14,7 @@ from .labels import TASK_LABELS, status_label
 from .notifications import blocked_summary, translate_reason
 from .places import place_line
 from .player_client import connection_state, self_position
-from .skills import _progress_text
+from .skills import _progress_text, region_parts
 
 SNAPSHOT_HEADER = "【统一接地快照（插件自动提供，每轮更新，不是用户说的话）】"
 SNAPSHOT_STATUS_TIMEOUT = 0.8
@@ -296,8 +296,31 @@ def _render_entities(entities: list[Any]) -> str:
     return "- 附近实体：" + "；".join(parts) + more
 
 
+def _render_regions_line(config: Any) -> str:
+    """已登记授权区域/禁区一行：让模型在普通对话里也知道区域名和范围。"""
+
+    pc = getattr(config, "player_client", None) if config is not None else None
+    if pc is None:
+        return "- 已授权区域：未知"
+    regions = getattr(pc, "regions", None)
+    if not isinstance(regions, list):
+        return "- 已授权区域：未知"
+    whitelist = bool(getattr(pc, "regions_whitelist", True))
+    parts = region_parts(regions)
+    if whitelist:
+        if not parts:
+            return "- 已授权区域：暂无（白名单模式，未登记任何区域）"
+        return "- 已授权区域（任务参数 region 可填区域名）：" + "、".join(parts)
+    if not parts:
+        return "- 已授权区域：无禁区（黑名单模式，可用任意坐标范围）"
+    return "- 已登记禁区（黑名单模式，这些范围不能操作）：" + "、".join(parts)
+
+
 def _render_surroundings(
-    observed: Any, connected: bool, places: list[dict[str, Any]] | None
+    observed: Any,
+    connected: bool,
+    places: list[dict[str, Any]] | None,
+    config: Any = None,
 ) -> str:
     lines = ["【周围】"]
     if not connected:
@@ -357,6 +380,7 @@ def _render_surroundings(
             lines.append("  " + place_line(place))
         if len(places) > SNAPSHOT_MAX_PLACES:
             lines.append(f"  …共 {len(places)} 个")
+    lines.append(_render_regions_line(config))
     return "\n".join(lines)
 
 
@@ -676,6 +700,7 @@ async def collect_snapshot(
     status_loaded: bool = False,
     places: Any = None,
     places_loaded: bool = False,
+    config: Any = None,
     now: float | None = None,
 ) -> str:
     """收集真实状态并拼成一份统一接地快照（只读、短超时、失败不影响主流程）。"""
@@ -683,6 +708,8 @@ async def collect_snapshot(
     if not status_loaded:
         status = await _fetch_status(skills)
     connected = isinstance(status, dict) and connection_state(status) == "connected"
+    if config is None:
+        config = getattr(skills, "config", None)
     mgr = tasks if tasks is not None else getattr(skills, "tasks", None)
     stamp = time.time() if now is None else float(now)
 
@@ -698,7 +725,7 @@ async def collect_snapshot(
     sections = [
         _render_self(status),
         _render_inventory(inventory, connected),
-        _render_surroundings(observed, connected, places_value),
+        _render_surroundings(observed, connected, places_value, config),
         _render_doing(mgr, task_data, stamp, goals),
         _render_activity(activity),
         _render_failure(mgr, task_data),
