@@ -126,8 +126,8 @@ def test_blocked_step_pauses_goal_and_snapshot_shows_gap(tmp_path):
     env.client.task_status_result = {
         "runs": [{
             "run_id": "t1", "task": "woodcut.gather", "state": "finished",
-            "result_status": "blocked", "result_reason": "no_tool",
-            "result_data": {"required": "pickaxe"},
+            "result_status": "blocked", "result_reason": "region_not_authorized",
+            "result_data": {},
         }],
         "active": None, "suspended": [], "lease": None,
     }
@@ -137,7 +137,7 @@ def test_blocked_step_pauses_goal_and_snapshot_shows_gap(tmp_path):
     assert goal["steps"][0]["status"] == "blocked"
     snapshot = run(collect_snapshot(skills=None, tasks=env.tasks, goals=env.goals, activity="", now=1000.0))
     assert "当前目标：砍树（用户目标，已暂停）" in snapshot
-    assert "卡在：需要镐子" in snapshot
+    assert "卡在：区域未授权" in snapshot
     assert "t1" not in snapshot and "woodcut.gather" not in snapshot
     env.state.close()
 

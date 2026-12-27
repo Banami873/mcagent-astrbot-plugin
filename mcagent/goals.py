@@ -18,6 +18,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
+from .combo import (
+    MAX_REPAIR_ROUNDS,
+    MAX_SAME_FAILURE_RETRIES,
+    classify_failure,
+    plan_repair,
+)
 from .labels import TASK_LABELS, task_label
 from .notifications import translate_reason
 
@@ -63,6 +69,23 @@ def _clean_text(value: Any, limit: int = MAX_TEXT) -> str:
     if len(text) > limit:
         return text[: max(1, limit - 1)] + "…"
     return text
+
+
+def _new_step(task: str, title: Any = None, params: Any = None) -> dict[str, Any]:
+    name = str(task or "").strip()
+    return {
+        "task": name,
+        "title": _clean_text(title or TASK_LABELS.get(name, task_label(name)), 40),
+        "params": copy.deepcopy(params) if isinstance(params, dict) else {},
+        "status": "pending",
+        "task_id": "",
+        "reason": "",
+        "started_at": None,
+        "finished_at": None,
+        "attempts": 0,
+        "repair_rounds": 0,
+        "failures": {},
+    }
 
 
 def _catalog_map(catalog: Any) -> dict[str, dict[str, Any]]:
@@ -316,6 +339,21 @@ class GoalManager:
                 if step_status not in STEP_STATUSES:
                     step_status = "pending"
                 params = raw.get("params") if isinstance(raw.get("params"), dict) else {}
+                try:
+                    attempts = max(0, int(raw.get("attempts") or 0))
+                    repair_rounds = max(0, int(raw.get("repair_rounds") or 0))
+                except (TypeError, ValueError):
+                    attempts, repair_rounds = 0, 0
+                failures: dict[str, int] = {}
+                raw_failures = raw.get("failures")
+                if isinstance(raw_failures, dict):
+                    for key, value in raw_failures.items():
+                        try:
+                            count = int(value)
+                        except (TypeError, ValueError):
+                            continue
+                        if count > 0:
+                            failures[str(key)[:32]] = count
                 steps.append({
                     "task": task,
                     "title": _clean_text(raw.get("title") or TASK_LABELS.get(task, task), 40),
@@ -325,6 +363,9 @@ class GoalManager:
                     "reason": _clean_text(raw.get("reason")),
                     "started_at": raw.get("started_at"),
                     "finished_at": raw.get("finished_at"),
+                    "attempts": attempts,
+                    "repair_rounds": repair_rounds,
+                    "failures": failures,
                 })
         if current_step < 0:
             current_step = 0
@@ -341,6 +382,39 @@ class GoalManager:
                     })
                 elif isinstance(raw, str) and _clean_text(raw):
                     requirements.append({"text": _clean_text(raw), "at": None})
+        repairs: list[dict[str, Any]] = []
+        raw_repairs = item.get("repairs")
+        if isinstance(raw_repairs, list):
+            for raw in raw_repairs[-10:]:
+                if not isinstance(raw, dict):
+                    continue
+                entry: dict[str, Any] = {
+                    "at": raw.get("at"),
+                    "step_index": raw.get("step_index"),
+                    "step_title": _clean_text(raw.get("step_title"), 40),
+                    "action": str(raw.get("action") or "").strip()[:24],
+                    "category": str(raw.get("category") or "").strip()[:24],
+                    "reason": _clean_text(raw.get("reason"), 80),
+                    "attempt": raw.get("attempt"),
+                    "round": raw.get("round"),
+                    "note": _clean_text(raw.get("note"), 120),
+                }
+                inserted = raw.get("inserted")
+                if isinstance(inserted, list):
+                    entry["inserted"] = [
+                        _clean_text(value, 40) for value in inserted[:8] if str(value or "").strip()
+                    ]
+                repairs.append(entry)
+        try:
+            repair_total = max(0, int(item.get("repair_total") or 0))
+        except (TypeError, ValueError):
+            repair_total = 0
+        template = str(item.get("template") or "").strip()[:64]
+        template_params = (
+            copy.deepcopy(item.get("template_params"))
+            if isinstance(item.get("template_params"), dict)
+            else {}
+        )
         return {
             "goal_id": goal_id,
             "description": description,
@@ -350,10 +424,15 @@ class GoalManager:
             "requester": str(item.get("requester") or ""),
             "origin_kind": str(item.get("origin_kind") or ""),
             "origin_ref": str(item.get("origin_ref") or ""),
+            "template": template,
+            "template_params": template_params,
+            "auto_advance": bool(item.get("auto_advance")),
             "steps": steps,
             "current_step": current_step,
             "reason": _clean_text(item.get("reason")),
             "requirements": requirements,
+            "repairs": repairs,
+            "repair_total": repair_total,
             "budget": copy.deepcopy(item.get("budget")) if isinstance(item.get("budget"), dict) else {},
             "deadline": deadline,
             "created_at": created_at,
@@ -556,6 +635,9 @@ class GoalManager:
         steps: Any = None,
         budget: dict[str, Any] | None = None,
         limit_seconds: float | None = None,
+        template: str = "",
+        template_params: dict[str, Any] | None = None,
+        auto_advance: bool = False,
     ) -> GoalResult:
         self._expire_due()
         text = _clean_text(description)
@@ -579,16 +661,11 @@ class GoalManager:
             for raw in steps[:MAX_STEPS]:
                 if not isinstance(raw, dict) or not str(raw.get("task") or "").strip():
                     continue
-                normalized_steps.append({
-                    "task": str(raw["task"]).strip(),
-                    "title": _clean_text(raw.get("title") or TASK_LABELS.get(str(raw["task"]).strip(), "这件事"), 40),
-                    "params": copy.deepcopy(raw.get("params")) if isinstance(raw.get("params"), dict) else {},
-                    "status": "pending",
-                    "task_id": "",
-                    "reason": "",
-                    "started_at": None,
-                    "finished_at": None,
-                })
+                normalized_steps.append(_new_step(
+                    str(raw["task"]).strip(),
+                    raw.get("title") or TASK_LABELS.get(str(raw["task"]).strip(), "这件事"),
+                    raw.get("params") if isinstance(raw.get("params"), dict) else {},
+                ))
         deadline = None
         if limit_seconds is not None:
             try:
@@ -605,10 +682,15 @@ class GoalManager:
             "requester": str(requester or ""),
             "origin_kind": str(origin_kind or ""),
             "origin_ref": str(origin_ref or ""),
+            "template": str(template or "").strip()[:64],
+            "template_params": copy.deepcopy(template_params) if isinstance(template_params, dict) else {},
+            "auto_advance": bool(auto_advance),
             "steps": normalized_steps,
             "current_step": 0,
             "reason": "",
             "requirements": [],
+            "repairs": [],
+            "repair_total": 0,
             "budget": copy.deepcopy(budget) if isinstance(budget, dict) else {},
             "deadline": deadline,
             "created_at": now,
@@ -632,7 +714,10 @@ class GoalManager:
                 "source": src,
                 "position": self._queue_position(gid, src),
             })
-        return GoalResult(True, True, self._copy(goal), "已排队" if queued else "已创建", queued=queued)
+        return GoalResult(
+            True, True, self._copy(goal), "已排队" if queued else "已创建",
+            queued=queued, position=self._queue_position(gid, src) if queued else 0,
+        )
 
     def _queue_position(self, goal_id: str, source: str) -> int:
         for index, goal in enumerate(self._queued_raw(source), 1):
@@ -690,16 +775,7 @@ class GoalManager:
         gid = self._next_goal_id()
         now = self.clock()
         text = _clean_text(description or TASK_LABELS.get(name, task_label(name)))
-        step = {
-            "task": name,
-            "title": _clean_text(TASK_LABELS.get(name, task_label(name)), 40),
-            "params": copy.deepcopy(params) if isinstance(params, dict) else {},
-            "status": "pending",
-            "task_id": "",
-            "reason": "",
-            "started_at": None,
-            "finished_at": None,
-        }
+        step = _new_step(name, TASK_LABELS.get(name, task_label(name)), params)
         goal = {
             "goal_id": gid,
             "description": text,
@@ -709,10 +785,15 @@ class GoalManager:
             "requester": str(requester or ""),
             "origin_kind": str(origin_kind or ""),
             "origin_ref": str(origin_ref or ""),
+            "template": "",
+            "template_params": {},
+            "auto_advance": False,
             "steps": [step],
             "current_step": 0,
             "reason": "",
             "requirements": [],
+            "repairs": [],
+            "repair_total": 0,
             "budget": {},
             "deadline": None,
             "created_at": now,
@@ -793,10 +874,15 @@ class GoalManager:
                 "requester": str(requester or ""),
                 "origin_kind": str(origin_kind or ""),
                 "origin_ref": str(origin_ref or ""),
+                "template": "",
+                "template_params": {},
+                "auto_advance": False,
                 "steps": [],
                 "current_step": 0,
                 "reason": "",
                 "requirements": [],
+                "repairs": [],
+                "repair_total": 0,
                 "budget": {},
                 "deadline": None,
                 "created_at": now,
@@ -805,16 +891,7 @@ class GoalManager:
             self._goals.append(goal)
             created = True
         if not goal.get("steps"):
-            goal["steps"] = [{
-                "task": name,
-                "title": _clean_text(TASK_LABELS.get(name, task_label(name)), 40),
-                "params": copy.deepcopy(params) if isinstance(params, dict) else {},
-                "status": "pending",
-                "task_id": "",
-                "reason": "",
-                "started_at": None,
-                "finished_at": None,
-            }]
+            goal["steps"] = [_new_step(name, TASK_LABELS.get(name, task_label(name)), params)]
             goal["current_step"] = 0
         step = self._current_step(goal)
         if step is None:
@@ -823,6 +900,8 @@ class GoalManager:
             return GoalResult(False, False, self._copy(goal), "当前目标计划的下一步不匹配")
         if str(step.get("task_id") or "").strip() and str(step.get("task_id")) != tid:
             return GoalResult(False, False, self._copy(goal), "当前步骤已绑定其他任务")
+        if str(step.get("task_id") or "") != tid:
+            step["attempts"] = int(step.get("attempts") or 0) + 1
         step["task_id"] = tid
         step["status"] = "running"
         step["started_at"] = now
@@ -867,22 +946,20 @@ class GoalManager:
             if str(raw.get("status") or "") == "running" or str(raw.get("task_id") or "").strip():
                 return GoalResult(False, False, self._copy(goal), "当前步骤正在执行，先叫停再改计划")
             task = str(raw["task"]).strip()
-            normalized.append({
-                "task": task,
-                "title": _clean_text(raw.get("title") or TASK_LABELS.get(task, task), 40),
-                "params": copy.deepcopy(raw.get("params")) if isinstance(raw.get("params"), dict) else {},
-                "status": "pending",
-                "task_id": "",
-                "reason": "",
-                "started_at": None,
-                "finished_at": None,
-            })
+            normalized.append(_new_step(
+                task,
+                raw.get("title") or TASK_LABELS.get(task, task),
+                raw.get("params") if isinstance(raw.get("params"), dict) else {},
+            ))
         current = self._current_step(goal)
         if current is not None and str(current.get("status") or "") == "running" and str(current.get("task_id") or ""):
             return GoalResult(False, False, self._copy(goal), "当前步骤正在执行，先叫停再改计划")
         goal["steps"] = normalized
         goal["current_step"] = 0
         goal["reason"] = ""
+        goal["repairs"] = []
+        goal["repair_total"] = 0
+        goal["auto_advance"] = True
         goal["updated_at"] = self.clock()
         self._save()
         self._audit({
@@ -892,8 +969,280 @@ class GoalManager:
         })
         return GoalResult(True, False, self._copy(goal), "")
 
-    def sync_task_result(self, task: dict[str, Any] | None) -> GoalResult:
-        """把根任务终态回写到绑定的计划步骤，并推进或停下目标。"""
+    def _append_repair(
+        self,
+        goal: dict[str, Any],
+        *,
+        step_index: int,
+        step_title: str,
+        action: str,
+        category: str = "",
+        reason: Any = "",
+        attempt: int = 0,
+        round_no: int = 0,
+        inserted: list[str] | None = None,
+        note: str = "",
+    ) -> None:
+        now = self.clock()
+        entry: dict[str, Any] = {
+            "at": now,
+            "step_index": step_index,
+            "step_title": _clean_text(step_title, 40),
+            "action": action,
+            "category": category,
+            "reason": _clean_text(reason, 80),
+            "attempt": attempt,
+            "round": round_no,
+            "note": _clean_text(note, 120),
+        }
+        if inserted:
+            entry["inserted"] = [_clean_text(item, 40) for item in inserted[:8]]
+        repairs = goal.get("repairs") if isinstance(goal.get("repairs"), list) else []
+        repairs.append(entry)
+        goal["repairs"] = repairs[-10:]
+        goal["repair_total"] = int(goal.get("repair_total") or 0) + 1
+
+    @staticmethod
+    def _reset_step_pending(step: dict[str, Any]) -> None:
+        step["status"] = "pending"
+        step["task_id"] = ""
+        step["reason"] = ""
+        step["started_at"] = None
+        step["finished_at"] = None
+
+    @staticmethod
+    def _normalize_inserted(raw: Any) -> dict[str, Any]:
+        item = raw if isinstance(raw, dict) else {}
+        return _new_step(
+            str(item.get("task") or "").strip(),
+            item.get("title"),
+            item.get("params") if isinstance(item.get("params"), dict) else {},
+        )
+
+    @staticmethod
+    def _repair_history_text(step: dict[str, Any]) -> str:
+        attempts = int(step.get("attempts") or 0)
+        rounds = int(step.get("repair_rounds") or 0)
+        parts: list[str] = []
+        if attempts:
+            parts.append(f"已尝试 {attempts} 次")
+        if rounds:
+            parts.append(f"自动补做 {rounds} 轮")
+        return "、".join(parts)
+
+    @staticmethod
+    def _region_for_step(goal: dict[str, Any], step: dict[str, Any], data: Any) -> Any:
+        params = step.get("params") if isinstance(step.get("params"), dict) else {}
+        for value in (params.get("region"), data.get("region") if isinstance(data, dict) else None):
+            if value not in (None, ""):
+                return value
+        for item in goal.get("steps") or []:
+            if not isinstance(item, dict):
+                continue
+            other = item.get("params") if isinstance(item.get("params"), dict) else {}
+            if other.get("region") not in (None, ""):
+                return other.get("region")
+        return ""
+
+    def _pause_after_failure(
+        self,
+        goal: dict[str, Any],
+        step: dict[str, Any],
+        step_index: int,
+        tid: str,
+        status: str,
+        reason_raw: str,
+        detail: str,
+        *,
+        category: str,
+        note: str,
+        exhausted: bool,
+    ) -> GoalResult:
+        now = self.clock()
+        if status == "paused":
+            step["status"] = "blocked"
+            step["reason"] = detail or reason_raw or "blocked"
+            kind = "goal.step.blocked"
+        else:
+            step["status"] = "failed"
+            step["reason"] = reason_raw or detail or "failed"
+            kind = "goal.step.failed"
+        step["finished_at"] = now
+        base = translate_reason(detail or reason_raw or ("blocked" if status == "paused" else "failed"))
+        summary = self._repair_history_text(step)
+        extra = "；".join(part for part in (summary, note) if part)
+        goal["status"] = "paused"
+        goal["reason"] = (
+            f"步骤{'卡住' if status == 'paused' else '失败'}：{base}"
+            + (f"（{extra}）" if extra else "")
+        )
+        goal["auto_advance"] = False
+        goal["updated_at"] = now
+        self._append_repair(
+            goal,
+            step_index=step_index,
+            step_title=self._step_label(step),
+            action="paused",
+            category=category,
+            reason=reason_raw or detail,
+            attempt=int(step.get("attempts") or 0),
+            round_no=int(step.get("repair_rounds") or 0),
+            note=note,
+        )
+        self._audit({
+            "kind": kind,
+            "goal_id": goal["goal_id"],
+            "task_id": tid,
+            "task": step.get("task"),
+            "reason": reason_raw or detail,
+            "category": category,
+        })
+        self._audit({
+            "kind": "goal.paused",
+            "goal_id": goal["goal_id"],
+            "reason": goal["reason"],
+        })
+        if exhausted:
+            self._audit({
+                "kind": "goal.repair.exhausted",
+                "goal_id": goal["goal_id"],
+                "task_id": tid,
+                "task": step.get("task"),
+                "category": category,
+                "reason": reason_raw or detail,
+                "attempts": int(step.get("attempts") or 0),
+                "repair_rounds": int(step.get("repair_rounds") or 0),
+                "note": note,
+            })
+        self._save()
+        return GoalResult(True, False, self._copy(goal), "")
+
+    def _handle_step_failure(
+        self,
+        goal: dict[str, Any],
+        step: dict[str, Any],
+        step_index: int,
+        tid: str,
+        status: str,
+        reason_raw: str,
+        detail: str,
+        result_data: Any,
+    ) -> GoalResult:
+        now = self.clock()
+        data = result_data if isinstance(result_data, dict) else {}
+        category = classify_failure(reason_raw or detail, data, step)
+        failures = step.get("failures") if isinstance(step.get("failures"), dict) else {}
+        count = int(failures.get(category, 0)) + 1
+        attempts = int(step.get("attempts") or 0)
+        rounds = int(step.get("repair_rounds") or 0)
+        step_title = self._step_label(step)
+        if category == "fatal":
+            return self._pause_after_failure(
+                goal, step, step_index, tid, status, reason_raw, detail,
+                category=category, note="这类失败不自动绕过", exhausted=False,
+            )
+        if category == "transient":
+            if count > MAX_SAME_FAILURE_RETRIES:
+                return self._pause_after_failure(
+                    goal, step, step_index, tid, status, reason_raw, detail,
+                    category=category, note=f"同类失败已重试 {MAX_SAME_FAILURE_RETRIES} 次",
+                    exhausted=True,
+                )
+            failures[category] = count
+            step["failures"] = failures
+            self._reset_step_pending(step)
+            goal["status"] = "active"
+            goal["auto_advance"] = True
+            goal["reason"] = ""
+            goal["updated_at"] = now
+            self._append_repair(
+                goal, step_index=step_index, step_title=step_title, action="retry",
+                category=category, reason=reason_raw or detail, attempt=attempts,
+                round_no=rounds, note=f"同类失败第 {count} 次重试",
+            )
+            self._audit({
+                "kind": "goal.step.retried",
+                "goal_id": goal["goal_id"],
+                "task_id": tid,
+                "task": step.get("task"),
+                "category": category,
+                "reason": reason_raw or detail,
+                "attempt": count,
+                "step_index": step_index,
+            })
+            self._save()
+            return GoalResult(True, False, self._copy(goal), "")
+        if count > MAX_SAME_FAILURE_RETRIES:
+            return self._pause_after_failure(
+                goal, step, step_index, tid, status, reason_raw, detail,
+                category=category, note=f"同类失败已重试 {MAX_SAME_FAILURE_RETRIES} 次",
+                exhausted=True,
+            )
+        if rounds >= MAX_REPAIR_ROUNDS:
+            return self._pause_after_failure(
+                goal, step, step_index, tid, status, reason_raw, detail,
+                category=category, note=f"每步最多补做 {MAX_REPAIR_ROUNDS} 轮",
+                exhausted=True,
+            )
+        region = self._region_for_step(goal, step, data)
+        inserted, note, err = plan_repair(
+            category, reason_raw or detail, data, step, region=region,
+        )
+        steps = goal.get("steps") if isinstance(goal.get("steps"), list) else []
+        if err or not inserted:
+            return self._pause_after_failure(
+                goal, step, step_index, tid, status, reason_raw, detail,
+                category=category, note=f"补不出对应步骤：{err or '缺少缺口数据'}",
+                exhausted=True,
+            )
+        if len(steps) + len(inserted) > MAX_STEPS:
+            return self._pause_after_failure(
+                goal, step, step_index, tid, status, reason_raw, detail,
+                category=category, note=f"计划总步数超过 {MAX_STEPS} 步",
+                exhausted=True,
+            )
+        failures[category] = count
+        step["failures"] = failures
+        step["repair_rounds"] = rounds + 1
+        self._reset_step_pending(step)
+        inserted_steps = [self._normalize_inserted(raw) for raw in inserted]
+        steps[step_index:step_index] = inserted_steps
+        goal["steps"] = steps
+        goal["current_step"] = step_index
+        goal["status"] = "active"
+        goal["auto_advance"] = True
+        goal["reason"] = ""
+        goal["updated_at"] = now
+        titles = [item["title"] for item in inserted_steps]
+        self._append_repair(
+            goal, step_index=step_index, step_title=step_title, action="inserted",
+            category=category, reason=reason_raw or detail, attempt=attempts,
+            round_no=rounds + 1, inserted=titles, note=note,
+        )
+        self._audit({
+            "kind": "goal.repair.inserted",
+            "goal_id": goal["goal_id"],
+            "task_id": tid,
+            "task": step.get("task"),
+            "category": category,
+            "reason": reason_raw or detail,
+            "step_index": step_index,
+            "round": rounds + 1,
+            "attempt": attempts,
+            "inserted": [item["task"] for item in inserted_steps],
+            "note": note,
+        })
+        self._save()
+        return GoalResult(True, False, self._copy(goal), "")
+
+    def sync_task_result(
+        self,
+        task: dict[str, Any] | None,
+        *,
+        result_data: Any = None,
+        result_reason: str = "",
+    ) -> GoalResult:
+        """把根任务终态回写到绑定的计划步骤，并推进、自动补做重试或停下目标。"""
 
         if not isinstance(task, dict):
             return GoalResult(False, False, None, "缺少任务")
@@ -918,7 +1267,7 @@ class GoalManager:
             return GoalResult(True, False, self._copy(goal), "")
         status = str(task.get("status") or "").strip().lower()
         run_status = str(task.get("run_status") or "").strip().lower()
-        reason_raw = str(task.get("reason") or "").strip()
+        reason_raw = str(task.get("reason") or result_reason or "").strip()
         now = self.clock()
         next_step = None
         if status == "completed":
@@ -943,6 +1292,7 @@ class GoalManager:
                 goal["current_step"] = len(steps)
                 goal["status"] = "completed"
                 goal["reason"] = ""
+                goal["auto_advance"] = False
                 self._audit({
                     "kind": "goal.completed",
                     "goal_id": goal["goal_id"],
@@ -953,6 +1303,7 @@ class GoalManager:
                     next_step = self._current_step(promoted)
             else:
                 goal["current_step"] = following
+                goal["auto_advance"] = True
                 next_step = steps[following]
                 self._audit({
                     "kind": "goal.step.advanced",
@@ -963,32 +1314,17 @@ class GoalManager:
             self._save()
             return GoalResult(True, False, self._copy(goal), "")
         if status == "failed":
-            step["status"] = "failed"
-            step["reason"] = reason_raw or "failed"
-            step["finished_at"] = now
-            goal["status"] = "paused"
-            goal["reason"] = f"步骤失败：{translate_reason(reason_raw or 'failed')}"
-            goal["updated_at"] = now
-            self._audit({
-                "kind": "goal.step.failed",
-                "goal_id": goal["goal_id"],
-                "task_id": tid,
-                "task": step.get("task"),
-                "reason": reason_raw,
-            })
-            self._audit({
-                "kind": "goal.paused",
-                "goal_id": goal["goal_id"],
-                "reason": goal["reason"],
-            })
-            self._save()
-            return GoalResult(True, False, self._copy(goal), "")
+            return self._handle_step_failure(
+                goal, step, step_index, tid, "failed", reason_raw,
+                reason_raw or "failed", result_data,
+            )
         if status == "stopped":
             step["status"] = "stopped"
             step["reason"] = reason_raw or "stopped"
             step["finished_at"] = now
             goal["status"] = "stopped"
             goal["reason"] = reason_raw or "已叫停"
+            goal["auto_advance"] = False
             goal["updated_at"] = now
             self._audit({
                 "kind": "goal.step.stopped",
@@ -1008,35 +1344,21 @@ class GoalManager:
             self._save()
             return GoalResult(True, False, self._copy(goal), "")
         if status == "paused":
-            if run_status == "suspended":
+            if run_status in ("suspended", "preempted"):
                 # 被更高优先级任务抢占：步骤继续等待，不判失败。
                 return GoalResult(True, False, self._copy(goal), "")
             detail = str(task.get("notify_detail") or reason_raw or run_status or "blocked")
-            step["status"] = "blocked"
-            step["reason"] = detail
-            goal["status"] = "paused"
-            goal["reason"] = f"步骤卡住：{translate_reason(detail)}"
-            goal["updated_at"] = now
-            self._audit({
-                "kind": "goal.step.blocked",
-                "goal_id": goal["goal_id"],
-                "task_id": tid,
-                "task": step.get("task"),
-                "reason": detail,
-            })
-            self._audit({
-                "kind": "goal.paused",
-                "goal_id": goal["goal_id"],
-                "reason": goal["reason"],
-            })
-            self._save()
-            return GoalResult(True, False, self._copy(goal), "")
+            return self._handle_step_failure(
+                goal, step, step_index, tid, "paused",
+                reason_raw or run_status or "blocked", detail, result_data,
+            )
         if status in ("rejected", "missing_skill"):
             step["status"] = "failed"
             step["reason"] = reason_raw or status
             step["finished_at"] = now
             goal["status"] = "failed"
             goal["reason"] = f"步骤被拒绝：{translate_reason(reason_raw or status)}"
+            goal["auto_advance"] = False
             goal["updated_at"] = now
             self._audit({
                 "kind": "goal.step.failed",
@@ -1074,6 +1396,7 @@ class GoalManager:
             step["finished_at"] = now
         goal["status"] = "stopped"
         goal["reason"] = note
+        goal["auto_advance"] = False
         goal["updated_at"] = now
         self._audit({
             "kind": "goal.stopped",
@@ -1133,6 +1456,7 @@ class GoalManager:
             step["task_id"] = ""
         goal["status"] = "active"
         goal["reason"] = ""
+        goal["auto_advance"] = True
         goal["updated_at"] = self.clock()
         self._save()
         self._audit({

@@ -729,6 +729,12 @@ _TASK_ACTION_ALIASES = {
     "plan": "plan",
     "计划": "plan",
     "改计划": "plan",
+    "template": "template",
+    "模板": "template",
+    "组合模板": "template",
+    "resume": "resume",
+    "恢复": "resume",
+    "继续": "resume",
 }
 _META_TOOL_NAMES = ("mc_actions", "mc_do", "mc_observe", "mc_task")
 _ALL_TOOL_NAMES = ("mc_status", "mc_character", "mc_place", *_META_TOOL_NAMES, "mc_command_exec")
@@ -2870,7 +2876,7 @@ class MCAgentPlugin(Star):
         commission: {"place":"已登记地点名"}（绕障、开授权门、到达停留，游戏和 QQ 各报一次，不要重复调用）。
         offline: {"reason":"可选原因"}（主动下线休息；有未完成任务或正在移动时拒绝；之后可再主动 online，QQ 呼叫也会由程序叫醒上线）。
         online: 无参数（休息够了主动重新上线；仅对主动下线状态有效，已在线会直接说明；意外断线不接管；最多等 15 秒确认连接）。
-        task_catalog: 无参数（查看已注册任务名、用途与语义参数；只显示已实现且已启用的任务）。
+        task_catalog: 无参数（查看已注册任务名、用途与语义参数，以及可用组合模板；只显示已实现且已启用的任务）。
         task_submit: {"task":"已注册任务名","params":{...},"task_id":"可选编号"}（提交复杂任务；params 只填区域/地点/物品等语义参数，region/place 可填已登记名称或坐标，禁止逐块坐标列表）。
         task_status: {"task_id":"可选编号"}（查看当前/指定根任务状态与后端运行状态、进度、原因）。
         task_cancel: {"task_id":"可选编号"}（叫停当前/指定任务并通知后端取消；已停止任务不会自动恢复）。
@@ -3224,20 +3230,27 @@ class MCAgentPlugin(Star):
         task_id: str = "",
         text: str = "",
         plan: Any = None,
+        template: str = "",
+        params: Any = None,
     ) -> str:
-        """查看、叫停、追加要求或修改当前目标的计划（由 mc_do 发起；也可查看基本动作的运行状态）。
+        """查看、叫停、追加要求、改计划、启动组合模板或恢复暂停目标（由 mc_do 发起；也可查看基本动作的运行状态）。
 
-        status 会显示状态、原因、结果摘要，以及当前目标与计划进度；缺料、缺工具或停下时会带备货报价；返回里不含任务号。
+        status 会显示状态、原因、结果摘要，以及当前目标、计划进度、补做记录与卡点；缺料、缺工具或停下时会带备货报价；返回里不含任务号。
         cancel 叫停当前正在做的事（不填 task_id 时优先叫停用户交代的事），关联目标一并停下。
         append 给当前目标追加一条要求（text 必填，只记录不打断当前步骤）。
         plan 修改当前目标的计划步骤（plan 传步骤 JSON 数组，每步 {"task":"已注册任务名","params":{...}}，
         只允许任务目录里的任务和语义参数；不合法会被拒绝并说明原因；当前步骤执行中需先叫停）。
+        template 启动管理员预定义组合模板（template 填模板名，params 传模板参数对象，如 {"region":"yard"}）；
+        模板名、参数或任务未注册会被拒绝且不创建目标；启动后自动提交第一步并逐步推进。
+        resume 恢复因自动补做耗尽而暂停的目标，继续原步骤（不填 task_id 时恢复当前暂停目标）。
 
         Args:
-            action(string): status（默认）/ cancel（叫停）/ append（追加要求）/ plan（改计划）
+            action(string): status（默认）/ cancel（叫停）/ append（追加要求）/ plan（改计划）/ template（启动组合模板）/ resume（恢复暂停目标）
             task_id(string): 可选内部编号；一般留空即可
             text(string): action=append 时的追加要求内容
             plan(object): action=plan 时的步骤 JSON 数组，如 [{"task":"woodcut.gather","params":{"count":2}}]
+            template(string): action=template 时的模板名（先用 mc_actions(category=tasks) 查看可用模板）
+            params(object): action=template 时的模板参数对象，如 {"region":"yard"}
         """
         actor, err = self._authorize_tool(event)
         if actor is None:
@@ -3246,8 +3259,8 @@ class MCAgentPlugin(Star):
             return "角色控制未启用"
         act = str(action or "status").strip().lower()
         act = _TASK_ACTION_ALIASES.get(act, act)
-        if act not in ("status", "cancel", "append", "plan"):
-            return "拒绝：未知 action（可用：status / cancel / append / plan）"
+        if act not in ("status", "cancel", "append", "plan", "template", "resume"):
+            return "拒绝：未知 action（可用：status / cancel / append / plan / template / resume）"
         tid, err = _tool_str_arg({"task_id": task_id}, "task_id", required=False, default="")
         if err:
             return err
@@ -3274,6 +3287,22 @@ class MCAgentPlugin(Star):
                 if not isinstance(steps, list):
                     return "拒绝：plan 必须是步骤 JSON 数组"
                 return _clean(await self.skills.task_plan(steps, tid or None))
+            if act == "template":
+                name, err = _tool_str_arg({"template": template}, "template", required=True)
+                if err:
+                    return err
+                data, parse_err = _parse_tool_args(params, label="params")
+                if parse_err:
+                    return parse_err
+                requester = str(actor.user_id or event.get_sender_id() or "")
+                origin_kind, origin_ref = self._task_origin(event)
+                return _clean(
+                    await self.skills.task_template(
+                        name, data, requester=requester, origin_kind=origin_kind, origin_ref=origin_ref
+                    )
+                )
+            if act == "resume":
+                return _clean(await self.skills.task_resume(tid or None))
             out = _clean(self.skills.stop(tid or None))
             pending = getattr(self, "_last_stop_task", None)
             self._last_stop_task = None

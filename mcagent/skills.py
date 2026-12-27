@@ -21,6 +21,7 @@ import time
 import uuid
 from typing import Any, Callable, Awaitable
 
+from .combo import expand_template, templates_text
 from .goals import validate_plan
 from .labels import status_label, task_label, tool_label
 from .link.server import LinkRemoteError, LinkTimeout
@@ -529,6 +530,8 @@ class CharacterSkills:
         # 插件 <-> 模组链路（可选）：用于 place.list / place.set / place.remove。
         # 未注入或未连接时地点管理只读静态配置，并明确告知动态地点不可见。
         self.link = link
+        # 防止自动推进递归重入（自动提交下一步时不再触发新一轮自动推进）。
+        self._advancing_goals: set[str] = set()
 
     # ------------------------------------------------------------------ helpers
     def _audit(self, record: dict[str, Any]) -> None:
@@ -539,17 +542,154 @@ class CharacterSkills:
         except Exception:  # noqa: BLE001
             pass
 
-    def _sync_goal_for_task(self, task_id: str) -> None:
+    def _sync_goal_for_task(
+        self, task_id: str, *, result_data: Any = None, result_reason: str = ""
+    ) -> Any | None:
         """把根任务状态回写到绑定的目标步骤（读不到目标记录时静默跳过）。"""
 
         if self.goals is None:
-            return
+            return None
         try:
             task = self.tasks.get(task_id)
             if task is not None:
-                self.goals.sync_task_result(task)
+                return self.goals.sync_task_result(
+                    task, result_data=result_data, result_reason=result_reason,
+                )
+        except Exception:  # noqa: BLE001
+            return None
+        return None
+
+    def _suppress_task_notify(self, task_id: str, goal_id: Any = "") -> bool:
+        """中间步骤或自动补做重试时抑制对发起处的通知（仍保留任务状态可查）。"""
+
+        try:
+            task = self.tasks.get(task_id)
+            if task is None or int(task.get("notified") or 0):
+                return False
+            status = str(task.get("status") or "")
+            run_status = str(task.get("run_status") or "")
+            if not (
+                status in ("completed", "failed")
+                or (status == "paused" and run_status == "blocked")
+            ):
+                return False
+            if not self.tasks.mark_notified(task_id):
+                return False
+        except Exception:  # noqa: BLE001
+            return False
+        self._audit({
+            "kind": "task.notify.suppressed",
+            "task_id": task_id,
+            "goal_id": goal_id,
+            "reason": "goal_continues",
+        })
+        return True
+
+    async def _after_goal_sync(self, task_id: str, result: Any) -> None:
+        """目标推进/补做后的收尾：抑制中间通知，并自动提交当前等待步骤。"""
+
+        goal = getattr(result, "goal", None)
+        if not isinstance(goal, dict):
+            return
+        if str(goal.get("status") or "") != "active":
+            return
+        steps = goal.get("steps") if isinstance(goal.get("steps"), list) else []
+        try:
+            index = int(goal.get("current_step") or 0)
+        except (TypeError, ValueError):
+            index = 0
+        current = steps[index] if 0 <= index < len(steps) else None
+        if not isinstance(current, dict):
+            return
+        if str(current.get("status") or "") != "pending" or str(current.get("task_id") or ""):
+            return
+        self._suppress_task_notify(task_id, goal.get("goal_id"))
+        if goal.get("auto_advance"):
+            await self._launch_goal_step(goal)
+
+    async def _launch_goal_step(self, goal: Any) -> str:
+        """自动提交目标当前等待且未绑定的步骤；同一来源已有任务时不重复提交。"""
+
+        if not isinstance(goal, dict) or self.goals is None:
+            return ""
+        gid = str(goal.get("goal_id") or "")
+        if not gid or gid in self._advancing_goals:
+            return ""
+        fresh = goal
+        try:
+            loaded = self.goals.get(gid)
+            if isinstance(loaded, dict):
+                fresh = loaded
         except Exception:  # noqa: BLE001
             pass
+        if str(fresh.get("status") or "") != "active" or not fresh.get("auto_advance"):
+            return ""
+        steps = fresh.get("steps") if isinstance(fresh.get("steps"), list) else []
+        try:
+            index = int(fresh.get("current_step") or 0)
+        except (TypeError, ValueError):
+            index = 0
+        step = steps[index] if 0 <= index < len(steps) else None
+        if not isinstance(step, dict):
+            return ""
+        if str(step.get("status") or "") != "pending" or str(step.get("task_id") or ""):
+            return ""
+        source = str(fresh.get("source") or "user")
+        try:
+            if self.tasks.active_task(source) is not None:
+                return ""
+        except Exception:  # noqa: BLE001
+            pass
+        self._advancing_goals.add(gid)
+        try:
+            priority = int(fresh.get("priority") or 0)
+            out = await self.submit_task(
+                str(step.get("task") or ""),
+                step.get("params") if isinstance(step.get("params"), dict) else {},
+                requester=str(fresh.get("requester") or "unknown"),
+                origin_kind=str(fresh.get("origin_kind") or ""),
+                origin_ref=str(fresh.get("origin_ref") or ""),
+                source=source,
+                priority=priority or None,
+                wait=False,
+            )
+        finally:
+            self._advancing_goals.discard(gid)
+        ok = "没做成" not in out and "我现在不在线" not in out and "我现在死了" not in out
+        self._audit({
+            "kind": "goal.step.auto_submitted",
+            "goal_id": gid,
+            "task": step.get("task"),
+            "step_index": index,
+            "ok": ok,
+        })
+        return out if ok else ""
+
+    async def _advance_goal(self, goal_id: str | None = None) -> str:
+        if self.goals is None:
+            return ""
+        goal: dict[str, Any] | None = None
+        try:
+            if goal_id:
+                goal = self.goals.get(goal_id)
+            else:
+                goal = self.goals.active_goal("user") or self.goals.active_goal("autonomous")
+        except Exception:  # noqa: BLE001
+            return ""
+        return await self._launch_goal_step(goal)
+
+    async def _advance_active_goals(self) -> None:
+        """轮询时补推进：离线/断线期间没提交成功的当前步骤，恢复后自动继续。"""
+
+        if self.goals is None:
+            return
+        for source in ("user", "autonomous"):
+            try:
+                goal = self.goals.active_goal(source)
+            except Exception:  # noqa: BLE001
+                continue
+            if isinstance(goal, dict) and goal.get("status") == "active" and goal.get("auto_advance"):
+                await self._launch_goal_step(goal)
 
     def _stop_goal_for_task(self, task_id: str, reason: str = "") -> None:
         if self.goals is None:
@@ -578,11 +718,28 @@ class CharacterSkills:
             if 0 <= index < len(steps) and isinstance(steps[index], dict):
                 step = steps[index]
                 title = step.get("title") or task_label(step.get("task"))
-                parts.append(
-                    f"计划：第 {index + 1}/{len(steps)} 步 {title}（{status_label(step.get('status'))}）"
-                )
+                line = f"计划：第 {index + 1}/{len(steps)} 步 {title}（{status_label(step.get('status'))}）"
+                following = None
+                for item in steps[index + 1:]:
+                    if isinstance(item, dict) and str(item.get("status") or "") == "pending":
+                        following = item
+                        break
+                if following is not None:
+                    line += f"；下一步：{following.get('title') or task_label(following.get('task'))}"
+                attempts = int(step.get("attempts") or 0)
+                if attempts > 0:
+                    line += f"；尝试 {attempts} 次"
+                repairs = goal.get("repairs") if isinstance(goal.get("repairs"), list) else []
+                if repairs and isinstance(repairs[-1], dict):
+                    last = repairs[-1]
+                    note = str(last.get("note") or last.get("action") or "").strip()
+                    if note:
+                        line += f"；最近补做：{note}"
+                parts.append(line)
             else:
                 parts.append(f"计划：共 {len(steps)} 步")
+        if str(goal.get("status") or "") == "paused" and str(goal.get("reason") or "").strip():
+            parts.append(f"卡点：{goal.get('reason')}")
         return "；".join(parts)
 
     async def _read_status(self) -> dict[str, Any] | None:
@@ -1591,16 +1748,18 @@ class CharacterSkills:
             return f"任务目录不可用：{exc}"
         tasks = data.get("tasks") if isinstance(data, dict) else None
         if not isinstance(tasks, list) or not tasks:
-            return "暂无已注册任务（尚未实现、未启用或未通过冒烟）"
-        lines = ["已注册任务（只填任务名与语义参数，不填逐块坐标）："]
-        for item in tasks[:20]:
-            if not isinstance(item, dict) or not item.get("name"):
-                continue
-            params = item.get("params") if isinstance(item.get("params"), dict) else {}
-            ptext = "，".join(f"{k}:{self._param_hint(v)}" for k, v in params.items()) or "无"
-            lines.append(f"- {item['name']}（{item.get('title') or '未命名'}）参数：{ptext}")
-        if len(tasks) > 20:
-            lines.append(f"…共 {len(tasks)} 个，请按名称选择")
+            lines = ["暂无已注册任务（尚未实现、未启用或未通过冒烟）"]
+        else:
+            lines = ["已注册任务（只填任务名与语义参数，不填逐块坐标）："]
+            for item in tasks[:20]:
+                if not isinstance(item, dict) or not item.get("name"):
+                    continue
+                params = item.get("params") if isinstance(item.get("params"), dict) else {}
+                ptext = "，".join(f"{k}:{self._param_hint(v)}" for k, v in params.items()) or "无"
+                lines.append(f"- {item['name']}（{item.get('title') or '未命名'}）参数：{ptext}")
+            if len(tasks) > 20:
+                lines.append(f"…共 {len(tasks)} 个，请按名称选择")
+        lines.append(templates_text())
         regions_line = self._regions_text()
         if regions_line:
             lines.append(regions_line)
@@ -1883,6 +2042,7 @@ class CharacterSkills:
         origin_ref: str = "",
         source: str = "user",
         priority: int | None = None,
+        wait: bool = True,
     ) -> str:
         client = self._task_client()
         if client is None:
@@ -2022,6 +2182,11 @@ class CharacterSkills:
                 if text:
                     return text
                 return f"我正在勘察{task_label(name)}，马上就好。"
+            if not wait:
+                task = self.tasks.get(tid) or {
+                    "task_id": tid, "task_name": name, "goal": goal, "status": "running",
+                }
+                return self._running_text(task, None)
             text, last_run = await self._wait_task_outcome(client, tid, tid)
             if text:
                 return text
@@ -2059,7 +2224,7 @@ class CharacterSkills:
             last_run = run
             task = self.tasks.get(task_id)
             if task is not None:
-                self._sync_run_state(task, run)
+                await self._sync_run_state(task, run)
                 task = self.tasks.get(task_id) or task
                 if task["status"] in _SETTLED_STATUSES:
                     return self._outcome_text(task, run), run
@@ -2169,7 +2334,7 @@ class CharacterSkills:
                         notes.append("后端未找到该运行（可能已重启），不自动重发；请核对实际状态")
                     else:
                         run_reason = str(run.get("result_reason") or run.get("cancelled") or "")
-                        sync_note = self._sync_run_state(task, run)
+                        sync_note = await self._sync_run_state(task, run)
                         if sync_note:
                             notes.append(sync_note)
                         result_text = format_task_result_data(run.get("result_data"), run_reason)
@@ -2235,7 +2400,7 @@ class CharacterSkills:
             text += "\n" + "；".join(notes)
         return text
 
-    def _sync_run_state(self, task: dict[str, Any], run: dict[str, Any]) -> str:
+    async def _sync_run_state(self, task: dict[str, Any], run: dict[str, Any]) -> str:
         """把后端运行结果回写到根任务（mc_task(status) 与后台轮询共用同一套规则）。"""
 
         tid = str(task["task_id"])
@@ -2247,7 +2412,7 @@ class CharacterSkills:
                 result_status = str(run.get("result_status"))
                 if str(task.get("run_status") or "") != result_status:
                     self.tasks.set_run_status(tid, result_status)
-            self._sync_goal_for_task(tid)
+            self._sync_goal_for_task(tid, result_data=run.get("result_data"), result_reason=run_reason)
             return ""
         run_state = str(run.get("state") or "")
         if run_state == "suspended":
@@ -2304,7 +2469,10 @@ class CharacterSkills:
                 current = self.tasks.get(tid) or task
                 if detail and detail != str(current.get("notify_detail") or ""):
                     self.tasks.set_notify_detail(tid, detail)
-            self._sync_goal_for_task(tid)
+            goal_result = self._sync_goal_for_task(
+                tid, result_data=run.get("result_data"), result_reason=run_reason,
+            )
+            await self._after_goal_sync(tid, goal_result)
             return ""
         self.tasks.set_run_status(tid, str(run.get("state") or "running"))
         self._audit_progress(tid, task, run)
@@ -2354,7 +2522,8 @@ class CharacterSkills:
                 continue
             run = by_id.get(run_id)
             if run is not None:
-                self._sync_run_state(task, run)
+                await self._sync_run_state(task, run)
+        await self._advance_active_goals()
         return by_id
 
     def _goal_target(self, task_id: str | None = None) -> dict[str, Any] | None:
@@ -2368,6 +2537,104 @@ class CharacterSkills:
             return self.goals.active_goal("user") or self.goals.active_goal("autonomous")
         except Exception:  # noqa: BLE001
             return None
+
+    async def task_template(
+        self,
+        template: Any,
+        params: Any = None,
+        *,
+        requester: str = "",
+        origin_kind: str = "",
+        origin_ref: str = "",
+        source: str = "user",
+    ) -> str:
+        """校验并展开管理员预定义组合模板，创建目标后立即提交第一步。"""
+
+        if self.goals is None:
+            return "现在没有可用的目标记录。"
+        name = str(template or "").strip()
+        if not name:
+            return "拒绝：缺少模板名"
+        client = self._task_client()
+        if client is None:
+            return "当前执行后端不支持任务目录，没法校验组合模板。"
+        try:
+            data = await client.task_catalog()
+        except PlayerClientError as exc:
+            return f"任务目录不可用，没法校验组合模板：{exc}"
+        tasks = data.get("tasks") if isinstance(data, dict) else None
+        if not isinstance(tasks, list):
+            tasks = []
+        raw_params = {} if params is None else params
+        if not isinstance(raw_params, dict):
+            return "拒绝：模板参数必须是对象"
+        steps, description, err = expand_template(name, raw_params, tasks)
+        if err or steps is None:
+            return f"拒绝：{err or '模板展开失败'}"
+        normalized, plan_err = validate_plan(steps, tasks)
+        if plan_err or normalized is None:
+            return f"拒绝：模板步骤不合法：{plan_err}"
+        probe = dict(normalized[0].get("params") or {})
+        _, scope_error = self._resolve_task_scope(probe, task=normalized[0].get("task"))
+        if scope_error:
+            reason_text = str(scope_error).strip()
+            if reason_text.startswith("拒绝："):
+                reason_text = reason_text[3:].strip()
+            return f"拒绝：{reason_text}{_INTERNAL_NOTE}"
+        try:
+            result = self.goals.create_goal(
+                description=description,
+                source=source,
+                priority=0,
+                requester=requester or "unknown",
+                origin_kind=origin_kind,
+                origin_ref=origin_ref,
+                steps=normalized,
+                template=name,
+                template_params=dict(raw_params),
+                auto_advance=True,
+            )
+        except Exception:  # noqa: BLE001
+            return "没启动模板：目标记录暂时不可用。"
+        if not result.ok or not isinstance(result.goal, dict):
+            return f"没启动模板：{result.message}"
+        title = normalized[0].get("title") if normalized else ""
+        if result.goal.get("status") == "queued":
+            return (
+                f"现在正忙，组合模板「{description}」已排入目标队列（第 {result.position} 位），"
+                "等前面的目标完成后自动开始。"
+            )
+        launch = await self._advance_goal(result.goal["goal_id"])
+        titles = " → ".join(step["title"] for step in normalized)
+        tail = f"；{launch}" if launch else f"；第 1 步等待执行：{title}"
+        return f"已启动组合模板「{description}」，共 {len(normalized)} 步：{titles}{tail}"
+
+    async def task_resume(self, task_id: str | None = None) -> str:
+        """恢复因自动补做耗尽而暂停的目标，继续原步骤。"""
+
+        if self.goals is None:
+            return "现在没有可恢复的目标记录。"
+        goal = self._goal_target(task_id)
+        if goal is None:
+            return "现在没有暂停的目标。"
+        if str(goal.get("status") or "") != "paused":
+            return f"目标不是暂停状态（{status_label(goal.get('status'))}），不用恢复。"
+        try:
+            result = self.goals.resume_goal(goal["goal_id"])
+        except Exception:  # noqa: BLE001
+            return "没恢复成功：目标记录暂时不可用。"
+        if not result.ok or not isinstance(result.goal, dict):
+            return f"没恢复成功：{result.message}"
+        steps = result.goal.get("steps") if isinstance(result.goal.get("steps"), list) else []
+        try:
+            index = int(result.goal.get("current_step") or 0)
+        except (TypeError, ValueError):
+            index = 0
+        step = steps[index] if 0 <= index < len(steps) else None
+        title = (step.get("title") if isinstance(step, dict) else "") or "当前步骤"
+        launch = await self._advance_goal(goal["goal_id"])
+        tail = f"；{launch}" if launch else "；当前步骤等待执行"
+        return f"已恢复目标：{result.goal.get('description')}；继续第 {index + 1}/{max(1, len(steps))} 步 {title}{tail}"
 
     async def task_append(self, text: Any, task_id: str | None = None) -> str:
         """给当前目标追加一条要求（只追加，不中断正在执行的步骤）。"""
@@ -2413,7 +2680,9 @@ class CharacterSkills:
         if not result.ok:
             return f"没改成计划：{result.message}"
         titles = " → ".join(step["title"] for step in steps)
-        return f"计划已更新，共 {len(steps)} 步：{titles}"
+        launch = await self._advance_goal(goal["goal_id"])
+        tail = f"；{launch}" if launch else "；第 1 步等待执行"
+        return f"计划已更新，共 {len(steps)} 步：{titles}{tail}"
 
     def stop(self, task_id: str | None = None) -> str:
         if task_id:
@@ -2726,6 +2995,7 @@ class CharacterSkills:
         origin_ref: str = "",
         source: str = "user",
         priority: int | None = None,
+        wait: bool = True,
     ) -> str:
         client = self._task_client()
         if client is None:

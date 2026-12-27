@@ -311,7 +311,7 @@ def test_core_tools_are_registered_with_compact_schemas():
     assert observe_props["block"]["type"] == "string"
 
     task_props = llm_tools.get_func("mc_task").parameters["properties"]
-    assert set(task_props) == {"action", "task_id", "text", "plan"}
+    assert set(task_props) == {"action", "task_id", "text", "plan", "template", "params"}
     assert task_props["action"]["type"] == "string"
     assert task_props["task_id"]["type"] == "string"
     assert task_props["text"]["type"] == "string"

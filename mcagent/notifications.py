@@ -30,6 +30,7 @@ _REASON_LABELS = {
     "not_at_target": "没有到达目标位置",
     "station_required": "需要工作台",
     "station_not_found": "找不到工作台",
+    "no_suitable_position": "找不到合适位置",
     "inventory_full": "背包已满",
     "item_not_found": "缺少物品",
     "wrong_item": "物品不对",
