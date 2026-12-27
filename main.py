@@ -214,6 +214,132 @@ def _activity_of(plugin: Any) -> ActivityLog:
     return log
 
 
+def _turn_active(plugin: Any) -> bool:
+    fn = getattr(plugin, "_mc_turn_active", None)
+    if callable(fn):
+        return bool(fn())
+    return bool(getattr(plugin, "_mc_turn_busy", False))
+
+
+def _begin_turn(plugin: Any) -> None:
+    fn = getattr(plugin, "_begin_mc_turn", None)
+    if callable(fn):
+        fn()
+
+
+def _end_turn(plugin: Any) -> None:
+    fn = getattr(plugin, "_end_mc_turn", None)
+    if callable(fn):
+        fn()
+
+
+def _audit_wake(
+    plugin: Any,
+    *,
+    source: str,
+    published: bool,
+    queued: bool = False,
+    merged: bool = False,
+    task: dict[str, Any] | None = None,
+    reason: str = "",
+) -> None:
+    audit = getattr(plugin, "audit", None)
+    if audit is None:
+        return
+    record: dict[str, Any] = {
+        "kind": "mc_chat.death_wake" if source == "death" else "mc_chat.event_wake",
+        "source": source,
+        "published": bool(published),
+        "queued": bool(queued),
+        "merged": bool(merged),
+    }
+    if isinstance(task, dict) and task:
+        record["task"] = sanitize_text(str(task.get("task_name") or task.get("goal") or ""), 64)
+        record["status"] = str(task.get("status") or "")
+    if reason:
+        record["reason"] = reason
+    try:
+        audit.write(record)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+async def _mc_wake_unavailable_reason(plugin: Any) -> str:
+    """Check whether an MC system-event wake can be published right now."""
+
+    cfg = getattr(plugin, "cfg", None)
+    skills = getattr(plugin, "skills", None)
+    if cfg is None or skills is None:
+        return "unavailable"
+    if MC_PLATFORM_ID not in cfg.adapters.llm:
+        return "not_in_llm"
+    if mc_platform.current_mc_platform() is None:
+        return "platform_missing"
+    try:
+        status = await skills.probe_status(timeout=1.0)
+    except Exception:  # noqa: BLE001
+        status = None
+    state = connection_state(status) if isinstance(status, dict) else "unknown"
+    if state != "connected":
+        return f"character_{state}"
+    return ""
+
+
+async def _publish_mc_wake_event(plugin: Any, text: str) -> bool:
+    session = getattr(getattr(plugin, "link", None), "session", None)
+    server_key = str(getattr(session, "node_id", "") or "").strip()
+    server_name = str(getattr(session, "server_name", "") or "").strip() or server_key
+    _begin_turn(plugin)
+    published = False
+    try:
+        published = bool(
+            mc_platform.publish_mc_event(
+                server_id=server_key, server_name=server_name, text=text
+            )
+        )
+    except Exception:  # noqa: BLE001
+        published = False
+    if not published:
+        _end_turn(plugin)
+    return published
+
+
+async def _wake_death_event(plugin: Any, message: str) -> bool:
+    text = self_death_text(message)
+    if not text:
+        return False
+    reason = await _mc_wake_unavailable_reason(plugin)
+    if reason:
+        _activity_of(plugin).add(text)
+        _audit_wake(plugin, source="death", published=False, reason=reason)
+        return False
+    if _turn_active(plugin):
+        _activity_of(plugin).add(text)
+        _audit_wake(plugin, source="death", published=False, reason="busy")
+        return False
+    published = await _publish_mc_wake_event(plugin, text)
+    if not published:
+        _activity_of(plugin).add(text)
+    _audit_wake(
+        plugin,
+        source="death",
+        published=published,
+        reason="" if published else "publish_failed",
+    )
+    return published
+
+
+async def _handle_player_death_event(plugin: Any, data: dict) -> None:
+    player = str(data.get("player_name", "") or "").strip()
+    if not player:
+        return
+    message = str(data.get("message", "") or "").strip()
+    if data.get("is_bot"):
+        await _wake_death_event(plugin, message)
+    else:
+        _activity_of(plugin).add(death_text(player, message))
+
+
 def _clean(text: Any, limit: int = TOOL_OUTPUT_LIMIT) -> str:
     if not isinstance(text, str):
         text = "" if text is None else str(text)
@@ -1416,6 +1542,8 @@ class MCAgentPlugin(Star):
             player_name = str(data.get("player_name", "") or "").strip()
             if player_name and not data.get("is_bot"):
                 _activity_of(self).add(leave_text(player_name))
+        elif event == "player.death":
+            await _handle_player_death_event(self, data)
         if event == "admin.request":
             await self._handle_admin_request(data)
         elif event == "approval.reply":
@@ -1651,47 +1779,24 @@ class MCAgentPlugin(Star):
     async def _wake_task_event_mc(self, task: dict[str, Any], text: str) -> bool:
         """任务做完/停下/失败时，把事件作为一条普通消息放进 MC 公屏会话唤醒模型。"""
 
-        cfg = self.cfg
         event_text = str(text or "").strip()
-        if cfg is None or self.skills is None or not event_text:
+        if self.cfg is None or self.skills is None or not event_text:
             return False
-        if MC_PLATFORM_ID not in cfg.adapters.llm:
+        reason = await _mc_wake_unavailable_reason(self)
+        if reason:
+            _audit_wake(self, source="task", published=False, task=task, reason=reason)
             return False
-        if mc_platform.current_mc_platform() is None:
+        if _turn_active(self):
+            _audit_wake(self, source="task", published=False, task=task, reason="busy")
             return False
-        if self._mc_turn_active():
-            return False
-        try:
-            status = await self.skills.probe_status(timeout=1.0)
-        except Exception:  # noqa: BLE001
-            status = None
-        state = connection_state(status) if isinstance(status, dict) else "unknown"
-        if state != "connected":
-            return False
-        session = getattr(self.link, "session", None) if self.link is not None else None
-        server_key = str(getattr(session, "node_id", "") or "").strip()
-        server_name = str(getattr(session, "server_name", "") or "").strip() or server_key
-        self._begin_mc_turn()
-        published = False
-        try:
-            published = bool(
-                mc_platform.publish_mc_event(
-                    server_id=server_key, server_name=server_name, text=event_text
-                )
-            )
-        except Exception:  # noqa: BLE001
-            published = False
-        if not published:
-            self._end_mc_turn()
-        if self.audit is not None:
-            self.audit.write(
-                {
-                    "kind": "mc_chat.event_wake",
-                    "published": published,
-                    "task": sanitize_text(str(task.get("task_name") or task.get("goal") or ""), 64),
-                    "status": str(task.get("status") or ""),
-                }
-            )
+        published = await _publish_mc_wake_event(self, event_text)
+        _audit_wake(
+            self,
+            source="task",
+            published=published,
+            task=task,
+            reason="" if published else "publish_failed",
+        )
         return published
 
     async def _notify_mc_player(self, player: str, text: str) -> None:
