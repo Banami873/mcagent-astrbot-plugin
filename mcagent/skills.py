@@ -520,6 +520,8 @@ class CharacterSkills:
         # 提交任务后等待结果的上限（秒）：做完/停下就当场返回，没做完先返回当前进度。
         self.task_wait_seconds = 20.0
         self.task_wait_poll_interval = 0.25
+        # 上一次已记审计的进度（run_id -> 进度 JSON），只在进度变化时记一行，避免轮询刷屏。
+        self._audited_progress: dict[str, str] = {}
         # 插件 <-> 模组链路（可选）：用于 place.list / place.set / place.remove。
         # 未注入或未连接时地点管理只读静态配置，并明确告知动态地点不可见。
         self.link = link
@@ -2217,7 +2219,30 @@ class CharacterSkills:
                     self.tasks.set_notify_detail(tid, detail)
             return ""
         self.tasks.set_run_status(tid, str(run.get("state") or "running"))
+        self._audit_progress(tid, task, run)
         return ""
+
+    def _audit_progress(self, task_id: str, task: dict[str, Any], run: dict[str, Any]) -> None:
+        run_id = str(task.get("run_id") or run.get("run_id") or "")
+        progress = run.get("progress")
+        if not run_id or not isinstance(progress, dict) or not progress:
+            return
+        try:
+            fingerprint = json.dumps(progress, ensure_ascii=False, sort_keys=True)
+        except (TypeError, ValueError):
+            return
+        if self._audited_progress.get(run_id) == fingerprint:
+            return
+        self._audited_progress[run_id] = fingerprint
+        self._audit(
+            {
+                "kind": "character.task.progress",
+                "task_id": task_id,
+                "run_id": run_id,
+                "task": task.get("task_name"),
+                "progress": progress,
+            }
+        )
 
     async def poll_task_runs(self) -> dict[str, dict[str, Any]] | None:
         """后台轮询后端运行状态并回写根任务；后端不可达或超时返回 None 跳过本轮。"""
