@@ -21,6 +21,7 @@ import time
 import uuid
 from typing import Any, Callable, Awaitable
 
+from .goals import validate_plan
 from .labels import status_label, task_label, tool_label
 from .link.server import LinkRemoteError, LinkTimeout
 from .notifications import blocked_summary, translate_reason
@@ -2355,6 +2356,64 @@ class CharacterSkills:
             if run is not None:
                 self._sync_run_state(task, run)
         return by_id
+
+    def _goal_target(self, task_id: str | None = None) -> dict[str, Any] | None:
+        if self.goals is None:
+            return None
+        try:
+            if task_id:
+                goal = self.goals.goal_for_task(str(task_id).strip())
+                if isinstance(goal, dict):
+                    return goal
+            return self.goals.active_goal("user") or self.goals.active_goal("autonomous")
+        except Exception:  # noqa: BLE001
+            return None
+
+    async def task_append(self, text: Any, task_id: str | None = None) -> str:
+        """给当前目标追加一条要求（只追加，不中断正在执行的步骤）。"""
+
+        if self.goals is None:
+            return "现在没有可追加的目标记录。"
+        goal = self._goal_target(task_id)
+        if goal is None:
+            return "现在没有进行中的目标，没处追加要求。"
+        try:
+            result = self.goals.append_requirement(goal["goal_id"], text)
+        except Exception:  # noqa: BLE001
+            return "没追加成功：目标记录暂时不可用。"
+        if not result.ok:
+            return f"没追加成功：{result.message}"
+        return f"已把要求记到当前目标上：{str(text or '').strip()[:80]}"
+
+    async def task_plan(self, plan: Any, task_id: str | None = None) -> str:
+        """按任务目录校验并替换当前目标的计划步骤；不合法直接拒绝并说明原因。"""
+
+        if self.goals is None:
+            return "现在没有可修改的目标记录。"
+        goal = self._goal_target(task_id)
+        if goal is None:
+            return "现在没有进行中的目标，不能改计划。"
+        client = self._task_client()
+        if client is None:
+            return "当前执行后端不支持任务目录，没法校验计划。"
+        try:
+            data = await client.task_catalog()
+        except PlayerClientError as exc:
+            return f"任务目录不可用，没法校验计划：{exc}"
+        tasks = data.get("tasks") if isinstance(data, dict) else None
+        if not isinstance(tasks, list):
+            tasks = []
+        steps, err = validate_plan(plan, tasks)
+        if err:
+            return f"拒绝：计划不合法：{err}"
+        try:
+            result = self.goals.set_plan(goal["goal_id"], steps)
+        except Exception:  # noqa: BLE001
+            return "没改成计划：目标记录暂时不可用。"
+        if not result.ok:
+            return f"没改成计划：{result.message}"
+        titles = " → ".join(step["title"] for step in steps)
+        return f"计划已更新，共 {len(steps)} 步：{titles}"
 
     def stop(self, task_id: str | None = None) -> str:
         if task_id:

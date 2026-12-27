@@ -194,3 +194,41 @@ def test_autonomous_goal_uses_separate_slot_and_stop_for_action(tmp_path):
     assert env.goals.active_goal("autonomous") is None
     assert any(r["kind"] == "goal.stopped" for r in env.audit.records)
     env.state.close()
+
+
+def test_task_plan_validates_against_catalog_and_records_audit(tmp_path):
+    env = make_env(tmp_path)
+    assert "没有进行中的目标" in run(env.skills.task_plan([{"task": "woodcut.gather"}]))
+    env.goals.create_goal(description="备料", source="user")
+    out = run(env.skills.task_plan([
+        {"task": "woodcut.gather", "params": {"region": "yard"}},
+        {"task": "craft.item", "params": {"item": "stick"}},
+    ]))
+    assert "计划已更新，共 2 步：砍树 → 合成" in out
+    goal = env.goals.active_goal("user")
+    assert [s["task"] for s in goal["steps"]] == ["woodcut.gather", "craft.item"]
+    assert any(r["kind"] == "goal.plan.updated" for r in env.audit.records)
+
+    bad = run(env.skills.task_plan([{"task": "make.coffee", "params": {}}]))
+    assert "拒绝：计划不合法" in bad and "未注册" in bad
+    bad = run(env.skills.task_plan([{"task": "woodcut.gather", "params": {"x": 1}}]))
+    assert "拒绝：计划不合法" in bad
+    assert len(env.goals.active_goal("user")["steps"]) == 2, "非法计划不覆盖原计划"
+    env.state.close()
+
+
+def test_task_append_records_requirement_and_running_step_blocks_replan(tmp_path):
+    env = make_env(tmp_path)
+    assert "没有进行中的目标" in run(env.skills.task_append("顺便留点树苗"))
+    run(env.skills.submit_task("woodcut.gather", {"region": "yard"}, task_id="t1", requester="Alex"))
+    out = run(env.skills.task_append("顺便留点树苗"))
+    assert "已把要求记到当前目标" in out
+    goal = env.goals.active_goal("user")
+    assert goal["requirements"][-1]["text"] == "顺便留点树苗"
+    assert any(r["kind"] == "goal.requirement.appended" for r in env.audit.records)
+    blocked = run(env.skills.task_plan([{"task": "woodcut.gather", "params": {"region": "yard"}}]))
+    assert "没改成计划" in blocked and "正在执行" in blocked
+    env.skills.stop()
+    terminal = run(env.skills.task_append("叫停后追加", "t1"))
+    assert "没追加成功" in terminal and "目标已结束" in terminal
+    env.state.close()
