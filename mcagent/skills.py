@@ -1778,6 +1778,23 @@ class CharacterSkills:
                 lines.append(f"- {item['name']}（{item.get('title') or '未命名'}）参数：{ptext}")
             if len(tasks) > 20:
                 lines.append(f"…共 {len(tasks)} 个，请按名称选择")
+        blueprints = data.get("blueprints") if isinstance(data, dict) else None
+        if isinstance(blueprints, dict):
+            parts: list[str] = []
+            b_templates = [str(x) for x in blueprints.get("templates") or [] if isinstance(x, str)]
+            b_villages = [str(x) for x in blueprints.get("villages") or [] if isinstance(x, str)]
+            b_plans = [str(x) for x in blueprints.get("plans") or [] if isinstance(x, str)]
+            if b_templates:
+                parts.append("地标模板 template：" + "、".join(b_templates))
+            if b_villages:
+                parts.append("村庄小屋 village：" + "、".join(b_villages))
+            if b_plans:
+                parts.append("勘测计划 plan：" + "、".join(b_plans[:20]))
+            if parts:
+                lines.append(
+                    "可建造蓝图（mc_do(action=build.design, params={region, kind:template|village|plan, ...})，"
+                    "template/village/plan 按 kind 任选其一给名称，可选 scale/orientation/anchor）：" + "；".join(parts)
+                )
         lines.append(templates_text())
         regions_line = self._regions_text()
         if regions_line:
@@ -1848,7 +1865,7 @@ class CharacterSkills:
         place_list: list[dict[str, Any]] | None = None,
         task: str | None = None,
     ) -> tuple[dict[str, Any] | None, str | None]:
-        """把语义参数中的 region/place（以及 build.structure 的 place 型 anchor）解析为只含被申请项的授权范围。
+        """把语义参数中的 region/place（以及 build.structure/build.design 的 place 型 anchor）解析为只含被申请项的授权范围。
 
         region/place/anchor 既接受已登记名称，也接受坐标；坐标会生成自定义 scope 项，并把 payload 里的
         对应字段改写为该项 id，供侧车任务按 id 匹配。坐标是否允许由 player_client.regions_whitelist 决定。
@@ -2023,7 +2040,7 @@ class CharacterSkills:
             scope["places"] = [entry]
             if str(entry["id"]).startswith("custom_place_"):
                 payload["place"] = entry["id"]
-        elif task == "build.structure" and "anchor" in payload:
+        elif task in ("build.structure", "build.design") and "anchor" in payload:
             anchor = payload.get("anchor")
             if not (isinstance(anchor, str) and anchor.strip() in ("center", "corner")):
                 entry, err = _resolve_place(anchor, "anchor")

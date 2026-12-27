@@ -4185,7 +4185,7 @@ class MCAgentPlugin(Star):
         {min:[x,y,z], max:[x,y,z]}、{center:[x,y,z], radius} 或 "x1,y1,z1,x2,y2,z2"；place/anchor 可填已登记地点名或坐标 {x,y,z,range}；
         坐标是否允许受配置的区域白名单/黑名单约束，越界会被拒绝。用户用自然语言说范围时，按上下文里的调用方/角色位置和用户所指自行选区域或坐标，
         不要让用户点任务名或区域 ID；例如 terrain.flatten 填 region 与可选 height/fill，
-        build.structure 填 region、shape、width/height/length 与可选 material/anchor，craft.item 填 item 与可选 count/region，
+        build.structure 填 region、shape、width/height/length 与可选 material/anchor；build.design 填 region、kind:template|village|plan（按 kind 给 template/village/plan 名称，可选 scale/orientation/anchor）；craft.item 填 item 与可选 count/region，
         禁止逐块坐标清单。一次只能做一个改变世界的动作；
         超时或结果未知时不要重发，先用 mc_observe 或 mc_task(action=status) 核对；做不到时如实说明原因。
 

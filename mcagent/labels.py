@@ -9,6 +9,7 @@ TASK_LABELS = {
     "woodcut.gather": "砍树",
     "mine.collect": "采集",
     "build.structure": "建造",
+    "build.design": "按图建造",
     "craft.item": "合成",
     "ensure.item": "备料",
     "smelt.item": "熔炼",

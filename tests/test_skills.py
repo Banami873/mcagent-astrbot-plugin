@@ -2062,3 +2062,27 @@ def test_body_state_text_offline_and_dead(env):
     out = run(env.skills.body_state_text())
     assert "已经死亡、还没复活" in out
     assert "空手" not in out
+
+
+def test_build_design_catalog_lists_blueprints_and_anchor_scope(env):
+    env.client.task_catalog_result = {
+        "tasks": [
+            {"name": "build.design", "title": "按蓝图建造", "params": {"region": "region_id", "kind": "enum:template|village|plan"}},
+        ],
+        "blueprints": {"templates": ["castle", "greenhouse"], "villages": ["cottage"], "plans": ["hut"]},
+    }
+    text = run(env.skills.task_catalog())
+    assert "可建造蓝图" in text and "castle" in text and "cottage" in text and "hut" in text
+    assert "build.design" in text
+
+    out = run(env.skills.submit_task(
+        "build.design",
+        {"region": "home_yard", "kind": "village", "village": "watchtower", "anchor": "station"},
+        task_id="bd1",
+        requester="u1",
+    ))
+    assert "按图建造" in out
+    call = [c for c in env.client.calls if c[0] == "task_run"][-1]
+    assert call[2] == "build.design"
+    assert call[4] == {"regions": HOME_YARD_SCOPE["regions"], "places": [STATION_SCOPE]}
+    assert env.skills.stop("bd1") == "已叫停。"
