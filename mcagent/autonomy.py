@@ -2,6 +2,9 @@
 
 Framework-independent on purpose: the plugin's main module wires model calls
 and action execution around these pure helpers.
+
+专注模式上下文（上一轮笔记与连续失败提醒）的字段语义参考 astrbot_plugin_cogito
+（提交 12c227c24270b98f2918f9151843e3ac57bf75d0，Copyright (c) 2026 MagicFoxDemon，MIT）。
 """
 
 from __future__ import annotations
@@ -189,7 +192,7 @@ def _format_recent_task(task: Any) -> str:
 
 
 def _format_focus_section(focus: dict[str, Any]) -> str:
-    goal = str(focus.get("goal") or "").strip()
+    goal = str(focus.get("objective") or focus.get("goal") or "").strip()
     lines = ["【专注目标】", f"目标：{goal}"]
     notes = focus.get("notes") if isinstance(focus.get("notes"), list) else []
     if notes:
@@ -216,8 +219,11 @@ def _format_focus_section(focus: dict[str, Any]) -> str:
             lines.append(f"- {prefix + '：' if prefix else ''}{text}")
     else:
         lines.append("最近笔记：暂无")
+    note = str(focus.get("note") or "").strip()
+    if note:
+        lines.append(f"上一轮笔记：{note}")
     try:
-        failures = int(focus.get("failure_count") or 0)
+        failures = int(focus.get("fails", focus.get("failure_count")) or 0)
     except (TypeError, ValueError):
         failures = 0
     if failures > 0:

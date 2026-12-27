@@ -107,7 +107,8 @@ def test_focus_goal_persists_across_reload_with_atomic_write(tmp_path):
     assert created.focus["max_turns"] == 7 and created.focus["max_minutes"] == 45
     mgr.add_note("先去砍树", turn=1)
     raw = json.loads((tmp_path / "focus.json").read_text(encoding="utf-8"))
-    assert raw["version"] == 1 and raw["focus"]["goal"] == "在村子里建一个能住的家"
+    assert raw["version"] == 2 and raw["focus"]["goal"] == "在村子里建一个能住的家"
+    assert raw["focus"]["objective"] == "在村子里建一个能住的家"
     assert not list(tmp_path.glob(".focus-*.tmp"))
     assert any(r["kind"] == "focus.created" for r in audit.records)
 
@@ -297,3 +298,52 @@ def test_focus_describe_shows_status_turns_notes_and_reason(tmp_path):
     assert "砍了 3 棵树" in text
     mgr.pause("玩家暂停")
     assert "状态：已暂停" in mgr.describe() and "暂停原因：玩家暂停" in mgr.describe()
+
+
+def test_focus_old_file_migrates_to_cogito_fields(tmp_path):
+    old = {
+        "version": 1,
+        "focus": {
+            "focus_id": "f-old",
+            "goal": "旧目标",
+            "status": "paused",
+            "reason": "玩家暂停",
+            "summary": "",
+            "max_turns": 5,
+            "max_minutes": 30,
+            "turns": 2,
+            "failure_count": 1,
+            "notes": [{"at": NOW, "turn": 1, "text": "旧笔记"}],
+            "started_at": NOW - 60,
+            "created_at": NOW - 120,
+            "updated_at": NOW - 60,
+        },
+    }
+    path = tmp_path / "focus.json"
+    path.write_text(json.dumps(old, ensure_ascii=False), encoding="utf-8")
+    audit = FakeAudit()
+    mgr = FocusManager(path, config=AutonomyConfig(focus_enabled=True), clock=FakeClock(), audit=audit)
+    focus = mgr.current()
+    assert focus["objective"] == "旧目标" and focus["goal"] == "旧目标"
+    assert focus["status"] == FOCUS_PAUSED and focus["paused"] == "玩家暂停"
+    assert focus["fails"] == 1 and focus["failure_count"] == 1
+    assert focus["turns"] == 2 and focus["run_turns"] == 2
+    assert focus["run_since"] == NOW - 60 and focus["note"] == "旧笔记"
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    assert saved["version"] == 2 and saved["focus"]["objective"] == "旧目标"
+    assert any(r["kind"] == "focus.migrated" for r in audit.records)
+
+
+def test_focus_note_and_nudged_fields_roundtrip(tmp_path):
+    mgr, _, _ = make(tmp_path)
+    mgr.set_goal("盖房子")
+    mgr.record_turn()
+    assert mgr.add_note("上一轮笔记内容") == "上一轮笔记内容"
+    assert mgr.last_note() == "上一轮笔记内容"
+    mgr.mark_nudged()
+    assert mgr.current()["nudged"] == 1
+    reopened, _, _ = make(tmp_path)
+    assert reopened.current()["note"] == "上一轮笔记内容"
+    assert reopened.current()["nudged"] == 1
+    reopened.clear_nudged()
+    assert reopened.current()["nudged"] == 0

@@ -50,7 +50,28 @@ def make_focus_plugin(main, tmp_path, monkeypatch, *, reply="SILENT", cfg=None, 
     plugin.focus = FocusManager(
         tmp_path / "focus.json", config=cfg.autonomy, clock=clock, audit=plugin.audit
     )
-    for name in ("_handle_focus_round", "_focus_speak", "_run_focus_action"):
+    for name in (
+        "_handle_focus_round",
+        "_focus_speak",
+        "_run_focus_action",
+        "_focus_turn_kind",
+        "_quiet_tool_status",
+        "_focus_wake_model",
+        "_notify_focus_paused",
+        "_pause_focus",
+        "_focus_game_busy",
+        "_handle_focus_after_turn",
+        "on_llm_request",
+        "on_autonomy_result",
+        "on_agent_done",
+        "_mc_server",
+        "_latest_finished_task",
+        "_has_suspended_task",
+        "_autonomy_players",
+        "_autonomy_audit",
+        "_warn_mc_chat_once",
+        "_platform_load_pending",
+    ):
         setattr(plugin, name, types.MethodType(getattr(main.MCAgentPlugin, name), plugin))
     seen = {"contexts": [], "decide": 0}
     replies = reply if isinstance(reply, list) else [reply]
@@ -64,6 +85,8 @@ def make_focus_plugin(main, tmp_path, monkeypatch, *, reply="SILENT", cfg=None, 
         return ModelReply(item, 100, 20)
 
     plugin._autonomy_decide = fake_decide
+    plugin._candidate_user_ids = main.MCAgentPlugin._candidate_user_ids
+    plugin._candidate_unified_uid = main.MCAgentPlugin._candidate_unified_uid
     monkeypatch.setattr(main.mc_platform, "current_mc_platform", lambda: object())
     return plugin, seen, state, clock
 
@@ -374,4 +397,225 @@ def test_focus_notify_failure_only_audits_and_keeps_state(tmp_path, monkeypatch)
     run(main.MCAgentPlugin._maybe_run_autonomy(plugin))
     assert plugin.focus.current()["status"] == FOCUS_COMPLETED
     assert any(r.get("kind") == "focus.notify.failed" for r in plugin.audit.records)
+    state.close()
+
+
+class FocusEvent:
+    def __init__(self, *, autonomy_turn="", adapter_id="llm-1", extras=None, umo="llm-1:FriendMessage:u1"):
+        self._autonomy_turn = autonomy_turn
+        self.adapter_id = adapter_id
+        self.extras = dict(extras or {})
+        self.unified_msg_origin = umo
+        self.source = "plugin" if autonomy_turn else ""
+        self.source_id = f"mcagent_autonomy:{autonomy_turn}" if autonomy_turn else ""
+        self.sent = []
+        self.result = None
+        self.cleared = False
+
+    def get_platform_id(self):
+        return self.adapter_id
+
+    def get_sender_id(self):
+        return "u1"
+
+    def get_sender_name(self):
+        return "Owner"
+
+    def is_private_chat(self):
+        return True
+
+    def get_group_id(self):
+        return ""
+
+    def get_extra(self, key=None, default=None):
+        if key == "mcagent_autonomy":
+            return self._autonomy_turn or default
+        if key is None:
+            return dict(self.extras)
+        return self.extras.get(key, default)
+
+    def set_extra(self, key, value):
+        self.extras[key] = value
+
+    async def send(self, message):
+        self.sent.append(message)
+
+    def get_result(self):
+        return self.result
+
+    def clear_result(self):
+        self.cleared = True
+
+
+class FakeToolSet2:
+    def __init__(self, names):
+        self.names = set(names)
+        self.removed = []
+
+    def remove_tool(self, name):
+        self.removed.append(name)
+        self.names.discard(name)
+
+
+class FakeResult:
+    def __init__(self, text):
+        self.text = text
+        self.chain = [SimpleNamespace(text=text)]
+
+    def get_plain_text(self):
+        return self.text
+
+
+def test_focus_event_turn_injects_block_quiets_side_messages_and_saves_note(tmp_path, monkeypatch):
+    main = _load_plugin_main()
+    plugin, seen, state, clock = make_focus_plugin(main, tmp_path, monkeypatch)
+    plugin.focus.set_goal("盖房子")
+    event = FocusEvent(autonomy_turn="t-1")
+    req = SimpleNamespace(
+        system_prompt="BASE",
+        func_tool=FakeToolSet2(["mc_character", "mc_tell_user", "mc_do"]),
+        extra_user_content_parts=[],
+    )
+    run(main.MCAgentPlugin.on_llm_request(plugin, event, req))
+    parts = req.extra_user_content_parts
+    assert parts, "专注块应以临时块注入"
+    text = parts[0].text
+    assert "总目标：盖房子" in text and "这一轮是游戏事件触发的" in text
+    assert "文字回复不会发给用户" in text and "只作为你自己的笔记" in text
+    assert "退出专注" in text
+    assert "mc_character" not in req.func_tool.names
+    assert "mc_tell_user" in req.func_tool.names
+
+    class Msg:
+        def __init__(self, kind):
+            self.type = kind
+
+    async def scenario():
+        await event.send(Msg("tool_call"))
+        await event.send(Msg("reasoning"))
+        await event.send(Msg("text"))
+        assert len(event.sent) == 1 and event.sent[0].type == "text"
+
+    run(scenario())
+
+    event.result = FakeResult("先去砍树")
+    run(main.MCAgentPlugin.on_autonomy_result(plugin, event))
+    assert event.cleared is True
+    assert plugin.focus.current()["note"] == "先去砍树"
+    assert plugin.focus.current()["notes"][-1]["text"] == "先去砍树"
+    state.close()
+
+
+def test_focus_user_turn_keeps_reply_and_injects_user_block(tmp_path, monkeypatch):
+    main = _load_plugin_main()
+    plugin, seen, state, clock = make_focus_plugin(main, tmp_path, monkeypatch)
+    plugin.focus.set_goal("盖房子")
+    event = FocusEvent()
+    req = SimpleNamespace(
+        system_prompt="BASE",
+        func_tool=FakeToolSet2(["mc_character", "mc_tell_user"]),
+        extra_user_content_parts=[],
+    )
+    run(main.MCAgentPlugin.on_llm_request(plugin, event, req))
+    text = req.extra_user_content_parts[0].text
+    assert "这一轮是用户发来的消息：照常回复用户" in text
+    assert "专注模式不受影响" in text
+    assert "mc_tell_user" not in req.func_tool.names
+    event.result = FakeResult("好的，我在盖房子")
+    run(main.MCAgentPlugin.on_autonomy_result(plugin, event))
+    assert event.cleared is False, "用户消息回合的回复照常发送"
+    assert plugin.focus.current()["status"] == FOCUS_ACTIVE
+    state.close()
+
+
+def test_focus_idle_nudge_once_then_pause_and_acted_clears(tmp_path, monkeypatch):
+    main = _load_plugin_main()
+    plugin, seen, state, clock = make_focus_plugin(main, tmp_path, monkeypatch)
+    plugin.focus.set_goal("盖房子")
+    event = FocusEvent(autonomy_turn="t-1")
+    event.set_extra("mcagent_focus_turn", True)
+    wakes = []
+
+    async def fake_wake(text):
+        wakes.append(text)
+        return True
+
+    plugin._focus_wake_model = fake_wake
+    plugin._focus_acted_turn = False
+    run(main.MCAgentPlugin.on_agent_done(plugin, event))
+    assert plugin.focus.current()["nudged"] == 1
+    assert len(wakes) == 1 and "没有下达新目标" in wakes[0]
+    assert plugin.focus.current()["status"] == FOCUS_ACTIVE
+
+    event2 = FocusEvent(autonomy_turn="t-2")
+    event2.set_extra("mcagent_focus_turn", True)
+    run(main.MCAgentPlugin.on_agent_done(plugin, event2))
+    focus = plugin.focus.current()
+    assert focus["status"] == FOCUS_PAUSED and "两轮" in focus["reason"]
+
+    # 恢复后下达目标会清零 nudged
+    plugin.focus.resume()
+    plugin.focus.mark_nudged()
+    plugin._focus_acted_turn = True
+    event3 = FocusEvent(autonomy_turn="t-3")
+    event3.set_extra("mcagent_focus_turn", True)
+    run(main.MCAgentPlugin.on_agent_done(plugin, event3))
+    assert plugin.focus.current()["nudged"] == 0
+    state.close()
+
+
+def test_focus_tell_user_only_in_focus_wake_turn_and_not_spam(tmp_path, monkeypatch):
+    main = _load_plugin_main()
+    plugin, seen, state, clock = make_focus_plugin(main, tmp_path, monkeypatch)
+    sent = []
+
+    class Ctx:
+        async def send_message(self, umo, chain):
+            sent.append((umo, chain))
+            return True
+
+    plugin.context = Ctx()
+    plugin.focus.set_goal("盖房子")
+    event = FocusEvent(autonomy_turn="t-1", umo="llm-1:FriendMessage:u1")
+    out = run(main.MCAgentPlugin.mc_tell_user(plugin, event, text="盖到一半了"))
+    assert '"ok": true' in out and len(sent) == 1
+    assert sent[0][0] == "llm-1:FriendMessage:u1"
+    second = run(main.MCAgentPlugin.mc_tell_user(plugin, event, text="再说一句"))
+    assert '"ok": false' in second and len(sent) == 1, "同一轮不刷屏"
+
+    user_event = FocusEvent()
+    denied = run(main.MCAgentPlugin.mc_tell_user(plugin, user_event, text="你好"))
+    assert '"ok": false' in denied and "专注" in denied
+    state.close()
+
+
+def test_focus_failure_pause_notifies_model_via_wake(tmp_path, monkeypatch):
+    main = _load_plugin_main()
+    cfg = _cfg(
+        autonomy={
+            "enabled": True,
+            "require_players": True,
+            "idle_minutes": 10,
+            "allowed_tasks": ["woodcut.gather"],
+            "speak_mc": True,
+            "speak_qq": False,
+            "focus_enabled": True,
+            "focus_failure_limit": 1,
+        }
+    )
+    plugin, seen, state, clock = make_focus_plugin(
+        main, tmp_path, monkeypatch, cfg=cfg, reply="我还在想"
+    )
+    plugin.focus.set_goal("盖房子")
+    wakes = []
+
+    async def fake_wake(text):
+        wakes.append(text)
+        return True
+
+    plugin._focus_wake_model = fake_wake
+    run(main.MCAgentPlugin._maybe_run_autonomy(plugin))
+    assert plugin.focus.current()["status"] == FOCUS_PAUSED
+    assert len(plugin.skills.said) == 1
+    assert len(wakes) == 1 and "专注模式暂停了" in wakes[0]
     state.close()
