@@ -1299,6 +1299,23 @@ def test_observe_renders_near_blocks_landmarks_and_block_filter(env):
     call = [c for c in env.client.calls if c[0] == "l2_run"][-1]
     assert call == ("l2_run", "observe", {"radius": 8.0, "block": "oak_log"}, None, 15000)
     assert "只看 oak_log" in out
+
+    env.client.l2_run_result = _observe_payload(
+        visible_blocks=[{
+            "name": "chest", "count": 2, "nearest": 2.2,
+            "positions": [
+                {"x": -288, "y": 64, "z": 349, "distance": 2.2},
+                {"x": -290, "y": 64, "z": 352, "distance": 4.0},
+                {"x": -291, "y": 63, "z": 350, "distance": 5.1},
+                {"x": -293, "y": 64, "z": 347, "distance": 8.0},
+            ],
+        }],
+        visible_kinds=1,
+    )
+    out = run(env.skills.observe(16, block="chest"))
+    assert "chest ×2（最近 2.2 格；最近坐标 (-288,64,349)、(-290,64,352)、(-291,63,350)）" in out
+    assert "-293,64,347" not in out
+
     for bad in ("oak log", "x" * 65, 123, ["oak_log"]):
         assert "拒绝" in run(env.skills.observe(6, block=bad))
 

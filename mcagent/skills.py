@@ -2827,9 +2827,22 @@ class CharacterSkills:
                 if not isinstance(entry, dict):
                     continue
                 nearest = entry.get("nearest")
+                coords = ""
+                raw_positions = entry.get("positions")
+                if isinstance(raw_positions, list):
+                    pts: list[str] = []
+                    for point in raw_positions[:3]:
+                        if not isinstance(point, dict):
+                            continue
+                        px, py, pz = point.get("x"), point.get("y"), point.get("z")
+                        if any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in (px, py, pz)):
+                            continue
+                        pts.append(f"({int(px)},{int(py)},{int(pz)})")
+                    if pts:
+                        coords = "；最近坐标 " + "、".join(pts)
                 entries.append(
                     f"{entry.get('name', 'unknown')} ×{entry.get('count', 0)}"
-                    f"（最近 {nearest if nearest is not None else '未知'} 格）"
+                    f"（最近 {nearest if nearest is not None else '未知'} 格{coords}）"
                 )
             if entries:
                 more = f"…共 {kinds} 种" if kinds > len(entries) else ""
