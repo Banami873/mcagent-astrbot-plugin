@@ -94,6 +94,10 @@ _L2_DEFAULT_TIMEOUT_MS = 60000
 _L2_BLOCK_SCOPE_ACTIONS = ("dig_block", "place_block", "open")
 _L2_MUTATING_ACTIONS = frozenset({"dig_block", "place_block", "take", "put", "craft", "equip", "eat"})
 ROLE_ACTIONS_TEXT = """\n角色动作（同样用 mc_do 的 action 调用，params 给参数）：\n- say: {"text":"要说的话"}（在游戏公屏发言）\n- offline: {"reason":"可选"}（主动下线休息）/ online: {}（主动重新上线）\n- follow: {"player":"在线玩家名"} / stop: {}（叫停当前动作）/ flee: {}\n- turn: {"x":数字,"y":数字,"z":数字}；interact: {"x":数字,"y":数字,"z":数字}（门/按钮/拉杆）；swim: {"x":数字,"y":数字,"z":数字}\n- shield: {"hold_ms":1200}；toss: {"item":"物品ID","count":1}\n- sort_inventory: {}；inventory: {}；status: {}\n- commission: {"place":"已登记地点名"}（走到已登记地点）；go: {"x":..,"y":..,"z":..}（同 go_to）"""
+ROLE_ACTION_NAMES = (
+    "status", "inventory", "sort_inventory", "say", "go", "turn", "swim", "shield",
+    "commission", "toss", "interact", "follow", "flee", "stop", "offline", "online",
+)
 STATE_LABELS = {
     "connected": "在线",
     "connecting": "连接中",
@@ -2542,9 +2546,10 @@ class CharacterSkills:
                         source=source, priority=priority,
                     )
             available = "、".join(names) or "无"
+            role_available = "、".join(ROLE_ACTION_NAMES)
             return (
                 f"没做成：这个动作我不认识。{_INTERNAL_NOTE}"
-                f"（未知基本动作 {name}；可用动作：{available}；任务名带点，如 woodcut.gather）"
+                f"（未知基本动作 {name}；可用动作：{available}；可用角色动作：{role_available}；任务名带点，如 woodcut.gather）"
             )
         if name == "observe":
             return await self.observe(payload.get("radius", 6), payload.get("block"))

@@ -181,7 +181,7 @@ from .mcagent.notifications import (
     format_notification,
 )
 from .mcagent.rules import CommandPolicy
-from .mcagent.skills import CharacterSkills
+from .mcagent.skills import CharacterSkills, ROLE_ACTION_NAMES as _ROLE_ACTION_NAMES
 from .mcagent.goals import GoalManager
 from .mcagent.focus import FocusManager, build_focus_block, limit_reminder
 from .mcagent.tasks import TaskManager
@@ -495,10 +495,6 @@ _TASK_ACTION_ALIASES = {
     "继续": "resume",
 }
 _META_TOOL_NAMES = ("mc_actions", "mc_do", "mc_observe", "mc_task")
-_ROLE_ACTION_NAMES = (
-    "status", "inventory", "sort_inventory", "say", "go", "turn", "swim", "shield",
-    "commission", "toss", "interact", "follow", "flee", "stop", "offline", "online",
-)
 _TELL_TOOL_NAME = "mc_tell_user"
 _FOCUS_END_TOOL_NAME = "mc_focus_end"
 _ALL_TOOL_NAMES = (

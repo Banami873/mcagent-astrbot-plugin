@@ -1119,7 +1119,9 @@ def test_run_do_l2_rejects_bad_input_out_of_region_and_unknown_action(env):
     assert "这个动作/任务名我不认识" in run(env.skills.run_do("Bad Name", {}))
     assert "参数格式不对" in run(env.skills.run_do("dig_block", ["x"]))
     assert "参数太多了" in run(env.skills.run_do("dig_block", {"x": 0, "pad": "x" * 2400}))
-    assert "未知基本动作 fly" in run(env.skills.run_do("fly", {}))
+    unknown = run(env.skills.run_do("fly", {}))
+    assert "未知基本动作 fly" in unknown
+    assert "可用角色动作" in unknown and "say" in unknown and "follow" in unknown
 
 
 def test_run_do_go_to_resolves_place_and_checks_distance(env):
