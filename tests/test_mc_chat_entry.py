@@ -763,14 +763,16 @@ def test_wake_task_event_mc_publishes_event_and_holds_turn(monkeypatch):
     plugin._end_mc_turn()
 
 
-def test_wake_task_event_mc_fails_when_busy_or_offline(monkeypatch):
+def test_wake_task_event_mc_queues_when_busy_and_fails_when_offline(monkeypatch):
     main = _load_plugin_main()
     published = []
     events = []
     monkeypatch.setattr(main.mc_platform, "publish_mc_event", lambda **kwargs: events.append(kwargs) or True)
     plugin = _fake_plugin(main, skills=FakeSkills(CONNECTED), published=published, monkeypatch=monkeypatch)
     plugin._begin_mc_turn()
-    assert asyncio.run(plugin._wake_task_event_mc({"task_name": "woodcut.gather"}, "事件")) is False
+    assert asyncio.run(plugin._wake_task_event_mc({"task_name": "woodcut.gather"}, "事件")) is True
+    assert events == [], "会话忙时不立即发布，先排队"
+    assert [item["text"] for item in plugin._pending_wake_events] == ["事件"]
     plugin._end_mc_turn()
 
     offline = _fake_plugin(

@@ -17,6 +17,7 @@ Messages from adapters that are in neither list are ignored (fail-closed).
 """
 
 import asyncio
+import inspect
 import json
 import logging
 import math
@@ -108,7 +109,11 @@ from .mcagent.link.server import (
 )
 from .mcagent.pipeline import PolicyEngine
 from .mcagent.player_client import connection_state, create_player_client, self_position
-from .mcagent.notifications import TaskNotifier, character_name_from_status
+from .mcagent.notifications import (
+    TaskNotifier,
+    character_name_from_status,
+    format_notification,
+)
 from .mcagent.rules import CommandPolicy
 from .mcagent.skills import CharacterSkills
 from .mcagent.tasks import TaskManager
@@ -304,6 +309,154 @@ async def _publish_mc_wake_event(plugin: Any, text: str) -> bool:
     return published
 
 
+def _pending_wake_queue(plugin: Any) -> list[dict[str, Any]]:
+    queue = getattr(plugin, "_pending_wake_events", None)
+    if not isinstance(queue, list):
+        queue = []
+        try:
+            plugin._pending_wake_events = queue
+        except Exception:  # noqa: BLE001
+            pass
+    return queue
+
+
+def _enqueue_pending_wake(plugin: Any, record: dict[str, Any]) -> None:
+    queue = _pending_wake_queue(plugin)
+    queue.append(record)
+    while len(queue) > PENDING_WAKE_LIMIT:
+        queue.pop(0)
+
+
+async def _deliver_task_fallback(plugin: Any, text: str) -> bool:
+    body = str(text or "").strip()
+    if not body:
+        return False
+    publisher = getattr(plugin, "_publish_task_notification_mc", None)
+    if callable(publisher):
+        try:
+            result = publisher(text=body)
+            if inspect.isawaitable(result):
+                result = await result
+            return bool(result)
+        except Exception:  # noqa: BLE001
+            return False
+    skills = getattr(plugin, "skills", None)
+    say = getattr(skills, "say", None)
+    if not callable(say):
+        return False
+    try:
+        result = say(body)
+        if inspect.isawaitable(result):
+            result = await result
+        return str(result).startswith("已在游戏内发言")
+    except Exception:  # noqa: BLE001
+        return False
+
+
+async def _publish_merged_wake(plugin: Any, batch: list[dict[str, Any]]) -> bool:
+    lines = [
+        str(item.get("text") or "").strip()
+        for item in batch
+        if isinstance(item, dict) and str(item.get("text") or "").strip()
+    ]
+    if not lines:
+        return False
+    merged_text = "\n".join(lines)
+    reason = await _mc_wake_unavailable_reason(plugin)
+    published = False
+    if not reason:
+        published = await _publish_mc_wake_event(plugin, merged_text)
+    if published:
+        for item in batch:
+            if not isinstance(item, dict):
+                continue
+            _audit_wake(
+                plugin,
+                source=str(item.get("source") or "task"),
+                published=True,
+                merged=True,
+                task=item.get("task"),
+            )
+        return True
+    failure_reason = reason or "publish_failed"
+    for item in batch:
+        if not isinstance(item, dict):
+            continue
+        source = str(item.get("source") or "task")
+        if source == "task":
+            task = item.get("task") if isinstance(item.get("task"), dict) else {}
+            fallback = str(item.get("fallback") or "").strip() or str(item.get("text") or "").strip()
+            await _deliver_task_fallback(plugin, fallback)
+            _audit_wake(
+                plugin,
+                source="task",
+                published=False,
+                merged=True,
+                task=task,
+                reason=failure_reason,
+            )
+        else:
+            text = str(item.get("text") or "").strip()
+            if text:
+                _activity_of(plugin).add(text)
+            _audit_wake(
+                plugin,
+                source="death",
+                published=False,
+                merged=True,
+                reason=failure_reason,
+            )
+    return False
+
+
+async def _flush_pending_wakes(plugin: Any) -> None:
+    if getattr(plugin, "_wake_flush_running", False):
+        return
+    try:
+        plugin._wake_flush_running = True
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        while True:
+            queue = _pending_wake_queue(plugin)
+            if not queue or _turn_active(plugin):
+                return
+            batch = list(queue)
+            queue.clear()
+            await _publish_merged_wake(plugin, batch)
+    finally:
+        try:
+            plugin._wake_flush_running = False
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _maybe_schedule_wake_flush(plugin: Any) -> None:
+    if getattr(plugin, "_wake_flush_running", False):
+        return
+    if not _pending_wake_queue(plugin):
+        return
+    task = getattr(plugin, "_wake_flush_task", None)
+    if task is not None and not task.done():
+        return
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    spawn = getattr(plugin, "_spawn", None)
+    try:
+        if callable(spawn):
+            new_task = spawn(_flush_pending_wakes(plugin))
+        else:
+            new_task = asyncio.create_task(_flush_pending_wakes(plugin))
+    except RuntimeError:
+        return
+    try:
+        plugin._wake_flush_task = new_task
+    except Exception:  # noqa: BLE001
+        pass
+
+
 async def _wake_death_event(plugin: Any, message: str) -> bool:
     text = self_death_text(message)
     if not text:
@@ -313,10 +466,11 @@ async def _wake_death_event(plugin: Any, message: str) -> bool:
         _activity_of(plugin).add(text)
         _audit_wake(plugin, source="death", published=False, reason=reason)
         return False
+    record = {"source": "death", "text": text, "fallback": text, "task": None}
     if _turn_active(plugin):
-        _activity_of(plugin).add(text)
-        _audit_wake(plugin, source="death", published=False, reason="busy")
-        return False
+        _enqueue_pending_wake(plugin, record)
+        _audit_wake(plugin, source="death", published=False, queued=True, reason="busy")
+        return True
     published = await _publish_mc_wake_event(plugin, text)
     if not published:
         _activity_of(plugin).add(text)
@@ -634,8 +788,9 @@ class MCAgentPlugin(Star):
         self._mc_chat_window_player = ""
         self._mc_chat_window_until = 0.0
         self._activity = ActivityLog()
-        self._pending_wake_events: list[str] = []
+        self._pending_wake_events: list[dict[str, Any]] = []
         self._wake_flush_running = False
+        self._wake_flush_task: asyncio.Task | None = None
 
         try:
             self._build()
@@ -988,6 +1143,7 @@ class MCAgentPlugin(Star):
         self._mc_turn_busy = False
         self._mc_turn_started = 0.0
         self._mc_turn_idle.set()
+        _maybe_schedule_wake_flush(self)
 
     def _schedule_mc_turn_release(self) -> None:
         self._cancel_mc_turn_release()
@@ -1786,9 +1942,24 @@ class MCAgentPlugin(Star):
         if reason:
             _audit_wake(self, source="task", published=False, task=task, reason=reason)
             return False
+        fallback = format_notification(task, str(task.get("notify_detail") or "")) or event_text
+        record = {
+            "source": "task",
+            "text": event_text,
+            "fallback": fallback,
+            "task": dict(task or {}),
+        }
         if _turn_active(self):
-            _audit_wake(self, source="task", published=False, task=task, reason="busy")
-            return False
+            _enqueue_pending_wake(self, record)
+            _audit_wake(
+                self,
+                source="task",
+                published=False,
+                queued=True,
+                task=task,
+                reason="busy",
+            )
+            return True
         published = await _publish_mc_wake_event(self, event_text)
         _audit_wake(
             self,
