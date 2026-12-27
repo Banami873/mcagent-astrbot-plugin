@@ -387,8 +387,78 @@ def _find_run(task_data: Any, run_id: str) -> dict[str, Any] | None:
     return None
 
 
-def _render_doing(mgr: Any, task_data: Any, now: float) -> str:
+def _step_title(step: dict[str, Any]) -> str:
+    task = str(step.get("task") or "")
+    return str(step.get("title") or TASK_LABELS.get(task, "这件事"))
+
+
+def _goal_summary(goals: Any) -> tuple[str, str, str]:
+    """把当前目标、计划与步骤渲染成快照的三行值；读不到时如实写暂无。"""
+
+    if goals is None:
+        return "暂无", "暂无计划", "暂无"
+    try:
+        goal = goals.active_goal("user") or goals.active_goal("autonomous")
+        queued = goals.queued_goals()
+        queued_count = len(queued) if isinstance(queued, list) else 0
+    except Exception:  # noqa: BLE001
+        return "暂无", "暂无计划", "暂无"
+    if not isinstance(goal, dict):
+        if queued_count:
+            return f"暂无（有 {queued_count} 个目标排队）", "暂无计划", "暂无"
+        return "暂无", "暂无计划", "暂无"
+    description = str(goal.get("description") or "").strip() or "未命名目标"
+    source = str(goal.get("source") or "")
+    source_label = "自主目标" if source == "autonomous" else "用户目标"
+    goal_text = f"{description}（{source_label}，{status_label(goal.get('status'))}）"
+    if queued_count:
+        goal_text += f"；另有 {queued_count} 个目标排队"
+    requirements = goal.get("requirements") if isinstance(goal.get("requirements"), list) else []
+    notes = []
+    for item in requirements[-3:]:
+        text = item.get("text") if isinstance(item, dict) else item
+        if str(text or "").strip():
+            notes.append(str(text).strip())
+    if notes:
+        goal_text += "；追加要求：" + "；".join(notes)
+    steps = goal.get("steps") if isinstance(goal.get("steps"), list) else []
+    if not steps:
+        return goal_text, "暂无计划", "暂无"
+    parts = []
+    for index, step in enumerate(steps, 1):
+        if not isinstance(step, dict):
+            continue
+        parts.append(f"{index}.{_step_title(step)}（{status_label(step.get('status'))}）")
+    plan_text = f"共 {len(steps)} 步：" + " → ".join(parts)
+    try:
+        current_index = int(goal.get("current_step") or 0)
+    except (TypeError, ValueError):
+        current_index = 0
+    current = steps[current_index] if 0 <= current_index < len(steps) else None
+    if not isinstance(current, dict):
+        return goal_text, plan_text, "暂无"
+    step_text = f"第 {current_index + 1}/{len(steps)} 步：{_step_title(current)}（{status_label(current.get('status'))}）"
+    following = None
+    for step in steps[current_index + 1:]:
+        if isinstance(step, dict) and str(step.get("status") or "") == "pending":
+            following = step
+            break
+    step_text += f"；下一步：{_step_title(following)}" if following is not None else "；下一步：暂无"
+    blocked = (
+        str(goal.get("status") or "") == "paused"
+        or str(current.get("status") or "") in ("blocked", "failed")
+    )
+    if blocked:
+        reason = str(current.get("reason") or goal.get("reason") or "").strip()
+        step_text += "；卡在：" + (translate_reason(reason) if reason else "条件不满足")
+    else:
+        step_text += "；卡在：暂无"
+    return goal_text, plan_text, step_text
+
+
+def _render_doing(mgr: Any, task_data: Any, now: float, goals: Any = None) -> str:
     lines = ["【正在做的事】"]
+    goal_text, plan_text, step_text = _goal_summary(goals)
     rows = _task_rows(mgr)
     if rows is None:
         lines.extend([
@@ -396,9 +466,9 @@ def _render_doing(mgr: Any, task_data: Any, now: float) -> str:
             "- 进度：未知",
             "- 是否被抢占：未知",
             "- 停下原因和缺口：未知",
-            "- 当前目标：暂无",
-            "- 当前计划：暂无计划",
-            "- 当前步骤：暂无",
+            f"- 当前目标：{goal_text}",
+            f"- 当前计划：{plan_text}",
+            f"- 当前步骤：{step_text}",
         ])
         return "\n".join(lines)
     task: dict[str, Any] | None = None
@@ -434,9 +504,9 @@ def _render_doing(mgr: Any, task_data: Any, now: float) -> str:
             f"- 进度：{progress}",
             "- 是否被抢占：否",
             f"- 停下原因和缺口：{stop_reason}",
-            "- 当前目标：暂无",
-            "- 当前计划：暂无计划",
-            "- 当前步骤：暂无",
+            f"- 当前目标：{goal_text}",
+            f"- 当前计划：{plan_text}",
+            f"- 当前步骤：{step_text}",
         ])
         return "\n".join(lines)
 
@@ -493,9 +563,9 @@ def _render_doing(mgr: Any, task_data: Any, now: float) -> str:
         f"- 进度：{progress}",
         f"- 是否被抢占：{preempted}",
         f"- 停下原因和缺口：{stop_reason}",
-        "- 当前目标：暂无",
-        "- 当前计划：暂无计划",
-        "- 当前步骤：暂无",
+        f"- 当前目标：{goal_text}",
+        f"- 当前计划：{plan_text}",
+        f"- 当前步骤：{step_text}",
     ])
     return "\n".join(lines)
 
@@ -581,6 +651,7 @@ async def collect_snapshot(
     *,
     skills: Any = None,
     tasks: Any = None,
+    goals: Any = None,
     activity: Any = "",
     status: Any = None,
     status_loaded: bool = False,
@@ -609,7 +680,7 @@ async def collect_snapshot(
         _render_self(status),
         _render_inventory(inventory, connected),
         _render_surroundings(observed, connected, places_value),
-        _render_doing(mgr, task_data, stamp),
+        _render_doing(mgr, task_data, stamp, goals),
         _render_activity(activity),
         _render_failure(mgr, task_data),
     ]
