@@ -467,3 +467,57 @@ def test_autonomy_turn_carries_same_snapshot_without_old_sections(tmp_path, monk
     assert "【已登记地点】" not in context
     assert plugin._activity.render() == ""
     state.close()
+
+
+def test_snapshot_renders_active_goal_plan_and_step_progress(tmp_path):
+    from mcagent.goals import GoalManager, validate_plan
+
+    catalog = [
+        {"name": "woodcut.gather", "title": "伐木", "params": {"region": "region_id?", "count": "int>=1?"}},
+        {"name": "craft.item", "title": "合成", "params": {"item": "string"}},
+    ]
+    steps, err = validate_plan(
+        [
+            {"task": "woodcut.gather", "params": {"region": "yard", "count": 2}},
+            {"task": "craft.item", "params": {"item": "wooden_pickaxe"}},
+        ],
+        catalog,
+    )
+    assert err == ""
+    audit = FakeAudit()
+    goals = GoalManager(tmp_path / "goals.json", clock=lambda: 1000.0, audit=audit)
+    goal = goals.create_goal(description="做一把木镐", source="user", steps=steps).goal
+    gid = goal["goal_id"]
+    goals.append_requirement(gid, "优先用橡木")
+    slot = goals.check_task_slot("user", "woodcut.gather", {"region": "yard", "count": 2})
+    goals.bind_task(slot, task_id="t1", task_name="woodcut.gather", params={"region": "yard", "count": 2})
+    goals.sync_task_result({"task_id": "t1", "status": "completed"})
+    slot2 = goals.check_task_slot("user", "craft.item", {"item": "wooden_pickaxe"})
+    goals.bind_task(slot2, task_id="t2", task_name="craft.item", params={"item": "wooden_pickaxe"})
+    goals.sync_task_result({
+        "task_id": "t2", "status": "paused", "run_status": "blocked", "reason": "missing_materials",
+    })
+    goals.create_goal(description="之后整理箱子", source="user")
+
+    snapshot = _run(collect_snapshot(skills=None, tasks=None, goals=goals, activity="", now=1000.0))
+    assert "当前目标：做一把木镐（用户目标，已暂停）" in snapshot
+    assert "另有 1 个目标排队" in snapshot
+    assert "追加要求：优先用橡木" in snapshot
+    assert "当前计划：共 2 步：1.砍树（已完成） → 2.合成（条件不满足）" in snapshot
+    assert "当前步骤：第 2/2 步：合成（条件不满足）；下一步：暂无；卡在：缺少材料" in snapshot
+    for internal in (gid, "woodcut.gather", "craft.item", "t1", "t2", "missing_materials"):
+        assert internal not in snapshot
+
+
+def test_snapshot_goal_falls_back_to_placeholder_when_unreadable():
+    class BrokenGoals:
+        def active_goal(self, source=None):
+            raise RuntimeError("goals unreadable")
+
+        def queued_goals(self, source=None):
+            raise RuntimeError("goals unreadable")
+
+    snapshot = _run(collect_snapshot(skills=None, tasks=None, goals=BrokenGoals(), activity="", now=1000.0))
+    assert "当前目标：暂无" in snapshot
+    assert "当前计划：暂无计划" in snapshot
+    assert "当前步骤：暂无" in snapshot

@@ -174,6 +174,14 @@ class FakeSkills:
         self.calls.append(("task_status", task_id))
         return "任务状态：running"
 
+    async def task_append(self, text, task_id=None):
+        self.calls.append(("task_append", text, task_id))
+        return f"已追加要求：{text}"
+
+    async def task_plan(self, plan, task_id=None):
+        self.calls.append(("task_plan", plan, task_id))
+        return f"计划已更新：{len(plan)} 步"
+
     async def actions_catalog(self, category="all"):
         self.calls.append(("actions_catalog", category))
         return f"动作目录（{category}）"
@@ -303,9 +311,10 @@ def test_core_tools_are_registered_with_compact_schemas():
     assert observe_props["block"]["type"] == "string"
 
     task_props = llm_tools.get_func("mc_task").parameters["properties"]
-    assert set(task_props) == {"action", "task_id"}
+    assert set(task_props) == {"action", "task_id", "text", "plan"}
     assert task_props["action"]["type"] == "string"
     assert task_props["task_id"]["type"] == "string"
+    assert task_props["text"]["type"] == "string"
 
 
 def test_mc_status_overview_and_single_queries():
@@ -784,6 +793,17 @@ def test_mc_task_status_and_cancel_dispatch():
 
     out = asyncio.run(run_cancel_with_failing_signal())
     assert "已叫停" in out and "请用 mc_task(action=status) 核对" in out
+
+    assert asyncio.run(plugin.mc_task(event, action="append", text="顺便留点树苗")) == "已追加要求：顺便留点树苗"
+    assert skills.calls[-1] == ("task_append", "顺便留点树苗", None)
+    assert "缺少必需参数 text" in asyncio.run(plugin.mc_task(event, action="append"))
+    steps = [{"task": "woodcut.gather", "params": {"count": 2}}]
+    assert asyncio.run(plugin.mc_task(event, action="plan", plan=steps)) == "计划已更新：1 步"
+    assert skills.calls[-1] == ("task_plan", steps, None)
+    assert asyncio.run(plugin.mc_task(event, action="plan", plan='[{"task":"woodcut.gather"}]')) == "计划已更新：1 步"
+    assert "不是合法 JSON" in asyncio.run(plugin.mc_task(event, action="plan", plan="{"))
+    assert "必须是步骤 JSON 数组" in asyncio.run(plugin.mc_task(event, action="plan", plan="{}"))
+    assert "缺少 plan" in asyncio.run(plugin.mc_task(event, action="plan"))
 
 
 def test_meta_tools_require_enabled_tools_and_character_control():

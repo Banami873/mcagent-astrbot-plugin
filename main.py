@@ -117,6 +117,7 @@ from .mcagent.notifications import (
 )
 from .mcagent.rules import CommandPolicy
 from .mcagent.skills import CharacterSkills
+from .mcagent.goals import GoalManager
 from .mcagent.tasks import TaskManager
 from .mcagent.small_ai import CallableSmallAI, UnavailableSmallAI
 
@@ -721,6 +722,13 @@ _TASK_ACTION_ALIASES = {
     "stop": "cancel",
     "取消": "cancel",
     "叫停": "cancel",
+    "append": "append",
+    "note": "append",
+    "追加": "append",
+    "要求": "append",
+    "plan": "plan",
+    "计划": "plan",
+    "改计划": "plan",
 }
 _META_TOOL_NAMES = ("mc_actions", "mc_do", "mc_observe", "mc_task")
 _ALL_TOOL_NAMES = ("mc_status", "mc_character", "mc_place", *_META_TOOL_NAMES, "mc_command_exec")
@@ -864,6 +872,7 @@ class MCAgentPlugin(Star):
         self.conversation: ConversationService | None = None
         self.player_client = None
         self.tasks: TaskManager | None = None
+        self.goals: GoalManager | None = None
         self.skills: CharacterSkills | None = None
         self.task_notifier: TaskNotifier | None = None
         self.budget: BudgetManager | None = None
@@ -944,13 +953,18 @@ class MCAgentPlugin(Star):
             cfg.features.approval = False
         if self.state is not None:
             self.tasks = TaskManager(self.state, stop_hook=self._stop_character)
+        try:
+            self.goals = GoalManager(data_dir / "goals.json", audit=self.audit)
+        except Exception as exc:  # noqa: BLE001
+            logger.error(f"[mcagent] 目标记录初始化失败（目标功能关闭）：{exc}")
+            self.goals = None
         if cfg.features.embodiment and self.tasks is None:
             logger.error("[mcagent] 角色控制已开启但本地状态库不可用，角色控制关闭（fail-closed）")
             cfg.features.embodiment = False
         if cfg.features.embodiment:
             self.player_client = create_player_client(cfg.player_client)
             self.skills = CharacterSkills(
-                self.player_client, self.tasks, config=cfg, audit=self.audit
+                self.player_client, self.tasks, config=cfg, audit=self.audit, goals=self.goals
             )
         if self.state is not None:
             self.budget = BudgetManager(
@@ -1522,6 +1536,7 @@ class MCAgentPlugin(Star):
         inputs.snapshot = await collect_snapshot(
             skills=self.skills,
             tasks=self.tasks,
+            goals=getattr(self, "goals", None),
             activity=activity_text,
             status=status,
             status_loaded=True,
@@ -2663,6 +2678,7 @@ class MCAgentPlugin(Star):
                     snapshot = await collect_snapshot(
                         skills=self.skills if tools_on else None,
                         tasks=getattr(self, "tasks", None) if tools_on else None,
+                        goals=getattr(self, "goals", None) if tools_on else None,
                         activity=activity_text,
                     )
             note = build_llm_context(
@@ -3201,15 +3217,27 @@ class MCAgentPlugin(Star):
             return _clean(f"观察失败：{sanitize_text(str(exc), 120)}")
 
     @filter.llm_tool(name="mc_task")
-    async def mc_task(self, event: AstrMessageEvent, action: str = "status", task_id: str = "") -> str:
-        """查看或叫停正在做的事（由 mc_do 发起；也可查看基本动作的运行状态）。
+    async def mc_task(
+        self,
+        event: AstrMessageEvent,
+        action: str = "status",
+        task_id: str = "",
+        text: str = "",
+        plan: Any = None,
+    ) -> str:
+        """查看、叫停、追加要求或修改当前目标的计划（由 mc_do 发起；也可查看基本动作的运行状态）。
 
-        status 会显示状态、原因和结果摘要；缺料、缺工具或停下时会带备货报价；返回里不含任务号。
-        cancel 叫停当前正在做的事（不填 task_id 时优先叫停用户交代的事）。
+        status 会显示状态、原因、结果摘要，以及当前目标与计划进度；缺料、缺工具或停下时会带备货报价；返回里不含任务号。
+        cancel 叫停当前正在做的事（不填 task_id 时优先叫停用户交代的事），关联目标一并停下。
+        append 给当前目标追加一条要求（text 必填，只记录不打断当前步骤）。
+        plan 修改当前目标的计划步骤（plan 传步骤 JSON 数组，每步 {"task":"已注册任务名","params":{...}}，
+        只允许任务目录里的任务和语义参数；不合法会被拒绝并说明原因；当前步骤执行中需先叫停）。
 
         Args:
-            action(string): status（默认，查看当前/最近的状态、原因、结果与备货报价）/ cancel（叫停）
+            action(string): status（默认）/ cancel（叫停）/ append（追加要求）/ plan（改计划）
             task_id(string): 可选内部编号；一般留空即可
+            text(string): action=append 时的追加要求内容
+            plan(object): action=plan 时的步骤 JSON 数组，如 [{"task":"woodcut.gather","params":{"count":2}}]
         """
         actor, err = self._authorize_tool(event)
         if actor is None:
@@ -3218,14 +3246,34 @@ class MCAgentPlugin(Star):
             return "角色控制未启用"
         act = str(action or "status").strip().lower()
         act = _TASK_ACTION_ALIASES.get(act, act)
-        if act not in ("status", "cancel"):
-            return "拒绝：未知 action（可用：status / cancel）"
+        if act not in ("status", "cancel", "append", "plan"):
+            return "拒绝：未知 action（可用：status / cancel / append / plan）"
         tid, err = _tool_str_arg({"task_id": task_id}, "task_id", required=False, default="")
         if err:
             return err
         try:
             if act == "status":
                 return _clean(await self.skills.task_status(tid or None))
+            if act == "append":
+                note, err = _tool_str_arg({"text": text}, "text", required=True)
+                if err:
+                    return err
+                return _clean(await self.skills.task_append(note, tid or None))
+            if act == "plan":
+                steps = plan
+                if steps is None:
+                    return "拒绝：缺少 plan（步骤 JSON 数组）"
+                if isinstance(steps, str):
+                    raw = steps.strip()
+                    if not raw:
+                        return "拒绝：缺少 plan（步骤 JSON 数组）"
+                    try:
+                        steps = json.loads(raw)
+                    except (TypeError, ValueError):
+                        return "拒绝：plan 不是合法 JSON 数组"
+                if not isinstance(steps, list):
+                    return "拒绝：plan 必须是步骤 JSON 数组"
+                return _clean(await self.skills.task_plan(steps, tid or None))
             out = _clean(self.skills.stop(tid or None))
             pending = getattr(self, "_last_stop_task", None)
             self._last_stop_task = None
