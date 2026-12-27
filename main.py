@@ -50,6 +50,8 @@ from .mcagent.approval import ApprovalManager
 from .mcagent.approval_flow import ApprovalFlow
 from .mcagent.audit import AuditLog
 from .mcagent.autonomy import (
+    ACTION_ABANDON,
+    ACTION_DONE,
     ACTION_GO_PLACE,
     ACTION_SAY,
     ACTION_SILENT,
@@ -61,6 +63,7 @@ from .mcagent.autonomy import (
     AutonomyState,
     ModelReply,
     TurnInputs,
+    default_note_for,
 )
 from .mcagent.budget import BudgetManager
 from .mcagent.bridge import Bridge, sanitize_text
@@ -118,6 +121,7 @@ from .mcagent.notifications import (
 from .mcagent.rules import CommandPolicy
 from .mcagent.skills import CharacterSkills
 from .mcagent.goals import GoalManager
+from .mcagent.focus import FocusManager
 from .mcagent.tasks import TaskManager
 from .mcagent.small_ai import CallableSmallAI, UnavailableSmallAI
 
@@ -662,6 +666,8 @@ _CHARACTER_ACTION_ALIASES = {
     "login": "online",
     "wake": "online",
     "tasks": "task_catalog",
+    "focus": "focus_status",
+    "长期目标": "focus_status",
 }
 _PLACE_ACTION_ALIASES = {
     "查看": "list",
@@ -701,6 +707,11 @@ _CHARACTER_ACTION_NAMES = (
     "task_submit",
     "task_status",
     "task_cancel",
+    "focus_set",
+    "focus_status",
+    "focus_pause",
+    "focus_resume",
+    "focus_stop",
 )
 
 # ADR 0002 §7 常驻元工具：mc_actions（目录）/ mc_do（统一执行）/ mc_observe（观察）/ mc_task（查询/取消）。
@@ -845,6 +856,30 @@ def _tool_xyz_arg(args: dict[str, Any]) -> tuple[tuple[float, float, float] | No
     return (x, y, z), ""
 
 
+def _autonomy_result_state(text: Any) -> tuple[bool, bool, str]:
+    """把动作返回文本归为（成功, 中性, 失败说明）。"""
+
+    body = str(text or "").strip()
+    if not body:
+        return False, False, "没有拿到执行结果"
+    if "被叫停了" in body:
+        return False, True, ""
+    rejected_prefixes = (
+        "没做成",
+        "拒绝：",
+        "拒绝:",
+        "我现在不在线",
+        "我现在死了",
+        "当前执行后端不支持",
+        "现在正忙",
+        "受理结果未知",
+        "没受理",
+    )
+    if body.startswith(rejected_prefixes) or "没做成" in body or "停下了" in body or "没受理" in body:
+        return False, False, body[:160]
+    return True, False, ""
+
+
 @register(
     PLUGIN_NAME,
     "MorningStarBNN",
@@ -873,6 +908,7 @@ class MCAgentPlugin(Star):
         self.player_client = None
         self.tasks: TaskManager | None = None
         self.goals: GoalManager | None = None
+        self.focus: FocusManager | None = None
         self.skills: CharacterSkills | None = None
         self.task_notifier: TaskNotifier | None = None
         self.budget: BudgetManager | None = None
@@ -958,6 +994,11 @@ class MCAgentPlugin(Star):
         except Exception as exc:  # noqa: BLE001
             logger.error(f"[mcagent] 目标记录初始化失败（目标功能关闭）：{exc}")
             self.goals = None
+        try:
+            self.focus = FocusManager(data_dir / "focus.json", config=cfg.autonomy, audit=self.audit)
+        except Exception as exc:  # noqa: BLE001
+            logger.error(f"[mcagent] 长期目标记录初始化失败（专注模式不可用）：{exc}")
+            self.focus = None
         if cfg.features.embodiment and self.tasks is None:
             logger.error("[mcagent] 角色控制已开启但本地状态库不可用，角色控制关闭（fail-closed）")
             cfg.features.embodiment = False
@@ -1494,6 +1535,16 @@ class MCAgentPlugin(Star):
             return
         if self._mc_turn_active():
             return
+        focus_mgr = getattr(self, "focus", None)
+        focus_on = bool(cfg.autonomy.focus_enabled and focus_mgr is not None)
+        current_focus = focus_mgr.current() if focus_on else None
+        if focus_on and current_focus is not None and current_focus.get("status") == "paused":
+            return
+        active_focus = (
+            current_focus
+            if focus_on and current_focus is not None and current_focus.get("status") == "active"
+            else None
+        )
         status = await self.skills.probe_status()
         if not isinstance(status, dict):
             return
@@ -1508,6 +1559,18 @@ class MCAgentPlugin(Star):
         )
         if not check.ok:
             return
+        if active_focus is not None:
+            limit_hit = focus_mgr.pause_if_limit_reached()
+            if limit_hit is not None:
+                self._autonomy_audit(
+                    {
+                        "kind": "focus.limit_paused",
+                        "reason": sanitize_text(str(limit_hit.get("reason") or ""), 120),
+                    }
+                )
+                await self._focus_speak(str(limit_hit.get("reminder") or ""))
+                return
+            active_focus = focus_mgr.current() or active_focus
         recent = self._latest_finished_task(runner)
         trigger = TRIGGER_TASK_FINISHED if recent is not None else TRIGGER_IDLE
         allowed = list(cfg.autonomy.allowed_tasks)
@@ -1525,6 +1588,7 @@ class MCAgentPlugin(Star):
             recent_task=recent,
             self_names=self_names,
             trigger=trigger,
+            focus=active_focus,
         )
         server_id, _server_name = self._mc_server()
         turn_id = f"autonomy-{uuid.uuid4().hex[:12]}"
@@ -1548,7 +1612,11 @@ class MCAgentPlugin(Star):
             return await self._autonomy_decide(turn_id, server_id, context)
 
         outcome = await runner.run_turn(inputs, decide, call_id=turn_id)
-        if outcome.ran:
+        if active_focus is not None:
+            if outcome.ran:
+                round_no = focus_mgr.record_turn()
+                await self._handle_focus_round(outcome, focus_mgr, round_no, recent)
+        elif outcome.ran:
             await self._execute_autonomy_decision(outcome.decision)
         self._autonomy_audit(
             {
@@ -1562,10 +1630,81 @@ class MCAgentPlugin(Star):
             }
         )
 
-    async def _execute_autonomy_decision(self, decision: Any) -> None:
+    async def _handle_focus_round(
+        self,
+        outcome: Any,
+        focus_mgr: FocusManager,
+        round_no: int,
+        recent: dict[str, Any] | None,
+    ) -> None:
+        decision = outcome.decision
+        if outcome.reason == "model_unavailable" or decision is None:
+            focus_mgr.add_note("模型不可用，这轮没有拿到决定", turn=round_no)
+            failure = focus_mgr.record_failure("模型不可用")
+            if failure.paused:
+                await self._focus_speak(failure.reminder)
+            return
+        if decision.action == ACTION_DONE:
+            if str(decision.note or "").strip():
+                focus_mgr.add_note(decision.note, turn=round_no)
+            completed = focus_mgr.complete(decision.text)
+            if completed.ok:
+                await self._focus_speak(decision.text, kind="focus.completed_notice")
+            return
+        result = await self._execute_autonomy_decision(decision)
+        note = str(decision.note or "").strip() or default_note_for(decision)
+        focus_mgr.add_note(note, turn=round_no)
+        failure_detail = ""
+        success = False
+        if decision.action == ACTION_ABANDON:
+            failure_detail = decision.reason or "决定被拒绝"
+        elif decision.action == ACTION_TASK:
+            if isinstance(result, dict) and result.get("accepted"):
+                success = True
+            elif isinstance(result, dict) and result.get("neutral"):
+                pass
+            else:
+                failure_detail = str((result or {}).get("detail") or "任务提交被拒绝")
+        elif decision.action == ACTION_GO_PLACE:
+            if isinstance(result, dict) and result.get("ok"):
+                success = True
+            elif isinstance(result, dict) and result.get("neutral"):
+                pass
+            else:
+                failure_detail = str((result or {}).get("detail") or "前往地点失败")
+        elif decision.action == ACTION_SAY:
+            if isinstance(result, dict) and result.get("ok"):
+                success = True
+            else:
+                failure_detail = str((result or {}).get("detail") or "发言失败")
+        if isinstance(recent, dict) and str(recent.get("source") or "") == "autonomous":
+            status = str(recent.get("status") or "")
+            run_status = str(recent.get("run_status") or "")
+            if status == "failed" or (status == "paused" and run_status == "blocked"):
+                failure_detail = failure_detail or "自主任务失败或缺料停下"
+            elif status == "completed":
+                success = True
+        if failure_detail:
+            failure = focus_mgr.record_failure(failure_detail)
+            if failure.paused:
+                await self._focus_speak(failure.reminder)
+        elif success:
+            focus_mgr.record_success()
+
+    async def _focus_speak(self, text: str, *, kind: str = "focus.reminder") -> None:
+        body = str(text or "").strip()
+        if not body:
+            return
+        self._autonomy_audit({"kind": kind, "text": sanitize_text(body, 200)})
+        try:
+            await self._autonomy_say(body)
+        except Exception as exc:  # noqa: BLE001
+            self._autonomy_audit({"kind": "focus.notify.failed", "error": sanitize_text(str(exc), 120)})
+
+    async def _execute_autonomy_decision(self, decision: Any) -> dict[str, Any]:
         cfg = self.cfg
         if decision is None or cfg is None or self.skills is None:
-            return
+            return {}
         action = str(getattr(decision, "action", "") or "")
         if action == ACTION_TASK:
             text = await self.skills.submit_task(
@@ -1585,7 +1724,9 @@ class MCAgentPlugin(Star):
                     "result": sanitize_text(text, 160),
                 }
             )
-        elif action == ACTION_GO_PLACE:
+            ok, neutral, detail = _autonomy_result_state(text)
+            return {"action": "task", "ok": ok, "accepted": ok, "neutral": neutral, "detail": detail}
+        if action == ACTION_GO_PLACE:
             text = await self.skills.run_do(
                 "go_to",
                 {"place": decision.place},
@@ -1602,18 +1743,31 @@ class MCAgentPlugin(Star):
                     "result": sanitize_text(text, 160),
                 }
             )
-        elif action == ACTION_SAY:
-            await self._autonomy_say(decision.text)
-        elif action == ACTION_SILENT:
+            ok, neutral, detail = _autonomy_result_state(text)
+            return {"action": "go_place", "ok": ok, "neutral": neutral, "detail": detail}
+        if action == ACTION_SAY:
+            try:
+                await self._autonomy_say(decision.text)
+            except Exception as exc:  # noqa: BLE001
+                detail = sanitize_text(str(exc), 120)
+                self._autonomy_audit({"kind": "autonomy.action", "action": "say", "ok": False, "reason": detail})
+                return {"action": "say", "ok": False, "detail": detail}
+            return {"action": "say", "ok": True, "detail": ""}
+        if action == ACTION_SILENT:
             self._autonomy_audit({"kind": "autonomy.action", "action": "silent"})
-        else:
-            self._autonomy_audit(
-                {
-                    "kind": "autonomy.action",
-                    "action": action or "abandon",
-                    "reason": sanitize_text(getattr(decision, "reason", ""), 120),
-                }
-            )
+            return {"action": "silent", "ok": True, "neutral": True, "detail": ""}
+        self._autonomy_audit(
+            {
+                "kind": "autonomy.action",
+                "action": action or "abandon",
+                "reason": sanitize_text(getattr(decision, "reason", ""), 120),
+            }
+        )
+        return {
+            "action": action or "abandon",
+            "ok": False,
+            "detail": str(getattr(decision, "reason", "") or "决定被拒绝"),
+        }
 
     async def _autonomy_say(self, text: str) -> None:
         cfg = self.cfg
@@ -2874,11 +3028,16 @@ class MCAgentPlugin(Star):
         task_submit: {"task":"已注册任务名","params":{...},"task_id":"可选编号"}（提交复杂任务；params 只填区域/地点/物品等语义参数，region/place 可填已登记名称或坐标，禁止逐块坐标列表）。
         task_status: {"task_id":"可选编号"}（查看当前/指定根任务状态与后端运行状态、进度、原因）。
         task_cancel: {"task_id":"可选编号"}（叫停当前/指定任务并通知后端取消；已停止任务不会自动恢复）。
+        focus_status: 无参数（查看长期目标、状态、轮数、最近笔记与暂停原因；需专注模式启用）。
+        focus_set: {"goal":"长期目标原文","max_turns":20,"max_minutes":120}（设置长期目标；同一时刻只有一个未结束目标，上限可省略用配置默认）。
+        focus_pause: {"reason":"可选原因"}（暂停长期目标）。
+        focus_resume: 无参数（恢复已暂停的长期目标，轮数、时长与连续失败次数重新计算）。
+        focus_stop: {"reason":"可选原因"}（叫停长期目标，不再自动推进，也不补发提醒）。
 
         一次只能一个改变世界的任务；会等待的动作超时后不要重发，先用 status 核对；未授权或缺少条件会被拒绝，做不到时如实说明。
 
         Args:
-            action(string): 动作名：status / inventory / sort_inventory / say / go / turn / swim / shield / commission / equip / toss / eat / interact / follow / flee / stop / offline / online / task_catalog / task_submit / task_status / task_cancel
+            action(string): 动作名：status / inventory / sort_inventory / say / go / turn / swim / shield / commission / equip / toss / eat / interact / follow / flee / stop / offline / online / task_catalog / task_submit / task_status / task_cancel / focus_set / focus_status / focus_pause / focus_resume / focus_stop
             args(object): 动作参数 JSON 对象（如 {"x":10,"y":111,"z":0}），无参数可省略或 {}
         """
         actor, err = self._authorize_tool(event)
@@ -2964,6 +3123,8 @@ class MCAgentPlugin(Star):
             if err:
                 return err
             return _clean(await self.skills.task_status(task_id or None))
+        if act in {"focus_set", "focus_status", "focus_pause", "focus_resume", "focus_stop"}:
+            return await self._run_focus_action(act, data)
         if act == "task_cancel":
             kerr = _check_tool_arg_keys(data, ("task_id",))
             if kerr:
@@ -3119,6 +3280,66 @@ class MCAgentPlugin(Star):
                 return _clean(str(result.get("message") or "已请求上线"))
             return _clean(str(result or "已请求上线"))
         return f"拒绝：未知 action {act}"
+
+    async def _run_focus_action(self, act: str, data: dict[str, Any]) -> str:
+        cfg = self.cfg
+        if cfg is None or not getattr(getattr(cfg, "autonomy", None), "focus_enabled", False):
+            return "拒绝：专注模式未启用"
+        mgr = getattr(self, "focus", None)
+        if mgr is None:
+            return "拒绝：长期目标记录不可用"
+        if act == "focus_status":
+            kerr = _check_tool_arg_keys(data, ())
+            if kerr:
+                return kerr
+            return _clean(mgr.describe())
+        if act == "focus_set":
+            kerr = _check_tool_arg_keys(data, ("goal", "max_turns", "max_minutes"))
+            if kerr:
+                return kerr
+            goal, err = _tool_str_arg(data, "goal", required=True)
+            if err:
+                return err
+            limits: dict[str, Any] = {}
+            for key in ("max_turns", "max_minutes"):
+                if key in data and data[key] is not None:
+                    value, err = _tool_int_arg(data, key, required=True)
+                    if err:
+                        return err
+                    limits[key] = value
+            result = mgr.set_goal(goal, **limits)
+            if not result.ok:
+                return _clean(f"拒绝：{result.message}")
+            return _clean(f"已设置长期目标：{result.focus['goal'] if result.focus else ''}")
+        if act == "focus_pause":
+            kerr = _check_tool_arg_keys(data, ("reason",))
+            if kerr:
+                return kerr
+            reason, err = _tool_str_arg(data, "reason", required=False, default="")
+            if err:
+                return err
+            result = mgr.pause(reason or "玩家暂停")
+            if not result.ok:
+                return _clean(f"没暂停成功：{result.message}")
+            return "已暂停长期目标。"
+        if act == "focus_resume":
+            kerr = _check_tool_arg_keys(data, ())
+            if kerr:
+                return kerr
+            result = mgr.resume()
+            if not result.ok:
+                return _clean(f"没恢复成功：{result.message}")
+            return "已恢复长期目标，轮数、时长与连续失败次数重新计算。"
+        kerr = _check_tool_arg_keys(data, ("reason",))
+        if kerr:
+            return kerr
+        reason, err = _tool_str_arg(data, "reason", required=False, default="")
+        if err:
+            return err
+        result = mgr.stop(reason or "已叫停")
+        if not result.ok:
+            return _clean(f"没叫停成功：{result.message}")
+        return "已叫停长期目标。"
 
     @filter.llm_tool(name="mc_actions")
     async def mc_actions(self, event: AstrMessageEvent, category: str = "all") -> str:
