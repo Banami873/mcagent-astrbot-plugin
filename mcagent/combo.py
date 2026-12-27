@@ -245,10 +245,10 @@ def expand_template(
         fuel = normalized["fuel"]
         steps = [
             _step("woodcut.gather", "砍树备原木", {"region": region, "count": 4}),
-            _step("craft.item", "合木板", {"item": "planks", "count": 12, "region": region}),
+            _step("craft.item", "合木板", {"item": "planks", "count": _crafts_for("planks", 12), "region": region}),
             _step("craft.item", "合工作台", {"item": "crafting_table", "count": 1, "region": region}),
             _step("place.station", "放下工作台", {"region": region, "station": "crafting_table"}),
-            _step("craft.item", "合木棍", {"item": "stick", "count": 4, "region": region}),
+            _step("craft.item", "合木棍", {"item": "stick", "count": _crafts_for("stick", 4), "region": region}),
             _step("craft.item", "合木镐", {"item": "wooden_pickaxe", "count": 1, "region": region}),
             _step("mine.collect", "采石", {"region": region, "block": "stone", "count": 3}),
             _step("craft.item", "合石镐", {"item": "stone_pickaxe", "count": 1, "region": region}),
@@ -269,7 +269,7 @@ def expand_template(
         planks_est = width * length + max(0, 2 * (width + length) - 4) * height
         planks_est = max(1, planks_est)
         logs_est = min(MAX_ITEM_COUNT, max(1, int(math.ceil(planks_est / 4.0))))
-        craft_count = min(MAX_ITEM_COUNT, planks_est)
+        craft_count = _crafts_for(material, planks_est)
         steps = [
             _step(
                 "woodcut.gather",
@@ -380,6 +380,21 @@ def _is_craftable(name: str) -> bool:
     return any(name.endswith(suffix) for suffix in _CRAFTABLE_SUFFIXES)
 
 
+def _craft_yield(item: str) -> int:
+    """craft.item 的 count 是合成次数；木板与木棍每次产出 4 个，其余按 1 个算。"""
+
+    name = _bare(item)
+    if name == "planks" or name.endswith("_planks") or name == "stick":
+        return 4
+    return 1
+
+
+def _crafts_for(item: str, need: int) -> int:
+    need = max(1, int(need))
+    per = _craft_yield(item)
+    return max(1, min(MAX_ITEM_COUNT, int(math.ceil(need / float(per)))))
+
+
 def _item_title(name: str) -> str:
     if name in _ITEM_TITLES:
         return _ITEM_TITLES[name]
@@ -404,12 +419,11 @@ def _item_step(item: str, count: int, region: Any) -> tuple[dict[str, Any] | Non
             {"region": copy.deepcopy(region), "count": count},
         ), ""
     if name in ("planks",) or name.endswith("_planks") or name in _CRAFTABLE_NAMES or _is_craftable(name):
-        if name == "planks":
-            params: dict[str, Any] = {"item": "planks", "count": count}
-        else:
-            params = {"item": name, "count": count}
+        crafts = _crafts_for(name, count)
+        produced = crafts * _craft_yield(name)
+        params = {"item": "planks" if name == "planks" else name, "count": crafts}
         params.update(_region_params(region))
-        return _step("craft.item", f"补合{_item_title(name)} ×{count}", params), ""
+        return _step("craft.item", f"补合{_item_title(name)} ×{produced}", params), ""
     block = _ITEM_TO_BLOCK.get(name)
     if block is None and (name in _COLLECTABLE_BLOCKS or name.endswith("_ore")):
         block = name
@@ -538,7 +552,11 @@ def plan_repair(
             unique[key] = single
         ordered = sorted(unique.values(), key=_order_key)
         for single in ordered:
-            if "count" in single["params"]:
+            if single["task"] == "craft.item" and "count" in single["params"]:
+                item = _bare(single["params"].get("item"))
+                produced = int(single["params"]["count"]) * _craft_yield(item)
+                single["title"] = re.sub(r"×\d+$", f"×{produced}", single["title"])
+            elif "count" in single["params"]:
                 single["title"] = re.sub(r"×\d+$", f"×{single['params']['count']}", single["title"])
         steps = ordered
         note = "补做：" + "、".join(s["title"] for s in steps)

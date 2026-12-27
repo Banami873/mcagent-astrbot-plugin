@@ -192,6 +192,8 @@ def test_iron_pickaxe_and_cabin_expand_to_documented_steps():
         "craft.item", "place.station", "smelt.item", "craft.item",
     ]
     assert steps[12]["params"]["fuel"] == "coal"
+    assert steps[1]["params"]["count"] == 3
+    assert steps[4]["params"]["count"] == 1
     assert "铁镐" in desc
     steps, _, err = expand_template("iron_pickaxe", {"region": "yard", "fuel": "charcoal"}, CATALOG)
     assert err == "" and steps[12]["params"]["fuel"] == "charcoal"
@@ -201,6 +203,7 @@ def test_iron_pickaxe_and_cabin_expand_to_documented_steps():
     assert [s["task"] for s in steps] == ["woodcut.gather", "craft.item", "build.structure"]
     assert steps[0]["params"]["count"] >= 1
     assert steps[1]["params"]["item"] == "planks"
+    assert steps[1]["params"]["count"] == steps[0]["params"]["count"]
     assert steps[2]["params"] == {
         "region": "yard", "shape": "room", "width": 5, "height": 3, "length": 5, "material": "planks",
     }
@@ -299,6 +302,7 @@ def test_plan_repair_rules_for_material_tool_station_and_limits():
         {"task": "craft.item", "params": {"item": "wooden_pickaxe", "region": "yard"}}, region="yard",
     )
     assert err == "" and [s["params"]["item"] for s in steps] == ["planks", "stick"]
+    assert [s["params"]["count"] for s in steps] == [1, 1]
 
     _, _, err = plan_repair(
         "material", "missing_materials",
@@ -372,7 +376,7 @@ def test_material_repair_inserts_steps_auto_submits_and_suppresses_notice(tmp_pa
     assert goal["current_step"] == 0
     assert goal["steps"][0]["status"] == "running"
     assert goal["repairs"][-1]["action"] == "inserted"
-    assert goal["repairs"][-1]["inserted"] == ["补合木板 ×4", "补合木棍 ×2"]
+    assert goal["repairs"][-1]["inserted"] == ["补合木板 ×4", "补合木棍 ×4"]
     assert any(r["kind"] == "goal.repair.inserted" for r in env.audit.records)
     assert any(r["kind"] == "task.notify.suppressed" for r in env.audit.records)
     assert env.tasks.get(t1)["notified"] == 1, "补做继续时抑制原步骤通知"
