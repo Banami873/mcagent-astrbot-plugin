@@ -17,7 +17,7 @@ ACTIVE_STATUSES = ("pending", "running", "paused", "unknown_result")
 # 占根任务槽的状态：paused 不占槽（暂停的任务留在表里，仍可查询和叫停，但不阻止提交新任务）。
 SLOT_STATUSES = ("pending", "running", "unknown_result")
 FINAL_STATUSES = ("completed", "stopped", "rejected", "missing_skill", "failed")
-ORIGIN_KINDS = ("", "qq", "mc", "autonomous")
+ORIGIN_KINDS = ("", "qq", "mc", "mc_event", "autonomous")
 
 
 @dataclass(frozen=True)
@@ -110,7 +110,7 @@ class TaskManager:
             return TaskResult(False, False, None, "来源必须是 user 或 autonomous")
         kind = str(origin_kind or "").strip().lower()
         if kind not in ORIGIN_KINDS:
-            return TaskResult(False, False, None, "发起处必须是 qq、mc 或 autonomous")
+            return TaskResult(False, False, None, "发起处必须是 qq、mc、mc_event 或 autonomous")
         existing = self.get(tid)
         if existing is not None:
             if existing["goal"] != text_goal:

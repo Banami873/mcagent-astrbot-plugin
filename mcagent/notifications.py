@@ -6,6 +6,7 @@ import inspect
 import logging
 from typing import Any, Callable
 
+from .labels import task_label, tool_label
 from .player_client import connection_state
 
 _log = logging.getLogger(__name__)
@@ -95,6 +96,8 @@ def shorten_text(value: Any, limit: int = 60) -> str:
 def blocked_summary(result_data: Any, reason: Any = "") -> str:
     data = result_data if isinstance(result_data, dict) else {}
     candidates: list[str] = []
+    if data.get("required"):
+        candidates.append(f"需要{tool_label(data.get('required'))}")
     material = data.get("material_request") if isinstance(data.get("material_request"), dict) else None
     if material:
         items = material.get("items")
@@ -135,15 +138,30 @@ def blocked_summary(result_data: Any, reason: Any = "") -> str:
 def format_notification(task: dict[str, Any], detail: str = "") -> str | None:
     status = str(task.get("status") or "")
     run_status = str(task.get("run_status") or "")
-    name = str(task.get("task_name") or "").strip() or str(task.get("goal") or "").strip() or "任务"
-    tid = str(task.get("task_id") or "").strip()
+    label = task_label(task.get("task_name") or task.get("goal"))
     if status == "completed":
-        return f"{name}已完成（任务 {tid}）"
+        return f"{label}做完了"
     if status == "failed":
-        return f"{name}失败：{translate_reason(task.get('reason'))}"
+        return f"{label}没做成：{translate_reason(task.get('reason'))}"
     if status == "paused" and run_status == "blocked":
         summary = shorten_text(detail) if str(detail or "").strip() else translate_reason(task.get("reason") or "blocked")
-        return f"{name}停下了：{summary}，需要备货或调整方案"
+        return f"{label}停下了：{summary}"
+    return None
+
+
+def format_event_text(task: dict[str, Any], detail: str = "") -> str | None:
+    """事件唤醒时喂给模型的系统事件句（不是玩家发言，也不带任务号）。"""
+
+    status = str(task.get("status") or "")
+    run_status = str(task.get("run_status") or "")
+    label = task_label(task.get("task_name") or task.get("goal"))
+    if status == "completed":
+        return f"你刚才做的{label}做完了。"
+    if status == "failed":
+        return f"你刚才做的{label}没做成：{translate_reason(task.get('reason'))}。"
+    if status == "paused" and run_status == "blocked":
+        summary = shorten_text(detail) if str(detail or "").strip() else translate_reason(task.get("reason") or "blocked")
+        return f"你刚才做的{label}停下了：{summary}。"
     return None
 
 
@@ -182,6 +200,7 @@ class TaskNotifier:
         link: Any = None,
         send_qq: Callable[[str, str], Any] | None = None,
         publish_mc: Callable[..., Any] | None = None,
+        wake_mc: Callable[[dict[str, Any], str], Any] | None = None,
         audit: Any = None,
         logger: Any = None,
     ):
@@ -192,6 +211,7 @@ class TaskNotifier:
         self.link = link
         self._send_qq = send_qq
         self._publish_mc = publish_mc or _default_publish_mc
+        self._wake_mc = wake_mc
         self.audit = audit
         self._logger = logger or _log
 
@@ -215,7 +235,8 @@ class TaskNotifier:
                 continue
             if not self.tasks.mark_notified(tid):
                 continue
-            delivered = await self._deliver(task, text)
+            event_text = format_event_text(task, detail) or text
+            delivered = await self._deliver(task, text, event_text)
             if delivered:
                 sent.append(tid)
                 self._write_audit({
@@ -227,7 +248,7 @@ class TaskNotifier:
                 })
         return sent
 
-    async def _deliver(self, task: dict[str, Any], text: str) -> bool:
+    async def _deliver(self, task: dict[str, Any], text: str, event_text: str = "") -> bool:
         kind = str(task.get("origin_kind") or "")
         ref = str(task.get("origin_ref") or "")
         if kind == "qq":
@@ -239,6 +260,18 @@ class TaskNotifier:
                 self._failed(task, "qq", "send_failed")
             return ok
         if kind == "mc":
+            if self._wake_mc is not None:
+                woke = False
+                try:
+                    woke = self._wake_mc(task, event_text or text)
+                    if inspect.isawaitable(woke):
+                        woke = await woke
+                except Exception:  # noqa: BLE001
+                    woke = False
+                if woke:
+                    return True
+            return await self._deliver_mc(task, text)
+        if kind == "mc_event":
             return await self._deliver_mc(task, text)
         if kind == "autonomous":
             delivered = await self._deliver_mc(task, text)
