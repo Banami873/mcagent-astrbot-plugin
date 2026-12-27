@@ -400,3 +400,36 @@ def test_body_l1_client_error_maps_to_player_client_error():
         assert "item_not_found" in str(exc.value)
     finally:
         srv.close()
+
+
+def test_l1_write_unwraps_unified_receipt():
+    from mcagent.player_client import _unwrap_write
+
+    assert _unwrap_write({"ok": True, "reason": None, "state": {"fled": True}}) == {"fled": True}
+    assert _unwrap_write({"fled": True}) == {"fled": True}
+
+
+def test_max_inflight_requests_caps_concurrent_requests():
+    import asyncio
+    import time
+
+    from mcagent.player_client import McagentBodyClient
+
+    client = McagentBodyClient("http://127.0.0.1:8765", timeout_seconds=1.0, max_inflight=2)
+    state = {"cur": 0, "max": 0}
+
+    def fake_sync(method, path, payload, timeout, *, raise_on_error=True):
+        state["cur"] += 1
+        state["max"] = max(state["max"], state["cur"])
+        time.sleep(0.05)
+        state["cur"] -= 1
+        return {"ok": True, "state": {}}
+
+    client._request_sync = fake_sync
+
+    async def run():
+        await asyncio.gather(*[client.status() for _ in range(6)])
+
+    asyncio.run(run())
+    assert state["max"] <= 2
+    assert state["max"] >= 1

@@ -48,6 +48,13 @@ class PlayerClientUnavailable(PlayerClientError):
     """Backend is unreachable (connection refused / reset)."""
 
 
+def _unwrap_write(response: Any) -> Any:
+    """L1 写路由统一回执 {ok, reason, state}：取出 state 保持旧字段形状。"""
+    if isinstance(response, dict) and response.get("ok") is True and isinstance(response.get("state"), dict):
+        return response["state"]
+    return response
+
+
 def normalize_base_url(base_url: str) -> str:
     """Validate and normalize the backend URL; only loopback http:// is allowed."""
 
@@ -80,12 +87,24 @@ class _LoopbackClient:
     path or command from callers.
     """
 
-    def __init__(self, base_url: str, timeout_seconds: float = 5.0):
+    def __init__(self, base_url: str, timeout_seconds: float = 5.0, max_inflight: int | None = None):
         self.base_url = normalize_base_url(base_url)
         parts = urlsplit(self.base_url)
         self._host = parts.hostname or "127.0.0.1"
         self._port = int(parts.port or 0)
         self.timeout_seconds = float(timeout_seconds)
+        self._max_inflight = int(max_inflight) if isinstance(max_inflight, int) and max_inflight > 0 else None
+        self._inflight_sem: asyncio.Semaphore | None = None
+        self._inflight_loop: asyncio.AbstractEventLoop | None = None
+
+    def _inflight_semaphore(self) -> asyncio.Semaphore | None:
+        if self._max_inflight is None:
+            return None
+        loop = asyncio.get_running_loop()
+        if self._inflight_sem is None or self._inflight_loop is not loop:
+            self._inflight_sem = asyncio.Semaphore(self._max_inflight)
+            self._inflight_loop = loop
+        return self._inflight_sem
 
     # ------------------------------------------------------------------ transport
     def _request_sync(
@@ -136,7 +155,9 @@ class _LoopbackClient:
                 active = parsed["active"]
                 task_name = str(active.get("task") or "未知任务")
                 run_id = active.get("run_id")
-                if parsed.get("reason") == "self_defense_paused":
+                if parsed.get("reason") == "write_in_progress":
+                    message = f"角色正在做单步动作 {task_name}，等它结束或叫停后再试"
+                elif parsed.get("reason") == "self_defense_paused":
                     message = f"身体正被自保反射占用（任务 {task_name} 暂停中），稍后或自保结束后再试"
                 else:
                     suffix = f"（run_id={run_id}）" if run_id else ""
@@ -156,9 +177,15 @@ class _LoopbackClient:
         raise_on_error: bool = True,
     ) -> dict[str, Any]:
         limit = float(self.timeout_seconds if timeout is None else timeout)
-        return await asyncio.to_thread(
-            self._request_sync, method, path, payload, limit, raise_on_error=raise_on_error
-        )
+        sem = self._inflight_semaphore()
+        if sem is None:
+            return await asyncio.to_thread(
+                self._request_sync, method, path, payload, limit, raise_on_error=raise_on_error
+            )
+        async with sem:
+            return await asyncio.to_thread(
+                self._request_sync, method, path, payload, limit, raise_on_error=raise_on_error
+            )
 
     async def health(self) -> dict[str, Any]:
         return await self._request("GET", "/health")
@@ -239,10 +266,10 @@ class McagentBodyClient(_LoopbackClient):
         http_timeout = float(timeout) if timeout is not None else max(
             self.timeout_seconds, int(timeout_ms) / 1000.0 + 5.0
         )
-        return await self._request("POST", "/move", payload, timeout=http_timeout)
+        return _unwrap_write(await self._request("POST", "/move", payload, timeout=http_timeout))
 
     async def turn(self, x: float, y: float, z: float) -> dict[str, Any]:
-        return await self._request("POST", "/turn", {"x": float(x), "y": float(y), "z": float(z)})
+        return _unwrap_write(await self._request("POST", "/turn", {"x": float(x), "y": float(y), "z": float(z)}))
 
     async def walk_through_door(
         self,
@@ -268,7 +295,7 @@ class McagentBodyClient(_LoopbackClient):
         http_timeout = float(timeout) if timeout is not None else max(
             self.timeout_seconds, int(timeout_ms) / 1000.0 + 5.0
         )
-        return await self._request("POST", "/walk_through_door", payload, timeout=http_timeout)
+        return _unwrap_write(await self._request("POST", "/walk_through_door", payload, timeout=http_timeout))
 
     async def swim(
         self,
@@ -294,13 +321,13 @@ class McagentBodyClient(_LoopbackClient):
         http_timeout = float(timeout) if timeout is not None else max(
             self.timeout_seconds, int(timeout_ms) / 1000.0 + 5.0
         )
-        return await self._request("POST", "/swim", payload, timeout=http_timeout)
+        return _unwrap_write(await self._request("POST", "/swim", payload, timeout=http_timeout))
 
     async def shield(self, hold_ms: int = 1200, offhand: bool = False) -> dict[str, Any]:
         payload: dict[str, Any] = {"hold_ms": int(hold_ms)}
         if offhand:
             payload["offhand"] = True
-        return await self._request("POST", "/shield", payload, timeout=max(self.timeout_seconds, int(hold_ms) / 1000.0 + 5.0))
+        return _unwrap_write(await self._request("POST", "/shield", payload, timeout=max(self.timeout_seconds, int(hold_ms) / 1000.0 + 5.0)))
 
     async def stop(self, request_id: str | None = None) -> dict[str, Any]:
         payload: dict[str, Any] = {}
@@ -324,22 +351,22 @@ class McagentBodyClient(_LoopbackClient):
         return await self._request("GET", "/inventory")
 
     async def sort_inventory(self) -> dict[str, Any]:
-        return await self._request("POST", "/sort", {})
+        return _unwrap_write(await self._request("POST", "/sort", {}))
 
     async def equip(self, item: str, destination: str = "hand") -> dict[str, Any]:
-        return await self._request("POST", "/equip", {"item": str(item), "destination": str(destination)})
+        return _unwrap_write(await self._request("POST", "/equip", {"item": str(item), "destination": str(destination)}))
 
     async def toss(self, item: str, count: int) -> dict[str, Any]:
-        return await self._request("POST", "/toss", {"item": str(item), "count": int(count)})
+        return _unwrap_write(await self._request("POST", "/toss", {"item": str(item), "count": int(count)}))
 
     async def eat(self, item: str | None = None) -> dict[str, Any]:
         payload: dict[str, Any] = {}
         if item:
             payload["item"] = str(item)
-        return await self._request("POST", "/eat", payload)
+        return _unwrap_write(await self._request("POST", "/eat", payload))
 
     async def interact(self, x: float, y: float, z: float) -> dict[str, Any]:
-        return await self._request("POST", "/interact", {"x": float(x), "y": float(y), "z": float(z)})
+        return _unwrap_write(await self._request("POST", "/interact", {"x": float(x), "y": float(y), "z": float(z)}))
 
     async def follow(
         self,
@@ -358,14 +385,14 @@ class McagentBodyClient(_LoopbackClient):
         }
         if request_id:
             payload["request_id"] = str(request_id)
-        return await self._request("POST", "/follow", payload)
+        return _unwrap_write(await self._request("POST", "/follow", payload))
 
     async def flee(self, *, timeout_ms: int = 5000, request_id: str | None = None) -> dict[str, Any]:
         payload: dict[str, Any] = {"timeout_ms": int(timeout_ms)}
         if request_id:
             payload["request_id"] = str(request_id)
         http_timeout = max(self.timeout_seconds, int(timeout_ms) / 1000.0 + 5.0)
-        return await self._request("POST", "/flee", payload, timeout=http_timeout)
+        return _unwrap_write(await self._request("POST", "/flee", payload, timeout=http_timeout))
 
     # ---------------------------------------------------------------- task routes (T3)
     # 任务由 sidecar TaskKernel 执行；Python 只提交已注册任务名与语义参数并查询/取消。
@@ -428,7 +455,7 @@ class McagentBodyClient(_LoopbackClient):
         )
 
 
-def create_player_client(config: Any) -> _LoopbackClient:
+def create_player_client(config: Any, *, max_inflight: int | None = None) -> _LoopbackClient:
     """Build the configured backend client from ``PlayerClientConfig``.
 
     ``config.backend`` selects ``mcagent-body`` (primary) or ``mcc``
@@ -439,9 +466,9 @@ def create_player_client(config: Any) -> _LoopbackClient:
     base_url = str(getattr(config, "base_url", "") or "")
     timeout_seconds = float(getattr(config, "timeout_seconds", 5.0))
     if backend == BACKEND_BODY:
-        return McagentBodyClient(base_url, timeout_seconds=timeout_seconds)
+        return McagentBodyClient(base_url, timeout_seconds=timeout_seconds, max_inflight=max_inflight)
     if backend == BACKEND_MCC:
-        return MccBridgeClient(base_url, timeout_seconds=timeout_seconds)
+        return MccBridgeClient(base_url, timeout_seconds=timeout_seconds, max_inflight=max_inflight)
     raise ValueError(f"未知的 player_client.backend：{backend}（只支持 mcagent-body 或 mcc）")
 
 
