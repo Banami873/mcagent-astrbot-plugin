@@ -473,7 +473,7 @@ def test_focus_event_turn_injects_block_quiets_side_messages_and_saves_note(tmp_
     event = FocusEvent(autonomy_turn="t-1")
     req = SimpleNamespace(
         system_prompt="BASE",
-        func_tool=FakeToolSet2(["mc_character", "mc_tell_user", "mc_do"]),
+        func_tool=FakeToolSet2(["mc_character", "mc_do", "mc_status", "mc_observe", "mc_tell_user"]),
         extra_user_content_parts=[],
     )
     run(main.MCAgentPlugin.on_llm_request(plugin, event, req))
@@ -483,7 +483,10 @@ def test_focus_event_turn_injects_block_quiets_side_messages_and_saves_note(tmp_
     assert "总目标：盖房子" in text and "这一轮是游戏事件触发的" in text
     assert "文字回复不会发给用户" in text and "只作为你自己的笔记" in text
     assert "退出专注" in text
+    assert "woodcut.gather" in text and "白名单" in text
     assert "mc_character" not in req.func_tool.names
+    assert "mc_do" not in req.func_tool.names
+    assert "mc_status" in req.func_tool.names and "mc_observe" in req.func_tool.names
     assert "mc_tell_user" in req.func_tool.names
 
     class Msg:
@@ -619,3 +622,42 @@ def test_focus_failure_pause_notifies_model_via_wake(tmp_path, monkeypatch):
     assert len(plugin.skills.said) == 1
     assert len(wakes) == 1 and "专注模式暂停了" in wakes[0]
     state.close()
+
+
+def test_plain_turn_drops_silent_placeholder_reply(tmp_path, monkeypatch):
+    main = _load_plugin_main()
+    plugin, seen, state, clock = make_focus_plugin(main, tmp_path, monkeypatch)
+
+    event = FocusEvent(adapter_id="mcagent_mc")
+    event.result = FakeResult("  [SILENT] ")
+    run(main.MCAgentPlugin.on_autonomy_result(plugin, event))
+    assert event.cleared is True, "普通回合的 [SILENT] 占位不能原样发出去"
+    assert any(r.get("kind") == "mc_chat.silent_dropped" for r in plugin.audit.records)
+
+    event2 = FocusEvent(adapter_id="mcagent_mc")
+    event2.result = FakeResult("收到，我在这儿")
+    run(main.MCAgentPlugin.on_autonomy_result(plugin, event2))
+    assert event2.cleared is False
+    state.close()
+
+
+def test_focus_block_lists_allowed_tasks_and_readonly_tools():
+    from mcagent.focus import build_focus_block
+
+    focus = {"objective": "盖房子", "fails": 0}
+    block = build_focus_block(
+        focus,
+        wake_turn=True,
+        failure_limit=2,
+        allowed_tasks=["woodcut.gather", "move.to"],
+        autonomy_turn=True,
+    )
+    assert "woodcut.gather、move.to" in block
+    assert "白名单外的会被拒绝" in block
+    assert "只开放只读观察工具 mc_status、mc_observe" in block
+    event_turn = build_focus_block(focus, wake_turn=True, allowed_tasks=["woodcut.gather"])
+    assert "也可以直接调用角色工具" in event_turn
+    empty = build_focus_block(focus, wake_turn=True, allowed_tasks=[])
+    assert "自主白名单为空" in empty
+    user = build_focus_block(focus, wake_turn=False)
+    assert "用户发来的消息" in user and "白名单" not in user

@@ -25,7 +25,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 from .config import AutonomyConfig
 
@@ -97,6 +97,8 @@ def build_focus_block(
     *,
     wake_turn: bool,
     failure_limit: int = 0,
+    allowed_tasks: Iterable[str] = (),
+    autonomy_turn: bool = False,
 ) -> str:
     """本轮临时注入的专注块（不写入会话历史，语义对齐 Cogito ``_focus_block``）。"""
 
@@ -105,9 +107,22 @@ def build_focus_block(
     if wake_turn:
         lines.append(
             "这一轮是游戏事件触发的。你这一轮的文字回复不会发给用户，只作为你自己的笔记留在记录里："
-            "简短写下现在的情况、下一步打算和理由，然后下达下一个具体目标（TASK / GO，或角色工具）。"
+            "简短写下现在的情况、下一步打算和理由，然后下一行写决定：TASK 任务名 {参数}、GO 地点名、SAY 内容或 SILENT。"
             "有重要进展、遇到危险、或者需要用户决定的事，用 mc_tell_user 告诉用户；不用每一步都说。"
         )
+        if autonomy_turn:
+            lines.append(
+                "这一轮只开放只读观察工具 mc_status、mc_observe 与 mc_tell_user、mc_focus_end，其余动作写成决定行。"
+            )
+        else:
+            lines.append("这一轮也可以直接调用角色工具（如 mc_status、mc_observe 观察周围）。")
+        allowed = [str(name).strip() for name in allowed_tasks if str(name).strip()]
+        if allowed:
+            lines.append(
+                "TASK 只能选自主白名单里的任务：" + "、".join(allowed) + "；白名单外的会被拒绝并计入失败。"
+            )
+        else:
+            lines.append("当前自主白名单为空：这一轮不要写 TASK，只能 GO、SAY 或 SILENT。")
     else:
         lines.append("这一轮是用户发来的消息：照常回复用户。专注模式不受影响，回复完接着玩。")
     try:

@@ -66,6 +66,7 @@ from .mcagent.autonomy import (
     ACTION_SILENT,
     ACTION_TASK,
     AUTONOMOUS_PRIORITY,
+    SILENT_TOKEN,
     TRIGGER_IDLE,
     TRIGGER_TASK_FINISHED,
     AutonomyRunner,
@@ -1011,6 +1012,8 @@ _CHARACTER_TOOL_NAMES = ("mc_character", "mc_place", *_META_TOOL_NAMES)
 # 角色控制未启用时只保留只读查询；角色离线或链路未连接时只保留状态/唤醒类工具。
 _READONLY_TOOL_NAMES = ("mc_status",)
 _STATUS_WAKE_TOOL_NAMES = ("mc_status", "mc_character")
+# 自主专注的唤醒回合只留判断处境需要的只读观察工具，动作走决定行。
+_FOCUS_OBSERVE_TOOL_NAMES = ("mc_status", "mc_observe")
 
 
 def _parse_tool_args(raw: Any, label: str = "args") -> tuple[dict[str, Any], str]:
@@ -1174,6 +1177,11 @@ def _append_temp_block(req: Any, text: str) -> None:
             except Exception:  # noqa: BLE001
                 pass
     req.system_prompt = (getattr(req, "system_prompt", "") or "") + "\n\n" + body
+
+
+def _is_silent_placeholder(text: Any) -> bool:
+    body = str(text or "").strip().strip("`").strip().strip("'\"").strip()
+    return body.upper() == SILENT_TOKEN
 
 
 def _result_plain_text(result: Any) -> str:
@@ -1747,6 +1755,22 @@ class MCAgentPlugin(Star):
                 return
         if autonomy_turn:
             event.clear_result()
+            return
+        # 模型在普通回合也可能只回一个 [SILENT] 占位；这是协议记号，不能当正文发出去。
+        result = None
+        getter = getattr(event, "get_result", None)
+        if callable(getter):
+            try:
+                result = getter()
+            except Exception:  # noqa: BLE001
+                result = None
+        if _is_silent_placeholder(_result_plain_text(result)):
+            event.clear_result()
+            try:
+                platform_id = event.get_platform_id()
+            except Exception:  # noqa: BLE001
+                platform_id = ""
+            self._autonomy_audit({"kind": "mc_chat.silent_dropped", "platform": str(platform_id or "")})
 
     @filter.on_decorating_result(priority=-1000000)
     async def on_turn_decorated(self, event: AstrMessageEvent) -> None:
@@ -3498,17 +3522,25 @@ class MCAgentPlugin(Star):
                         getattr(getattr(self.cfg, "autonomy", None), "focus_failure_limit", 0) or 0
                     )
                     block = build_focus_block(
-                        focus, wake_turn=focus_kind == "wake", failure_limit=limit
+                        focus,
+                        wake_turn=focus_kind == "wake",
+                        failure_limit=limit,
+                        allowed_tasks=(
+                            getattr(getattr(self.cfg, "autonomy", None), "allowed_tasks", ()) or ()
+                        ),
+                        autonomy_turn=bool(autonomy_turn),
                     )
                     _append_temp_block(req, block)
             func_tool = getattr(req, "func_tool", None)
             if func_tool is not None:
                 focus_turn = focus_kind == "wake"
                 if autonomy_turn or not self.cfg.features.tools:
+                    keep = set()
+                    if autonomy_turn and focus_turn and self.cfg.features.tools:
+                        keep = {_TELL_TOOL_NAME, _FOCUS_END_TOOL_NAME, *_FOCUS_OBSERVE_TOOL_NAMES}
                     for name in _ALL_TOOL_NAMES:
-                        if autonomy_turn and focus_turn and name in (_TELL_TOOL_NAME, _FOCUS_END_TOOL_NAME):
-                            continue
-                        func_tool.remove_tool(name)
+                        if name not in keep:
+                            func_tool.remove_tool(name)
                 else:
                     keep = set(_ALL_TOOL_NAMES)
                     if self.skills is None:
