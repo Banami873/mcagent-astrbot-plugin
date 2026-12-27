@@ -24,6 +24,8 @@ TASK_LABELS = {
 
 STATUS_LABELS = {
     "pending": "等待中",
+    "queued": "排队中",
+    "active": "进行中",
     "running": "进行中",
     "paused": "已暂停",
     "completed": "已完成",
@@ -31,6 +33,7 @@ STATUS_LABELS = {
     "stopped": "已叫停",
     "rejected": "被拒绝",
     "missing_skill": "缺少能力",
+    "skipped": "已跳过",
     "unknown_result": "结果未知",
     "blocked": "条件不满足",
     "suspended": "被抢占暂停",

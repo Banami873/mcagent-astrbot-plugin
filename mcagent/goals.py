@@ -1021,7 +1021,7 @@ class GoalManager:
             if run_status == "suspended":
                 # 被更高优先级任务抢占：步骤继续等待，不判失败。
                 return GoalResult(True, False, self._copy(goal), "")
-            detail = reason_raw or run_status or "blocked"
+            detail = str(task.get("notify_detail") or reason_raw or run_status or "blocked")
             step["status"] = "blocked"
             step["reason"] = detail
             goal["status"] = "paused"

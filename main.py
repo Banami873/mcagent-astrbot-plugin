@@ -117,6 +117,7 @@ from .mcagent.notifications import (
 )
 from .mcagent.rules import CommandPolicy
 from .mcagent.skills import CharacterSkills
+from .mcagent.goals import GoalManager
 from .mcagent.tasks import TaskManager
 from .mcagent.small_ai import CallableSmallAI, UnavailableSmallAI
 
@@ -864,6 +865,7 @@ class MCAgentPlugin(Star):
         self.conversation: ConversationService | None = None
         self.player_client = None
         self.tasks: TaskManager | None = None
+        self.goals: GoalManager | None = None
         self.skills: CharacterSkills | None = None
         self.task_notifier: TaskNotifier | None = None
         self.budget: BudgetManager | None = None
@@ -944,13 +946,18 @@ class MCAgentPlugin(Star):
             cfg.features.approval = False
         if self.state is not None:
             self.tasks = TaskManager(self.state, stop_hook=self._stop_character)
+        try:
+            self.goals = GoalManager(data_dir / "goals.json", audit=self.audit)
+        except Exception as exc:  # noqa: BLE001
+            logger.error(f"[mcagent] 目标记录初始化失败（目标功能关闭）：{exc}")
+            self.goals = None
         if cfg.features.embodiment and self.tasks is None:
             logger.error("[mcagent] 角色控制已开启但本地状态库不可用，角色控制关闭（fail-closed）")
             cfg.features.embodiment = False
         if cfg.features.embodiment:
             self.player_client = create_player_client(cfg.player_client)
             self.skills = CharacterSkills(
-                self.player_client, self.tasks, config=cfg, audit=self.audit
+                self.player_client, self.tasks, config=cfg, audit=self.audit, goals=self.goals
             )
         if self.state is not None:
             self.budget = BudgetManager(
@@ -1522,6 +1529,7 @@ class MCAgentPlugin(Star):
         inputs.snapshot = await collect_snapshot(
             skills=self.skills,
             tasks=self.tasks,
+            goals=getattr(self, "goals", None),
             activity=activity_text,
             status=status,
             status_loaded=True,
@@ -2663,6 +2671,7 @@ class MCAgentPlugin(Star):
                     snapshot = await collect_snapshot(
                         skills=self.skills if tools_on else None,
                         tasks=getattr(self, "tasks", None) if tools_on else None,
+                        goals=getattr(self, "goals", None) if tools_on else None,
                         activity=activity_text,
                     )
             note = build_llm_context(
