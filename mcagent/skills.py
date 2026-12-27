@@ -21,8 +21,9 @@ import time
 import uuid
 from typing import Any, Callable, Awaitable
 
+from .labels import status_label, task_label, tool_label
 from .link.server import LinkRemoteError, LinkTimeout
-from .notifications import blocked_summary
+from .notifications import blocked_summary, translate_reason
 from .places import format_places_for_llm, merge_places, place_line
 from .player_client import (
     PlayerClientError,
@@ -74,6 +75,40 @@ STATE_LABELS = {
 
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
 _COORD_SPLIT_RE = re.compile(r"[,\s]+")
+
+_INTERNAL_NOTE = "（内部提示：对玩家请用自然的话说，不要原样念参数名、任务名或错误码。）"
+_SETTLED_STATUSES = ("completed", "failed", "stopped", "rejected", "missing_skill")
+
+
+def _plain_error(text: Any) -> str:
+    message = str(text or "").strip()
+    if message.startswith("拒绝："):
+        message = message[3:].strip()
+    if not message:
+        return "没做成"
+    if message.startswith("没做成"):
+        return message
+    return f"没做成：{message}"
+
+
+def _progress_text(progress: Any) -> str:
+    if not isinstance(progress, dict):
+        return ""
+    parts: list[str] = []
+    mined = progress.get("mined")
+    target = progress.get("target")
+    if isinstance(mined, int) and not isinstance(mined, bool) and isinstance(target, int) and not isinstance(target, bool):
+        parts.append(f"挖了 {mined}/{target} 块")
+    cut = progress.get("cut")
+    filled = progress.get("filled")
+    if isinstance(cut, int) and not isinstance(cut, bool):
+        piece = f"挖了 {cut} 格"
+        if isinstance(filled, int) and not isinstance(filled, bool):
+            piece += f"、填了 {filled} 格"
+        parts.append(piece)
+    elif isinstance(filled, int) and not isinstance(filled, bool):
+        parts.append(f"填了 {filled} 格")
+    return "，".join(parts)
 
 
 def _coord_number(value: Any) -> float | None:
@@ -482,6 +517,9 @@ class CharacterSkills:
         self.audit = audit
         self._sleep = sleep or asyncio.sleep
         self._monotonic = monotonic or time.monotonic
+        # 提交任务后等待结果的上限（秒）：做完/停下就当场返回，没做完先返回当前进度。
+        self.task_wait_seconds = 20.0
+        self.task_wait_poll_interval = 0.25
         # 插件 <-> 模组链路（可选）：用于 place.list / place.set / place.remove。
         # 未注入或未连接时地点管理只读静态配置，并明确告知动态地点不可见。
         self.link = link
@@ -507,8 +545,8 @@ class CharacterSkills:
 
         marked = self.tasks.mark_unknown(task_id, reason)
         if not marked.ok:
-            return f"任务 {task_id} 状态未能标记为结果未知：{marked.message}"
-        return f"任务 {task_id} 结果未知（{reason}）。不重发动作，请用角色状态核对是否已到达 {target}。"
+            return f"没做成：结果没能记下来（{marked.message}）。"
+        return f"结果不确定（{reason}）。没有重发，我先核对一下有没有到达 {target}。"
 
     async def _verify_unknown(
         self, task_id: str, target: tuple[float, float, float], range_radius: int
@@ -516,14 +554,14 @@ class CharacterSkills:
         status = await self._read_status()
         pos = self_position(status) if status else None
         if pos is None:
-            return f"任务 {task_id} 结果未知，且暂时读不到角色位置；不能确认是否完成，不重发。"
+            return "结果不确定，而且暂时读不到自己的位置；不能确认是否完成，没有重发。"
         reached = distance(pos, target) <= float(range_radius) + 1.0
         resolved = self.tasks.resolve_unknown(task_id, verified="already_done" if reached else "not_done")
         if not resolved.ok:
-            return f"任务 {task_id} 结果未知，核对结果落库失败：{resolved.message}"
+            return f"结果不确定，核对结果也没记下来（{resolved.message}）。"
         if reached:
-            return f"已核对：角色已到达目标附近，任务 {task_id} 完成。"
-        return f"已核对：角色尚未到达目标，任务 {task_id} 已暂停等待复核（不自动重发）。"
+            return "我核对过了：已经到目标附近了。"
+        return "我核对过了：还没到目标，先停在这里等确认（不会自动重发）。"
 
     # ------------------------------------------------------------------ skills
     async def status(self) -> str:
@@ -544,6 +582,97 @@ class CharacterSkills:
         except (asyncio.TimeoutError, TimeoutError):
             return None
         return status if isinstance(status, dict) else None
+
+    async def body_state_text(self) -> str:
+        """当前角色状态摘要（每轮注入给模型；不含任务号、内部任务名和英文枚举）。"""
+
+        try:
+            status = await self.probe_status(timeout=0.8)
+        except Exception:  # noqa: BLE001
+            return ""
+        if not isinstance(status, dict):
+            return ""
+        state = connection_state(status)
+        if state != "connected":
+            return f"- 你的角色现在：{STATE_LABELS.get(state, state)}。"
+        me = status.get("self") if isinstance(status.get("self"), dict) else {}
+        bits: list[str] = []
+        pos = self_position(status)
+        if pos:
+            bits.append(f"位置 ({pos[0]:.1f}, {pos[1]:.1f}, {pos[2]:.1f})")
+        stats: list[str] = []
+        if me.get("health") is not None:
+            stats.append(f"生命 {me.get('health')}")
+        if me.get("food") is not None:
+            stats.append(f"饥饿 {me.get('food')}")
+        if stats:
+            bits.append("，".join(stats))
+        if status.get("dead") is True:
+            bits.append("已经死亡、还没复活")
+        else:
+            held = me.get("held") if isinstance(me.get("held"), dict) else None
+            if held and held.get("name"):
+                bits.append(f"主手拿着 {held.get('name')}")
+            else:
+                bits.append("空手")
+        lines = ["- 你的角色现在：" + "；".join(bits) + "。"]
+        task_line = await self._active_task_line()
+        if task_line:
+            lines.append(task_line)
+        return "\n".join(lines)
+
+    async def _active_task_line(self) -> str:
+        try:
+            task = self.tasks.active_task("user") or self.tasks.active_task("autonomous")
+        except Exception:  # noqa: BLE001
+            task = None
+        if task is None:
+            try:
+                rows = self.tasks.list_tasks()
+            except Exception:  # noqa: BLE001
+                rows = []
+            latest = rows[-1] if rows else None
+            if latest is not None and latest.get("status") == "paused":
+                updated = latest.get("updated_at")
+                if not isinstance(updated, (int, float)) or time.time() - float(updated) <= 1800:
+                    label = task_label(latest.get("task_name") or latest.get("goal"))
+                    detail = blocked_summary(None, latest.get("reason") or "blocked")
+                    return f"- 上一件事：{label}（停下了：{detail}）。"
+            return "- 你现在没在做事。"
+        label = task_label(task.get("task_name") or task.get("goal"))
+        status = str(task.get("status") or "")
+        run_id = str(task.get("run_id") or "")
+        run: dict[str, Any] | None = None
+        client = self._task_client()
+        if run_id and client is not None:
+            try:
+                data = await asyncio.wait_for(client.task_status(), timeout=0.8)
+                runs = data.get("runs") if isinstance(data, dict) else None
+                if isinstance(runs, list):
+                    run = next((r for r in runs if isinstance(r, dict) and r.get("run_id") == run_id), None)
+            except Exception:  # noqa: BLE001
+                run = None
+        run_state = str(run.get("state") or "") if isinstance(run, dict) else ""
+        if run_state == "finished" and isinstance(run, dict):
+            result = str(run.get("result_status") or "")
+            reason = str(run.get("result_reason") or run.get("cancelled") or task.get("reason") or "")
+            if result == "blocked":
+                detail = blocked_summary(run.get("result_data"), reason or "blocked")
+                return f"- 你正在做的事：{label}（停下了：{detail}）。"
+            if result == "succeeded":
+                return f"- 你正在做的事：{label}（刚做完）。"
+            return f"- 你正在做的事：{label}（{status_label(result)}：{translate_reason(reason)}）。"
+        if run_state == "suspended" or str(task.get("run_status") or "") == "suspended":
+            return f"- 你正在做的事：{label}（被更高优先级的动作打断，稍后会自动接着做）。"
+        if status == "paused":
+            detail = blocked_summary(
+                run.get("result_data") if isinstance(run, dict) else None,
+                task.get("reason") or "blocked",
+            )
+            return f"- 你正在做的事：{label}（停下了：{detail}）。"
+        progress = _progress_text(run.get("progress")) if isinstance(run, dict) else ""
+        tail = f"，目前{progress}" if progress else ""
+        return f"- 你正在做的事：{label}（{status_label(status)}）{tail}。"
 
     async def go_offline(self, reason: Any = "", *, requester: str = "") -> str:
         """主动下线休息：手动退出且不自动重连；有未完成任务或移动中时拒绝。"""
@@ -1705,22 +1834,22 @@ class CharacterSkills:
     ) -> str:
         client = self._task_client()
         if client is None:
-            return "当前执行后端不支持任务（需要 mcagent-body）"
+            return "没做成：现在没有能动的身体后端。"
         origin = str(source or "user").strip().lower()
         if origin not in ("user", "autonomous"):
-            return "拒绝：任务来源无效"
+            return "没做成：任务来源不对。"
         name = str(task or "").strip()
         if not name or len(name) > 64 or not TASK_NAME_RE.match(name):
-            return "拒绝：任务名无效（需为已注册任务名，如 woodcut.gather）"
+            return f"没做成：这个任务名我不认识。{_INTERNAL_NOTE}"
         payload = {} if params is None else params
         if not isinstance(payload, dict):
-            return "拒绝：params 必须是 JSON 对象"
+            return f"没做成：参数格式不对。{_INTERNAL_NOTE}"
         try:
             canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
         except (TypeError, ValueError):
-            return "拒绝：params 不能序列化为 JSON"
+            return f"没做成：参数没法处理。{_INTERNAL_NOTE}"
         if len(canonical) > 2000:
-            return "拒绝：params 过大"
+            return "没做成：参数太多了。"
         anchor = payload.get("anchor")
         anchor_is_relative = isinstance(anchor, str) and anchor.strip() in ("", "center", "corner")
         need_places = "place" in payload or ("anchor" in payload and not anchor_is_relative)
@@ -1730,23 +1859,23 @@ class CharacterSkills:
         exec_payload = dict(payload)
         scope, scope_error = self._resolve_task_scope(exec_payload, place_list=place_list, task=name)
         if scope_error:
-            return scope_error
+            return f"{_plain_error(scope_error)}{_INTERNAL_NOTE}"
         tid = str(task_id or f"char-task-{uuid.uuid4().hex[:8]}").strip()
         if not tid or len(tid) > 128:
-            return "拒绝：task_id 无效"
+            return "没做成：任务编号不对。"
         goal = f"task:{name}" + (f" {canonical}" if canonical != "{}" else "")
         existing = self.tasks.get(tid)
         if existing is not None:
             if existing["goal"] != goal:
-                return "拒绝：同号不同目标"
+                return "没做成：这个编号已经用在别的事情上了。"
             if existing["status"] != "pending":
-                return f"任务 {tid} 已存在（状态 {existing['status']}），不重复提交"
+                return f"没做成：这件事已经在做了（{status_label(existing['status'])}）。"
         else:
             status = await self._read_status()
             if status is None or connection_state(status) != "connected":
-                return "角色当前不在线，未创建任务"
+                return "我现在不在线，做不了。"
             if status.get("dead") is True:
-                return "角色已死亡、尚未复活完成；复活并核对位置与背包前不接受新任务"
+                return "我现在死了、还没复活，做不了。"
             submitted = self.tasks.submit(
                 task_id=tid,
                 source=origin,
@@ -1758,15 +1887,15 @@ class CharacterSkills:
                 origin_ref=origin_ref,
             )
             if not submitted.ok:
-                return f"拒绝：{submitted.message}"
+                return _plain_error(submitted.message)
         started = self.tasks.start(tid, skill_version=SKILL_VERSIONS["task"])
         if not started.ok:
-            return f"拒绝：{started.message}"
+            return _plain_error(started.message)
         self.tasks.mark_step(tid, "intent:task_run", intent_emitted=True)
         attached = self.tasks.attach_run(tid, run_id=tid, task_name=name, task_params=canonical)
         if not attached.ok:
             self.tasks.fail(tid, attached.message or "绑定运行失败")
-            return f"拒绝：{attached.message}"
+            return "没做成：没能开始这件事。"
         self._audit({
             "kind": "character.task.started",
             "task_id": tid,
@@ -1791,7 +1920,7 @@ class CharacterSkills:
         except PlayerClientError as exc:
             self.tasks.apply_run_result(tid, status="failed", reason=str(exc))
             self._audit({"kind": "character.task.failed", "task_id": tid, "reason": str(exc)})
-            return f"任务提交被拒绝：{exc}"
+            return f"没做成：提交被拒绝了。{_INTERNAL_NOTE}（{exc}）"
         if isinstance(result, dict) and result.get("ok") is True:
             run_status = str(result.get("status") or "running")
             self.tasks.set_run_status(tid, run_status)
@@ -1805,16 +1934,99 @@ class CharacterSkills:
             })
             if payload.get("dry_run") is True:
                 # 勘察类任务（dry_run）只读且通常瞬间结束：短暂等结果，把备货报价直接返回给 LLM。
-                if await self._wait_run_finished(client, tid):
-                    return await self.task_status(tid)
-                return f"已提交勘察任务 {name}（任务 {tid}）；用 mc_task(action=status) 查看备货报价"
-            return (
-                f"已提交任务 {name}（任务 {tid}，运行 {tid}）；用 task_status 查看进度与结果"
-                "（缺料或方案不适用会停下并给出备货报价），task_cancel 取消"
-            )
+                text, _run = await self._wait_task_outcome(client, tid, tid, wait_seconds=2.0)
+                if text:
+                    return text
+                return f"我正在勘察{task_label(name)}，马上就好。"
+            text, last_run = await self._wait_task_outcome(client, tid, tid)
+            if text:
+                return text
+            task = self.tasks.get(tid) or {
+                "task_id": tid, "task_name": name, "goal": goal, "status": "running",
+            }
+            return self._running_text(task, last_run)
         self.tasks.apply_run_result(tid, status="failed", reason="侧车未受理")
         self._audit({"kind": "character.task.failed", "task_id": tid, "reason": "not_accepted"})
-        return f"任务提交失败：侧车未受理 {name}"
+        return "没做成：后端没有受理这件事。"
+
+    async def _wait_task_outcome(
+        self, client: Any, task_id: str, run_id: str, *, wait_seconds: float | None = None
+    ) -> tuple[str | None, dict[str, Any] | None]:
+        """等任务结束/停下/被抢占，最多等 task_wait_seconds；返回（结果句或 None，最后一次运行状态）。"""
+
+        wait = float(self.task_wait_seconds if wait_seconds is None else wait_seconds)
+        if wait <= 0:
+            return None, None
+        deadline = self._monotonic() + wait
+        interval = max(0.05, float(self.task_wait_poll_interval or 0.25))
+        last_run: dict[str, Any] | None = None
+        while True:
+            try:
+                data = await client.task_status()
+            except (PlayerClientError, TimeoutError):
+                break
+            runs = data.get("runs") if isinstance(data, dict) else None
+            run = None
+            if isinstance(runs, list):
+                run = next((r for r in runs if isinstance(r, dict) and r.get("run_id") == run_id), None)
+            if run is None:
+                break
+            last_run = run
+            task = self.tasks.get(task_id)
+            if task is not None:
+                self._sync_run_state(task, run)
+                task = self.tasks.get(task_id) or task
+                if task["status"] in _SETTLED_STATUSES:
+                    return self._outcome_text(task, run), run
+                if task["status"] == "paused" and str(task.get("run_status") or "") in ("blocked", "suspended"):
+                    return self._outcome_text(task, run), run
+            if run.get("state") == "finished":
+                task = self.tasks.get(task_id)
+                if task is not None:
+                    return self._outcome_text(task, run), run
+            if self._monotonic() >= deadline:
+                break
+            await self._sleep(interval)
+        task = self.tasks.get(task_id)
+        if task is not None and (
+            task["status"] in _SETTLED_STATUSES
+            or (task["status"] == "paused" and str(task.get("run_status") or "") in ("blocked", "suspended"))
+        ):
+            return self._outcome_text(task, last_run), last_run
+        return None, last_run
+
+    def _outcome_text(self, task: dict[str, Any], run: dict[str, Any] | None = None) -> str:
+        label = task_label(task.get("task_name") or task.get("goal"))
+        status = str(task.get("status") or "")
+        reason = str(task.get("reason") or "")
+        result_data = run.get("result_data") if isinstance(run, dict) else None
+        result_reason = str(
+            (run.get("result_reason") if isinstance(run, dict) else "")
+            or (run.get("cancelled") if isinstance(run, dict) else "")
+            or reason
+        )
+        if status == "completed":
+            detail = format_task_result_data(result_data, result_reason)
+            return f"{label}做完了" + (f"\n{detail}" if detail else "")
+        if status == "paused":
+            if str(task.get("run_status") or "") == "suspended":
+                return f"{label}被打断了，稍后会自动接着做。"
+            detail = format_task_result_data(result_data, result_reason or "blocked")
+            if not detail:
+                detail = blocked_summary(result_data, result_reason or "blocked")
+            return f"{label}停下了：{detail}"
+        if status == "failed":
+            return f"{label}没做成：{translate_reason(reason or result_reason)}"
+        if status == "stopped":
+            return f"{label}被叫停了。"
+        return ""
+
+    def _running_text(self, task: dict[str, Any], run: dict[str, Any] | None = None) -> str:
+        label = task_label(task.get("task_name") or task.get("goal"))
+        progress = _progress_text(run.get("progress")) if isinstance(run, dict) else ""
+        if progress:
+            return f"我正在做{label}，目前{progress}。做完或卡住我会告诉你。"
+        return f"我开始做{label}了。做完或卡住我会告诉你。"
 
     async def _wait_run_finished(self, client: Any, run_id: str, timeout: float = 2.0, interval: float = 0.1) -> bool:
         """轮询后端运行状态，直到该运行结束或超时；用于 dry_run 勘察把报价即时带回。"""
@@ -1839,20 +2051,20 @@ class CharacterSkills:
         task = self.tasks.get(task_id)
         if task is not None and task["status"] == "running":
             self.tasks.mark_unknown(task_id, reason)
-        return f"任务 {task_id} 受理结果未知（{reason}）；不自动重发，请用 task_status 核对后端运行状态"
+        return f"受理结果未知（{reason}）；没有重发，我先核对一下后端状态。"
 
     async def task_status(self, task_id: str | None = None) -> str:
         if task_id:
             task = self.tasks.get(str(task_id).strip())
             if task is None:
-                return f"未找到任务 {task_id}"
+                return "没找到这件事的记录。"
         else:
             task = self.tasks.active_task("user") or self.tasks.active_task("autonomous")
             if task is None:
                 rows = self.tasks.list_tasks()
                 task = rows[-1] if rows else None
             if task is None:
-                return "当前没有任务记录"
+                return "现在没有正在做或最近做过的事。"
         tid = task["task_id"]
         notes: list[str] = []
         result_text = ""
@@ -1923,17 +2135,11 @@ class CharacterSkills:
                             notes.append("待处理缺料：" + "；".join(summaries[:3]) + tail)
                 except PlayerClientError as exc:
                     notes.append(f"后端状态查询失败：{exc}")
-        parts = [f"任务 {tid}：状态 {task['status']}"]
-        if task.get("task_name"):
-            parts.append(f"任务名 {task['task_name']}")
-        if run_id:
-            parts.append(f"运行 {run_id}")
-        if task.get("run_status"):
-            parts.append(f"后端 {task['run_status']}")
+        parts = [f"正在做的事：{task_label(task.get('task_name') or task.get('goal'))}（{status_label(task['status'])}）"]
         if task.get("reason"):
-            parts.append(f"原因 {task['reason']}")
+            parts.append(f"原因：{translate_reason(task.get('reason'))}")
         if task.get("last_verified_step"):
-            parts.append(f"步骤 {task['last_verified_step']}")
+            parts.append(f"步骤：{task['last_verified_step']}")
         text = "；".join(parts)
         if result_text:
             text += "\n" + result_text
@@ -2045,16 +2251,16 @@ class CharacterSkills:
             # 不指定任务号时默认叫停用户任务，没有用户任务才叫停自主任务。
             task = self.tasks.active_task("user") or self.tasks.active_task("autonomous")
         if task is None:
-            return "当前没有进行中的任务"
+            return "现在没有正在做的事。"
         if task["status"] not in ACTIVE_STATUSES:
-            return f"任务 {task['task_id']} 已是 {task['status']}，无需叫停"
+            return f"这件事已经结束了（{status_label(task['status'])}），不用再叫停。"
         result = self.tasks.stop(task["task_id"])
         self._audit({"kind": "character.stop", "task_id": task["task_id"], "ok": bool(result.ok)})
         if not result.ok:
-            return f"叫停失败：{result.message}"
+            return f"没叫停成功：{result.message}"
         if result.message:
-            return f"已标记任务 {task['task_id']} 停止，但{result.message}"
-        return f"已叫停任务 {task['task_id']}"
+            return f"已叫停，但{result.message}"
+        return "已叫停。"
 
     # ------------------------------------------------------------------ L2 actions（ADR 0002 M3：LLM 到执行层）
     def _l2_client(self) -> Any | None:
@@ -2231,16 +2437,16 @@ class CharacterSkills:
 
         name = str(action or "").strip()
         if not name or len(name) > 64 or not TASK_NAME_RE.match(name):
-            return "拒绝：动作名/任务名无效（先用 mc_actions 查看可用动作与任务）"
+            return f"没做成：这个动作/任务名我不认识。{_INTERNAL_NOTE}"
         payload = {} if params is None else params
         if not isinstance(payload, dict):
-            return "拒绝：params 必须是 JSON 对象"
+            return f"没做成：参数格式不对。{_INTERNAL_NOTE}"
         try:
             canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
         except (TypeError, ValueError):
-            return "拒绝：params 不能序列化为 JSON"
+            return f"没做成：参数没法处理。{_INTERNAL_NOTE}"
         if len(canonical) > 2000:
-            return "拒绝：params 过大"
+            return "没做成：参数太多了。"
         if "." in name:
             return await self._submit_registered_task(
                 name, payload, requester, origin_kind=origin_kind, origin_ref=origin_ref,
@@ -2248,11 +2454,11 @@ class CharacterSkills:
             )
         client = self._l2_client()
         if client is None:
-            return "当前执行后端不支持基本动作（需要 mcagent-body）"
+            return "没做成：现在没有能动的身体后端。"
         try:
             data = await client.l2_actions()
         except PlayerClientError as exc:
-            return f"基本动作目录不可用：{exc}"
+            return f"没做成：基本动作目录读不到。{_INTERNAL_NOTE}（{exc}）"
         actions = data.get("actions") if isinstance(data, dict) else None
         names = [
             str(item.get("name"))
@@ -2271,17 +2477,20 @@ class CharacterSkills:
                         source=source, priority=priority,
                     )
             available = "、".join(names) or "无"
-            return f"拒绝：未知基本动作 {name}（可用动作：{available}）；任务名带点，如 woodcut.gather"
+            return (
+                f"没做成：这个动作我不认识。{_INTERNAL_NOTE}"
+                f"（未知基本动作 {name}；可用动作：{available}；任务名带点，如 woodcut.gather）"
+            )
         if name == "observe":
             return await self.observe(payload.get("radius", 6), payload.get("block"))
         status = await self._read_status()
         if status is None or connection_state(status) != "connected":
-            return "角色当前不在线，未执行动作"
+            return "我现在不在线，做不了。"
         if status.get("dead") is True:
-            return "角色已死亡、尚未复活完成；复活并核对位置与背包前不接受新动作"
+            return "我现在死了、还没复活，做不了。"
         prepared, scope, timeout_ms, prep_err = await self._prepare_l2_call(name, payload, status)
         if prep_err:
-            return prep_err
+            return f"{_plain_error(prep_err)}{_INTERNAL_NOTE}"
         wait_ms = int(timeout_ms if timeout_ms is not None else _L2_DEFAULT_TIMEOUT_MS)
         wait_ms = max(1000, min(600000, wait_ms))
         verify: tuple[tuple[float, float, float], int] | None = None
@@ -2331,7 +2540,7 @@ class CharacterSkills:
         except PlayerClientError as exc:
             self.tasks.fail(tid, str(exc))
             self._audit({"kind": "character.l2.failed", "task_id": tid, "action": name, "reason": str(exc)[:120]})
-            return f"动作 {name} 被拒绝或执行失败：{exc}"
+            return f"没做成：这一步被后端拒绝了。{_INTERNAL_NOTE}（{exc}）"
         return await self._handle_l2_receipt(tid, name, receipt, verify)
 
     async def _submit_registered_task(
@@ -2353,7 +2562,10 @@ class CharacterSkills:
             return err
         if name not in (task_names or []):
             available = "、".join(task_names or []) or "无"
-            return f"拒绝：未注册或未启用的任务 {name}（当前可用任务：{available}）"
+            return (
+                f"没做成：这个任务现在做不了。{_INTERNAL_NOTE}"
+                f"（未注册或未启用的任务 {name}；可用任务：{available}）"
+            )
         return await self.submit_task(
             name, payload, requester=requester, origin_kind=origin_kind, origin_ref=origin_ref,
             source=source, priority=priority,
@@ -2404,13 +2616,10 @@ class CharacterSkills:
         marked = self.tasks.mark_unknown(task_id, reason[:160])
         self._audit({"kind": "character.l2.unknown", "task_id": task_id, "action": action, "reason": reason[:120]})
         if not marked.ok:
-            return f"动作 {action} 已被叫停或结束（任务 {task_id}）：{marked.message}"
+            return "这一步已经被叫停或结束了。"
         if verify is not None:
             return await self._verify_unknown(task_id, verify[0], verify[1])
-        return (
-            f"动作 {action} 结果未知（{reason}，任务 {task_id}）；不自动重发，"
-            "请先用 mc_observe 或 mc_task(action=status) 核对实际状态再决定"
-        )
+        return f"结果不确定（{reason}）。没有重发，先看看现在的实际情况再决定。"
 
     async def _handle_l2_receipt(
         self,
@@ -2421,7 +2630,7 @@ class CharacterSkills:
     ) -> str:
         if not isinstance(receipt, dict):
             self.tasks.fail(task_id, "invalid_receipt")
-            return f"动作 {action} 返回了无法识别的结果（任务 {task_id}）"
+            return "没做成：结果看不懂。"
         task = self.tasks.get(task_id)
         stopped = task is not None and task["status"] == "stopped"
         ok = receipt.get("ok") is True
@@ -2431,33 +2640,34 @@ class CharacterSkills:
         if ok:
             if stopped:
                 self._audit({"kind": "character.l2.stopped", "task_id": task_id, "action": action})
-                return f"动作 {action} 已被叫停（任务 {task_id}）"
+                return "这一步被叫停了。"
             self.tasks.complete(task_id, completed=1, remaining=0)
             self._audit({"kind": "character.l2.completed", "task_id": task_id, "action": action})
-            head = f"动作 {action} 成功：{summary}" if summary else f"动作 {action} 成功"
+            head = summary or "做完了"
             detail = self._compact_l2_data(data)
-            return f"{head}（任务 {task_id}）" + (f"\n{detail}" if detail else "")
+            return head + (f"\n{detail}" if detail else "")
         if stopped or (reason == "interrupted" and action not in _L2_MUTATING_ACTIONS):
             if not stopped:
                 self.tasks.fail(task_id, reason)
             self._audit({"kind": "character.l2.interrupted", "task_id": task_id, "action": action, "reason": reason})
-            return f"动作 {action} 被中断（{reason}，任务 {task_id}）" + (f"：{summary}" if summary else "")
+            return f"被打断了：{translate_reason(reason)}" + (f"（{summary}）" if summary else "")
         if reason in ("timeout", "interrupted") and action in _L2_MUTATING_ACTIONS:
             return await self._l2_unknown_result(task_id, action, reason)
         if action == "go_to" and reason == "timeout":
             return await self._l2_unknown_result(task_id, action, reason, verify)
         self.tasks.fail(task_id, reason)
         self._audit({"kind": "character.l2.failed", "task_id": task_id, "action": action, "reason": reason[:120]})
-        extra = ""
+        bits = []
         if isinstance(data, dict):
-            bits = []
+            if data.get("required"):
+                bits.append(f"需要{tool_label(data['required'])}")
             if data.get("detail"):
                 bits.append(str(data["detail"])[:200])
             if isinstance(data.get("extra"), dict):
                 bits.append(self._compact_l2_data(data["extra"], limit=200))
-            extra = "；".join(bit for bit in bits if bit)
-        tail = f"（{extra}）" if extra else ""
-        return f"动作 {action} 失败（原因 {reason}，任务 {task_id}）：{summary or action}{tail}"
+        extra = "；".join(bit for bit in bits if bit)
+        tail = f"（内部提示：{extra}）" if extra else ""
+        return f"没做成：{translate_reason(reason)}{tail}"
 
     @staticmethod
     def _compact_l2_data(data: Any, limit: int = 1200) -> str:
