@@ -14,6 +14,11 @@ Responsibilities:
     ``mcagent.approval_flow`` and the policy pipeline.
 
 Messages from adapters that are in neither list are ignored (fail-closed).
+
+专注模式回合处理（临时专注块、静默侧消息、回复只作笔记、空转唤醒、主动发言工具）
+语义改写自 astrbot_plugin_cogito（提交 12c227c24270b98f2918f9151843e3ac57bf75d0，
+Copyright (c) 2026 MagicFoxDemon，MIT 许可）：保留我方回合流程、目标计划、预算与审计，
+不引入 Link 协议、客户端模组、游戏实例绑定、SQLite 唤醒表与美元花费上限。
 """
 
 import asyncio
@@ -121,7 +126,7 @@ from .mcagent.notifications import (
 from .mcagent.rules import CommandPolicy
 from .mcagent.skills import CharacterSkills
 from .mcagent.goals import GoalManager
-from .mcagent.focus import FocusManager
+from .mcagent.focus import FocusManager, build_focus_block, limit_reminder
 from .mcagent.tasks import TaskManager
 from .mcagent.small_ai import CallableSmallAI, UnavailableSmallAI
 
@@ -131,6 +136,9 @@ TOOL_OUTPUT_LIMIT = 2000
 _OP_GROUP_SEND_TIMEOUT = 10.0
 AUTONOMY_SOURCE_PREFIX = "mcagent_autonomy:"
 AUTONOMY_TURN_TIMEOUT = 120.0
+# 专注回合并发的侧消息（工具调用状态、统计、思考）不发给用户（同 Cogito QUIET_TYPES）。
+FOCUS_QUIET_TYPES = frozenset({"tool_call", "tool_call_result", "agent_stats", "reasoning"})
+FOCUS_TELL_COOLDOWN_SECONDS = 30.0
 # 同一 MC 公屏会话的模型回合串行执行，避免 AstrBot 会话提交冲突。
 MC_TURN_WAIT_TIMEOUT = 180.0
 MC_TURN_STALE_SECONDS = 240.0
@@ -502,7 +510,7 @@ async def _publish_merged_wake(plugin: Any, batch: list[dict[str, Any]]) -> bool
                 _activity_of(plugin).add(text)
             _audit_wake(
                 plugin,
-                source="death",
+                source=source,
                 published=False,
                 merged=True,
                 reason=failure_reason,
@@ -668,6 +676,9 @@ _CHARACTER_ACTION_ALIASES = {
     "tasks": "task_catalog",
     "focus": "focus_status",
     "长期目标": "focus_status",
+    "focus_end": "focus_stop",
+    "退出专注": "focus_stop",
+    "结束专注": "focus_stop",
 }
 _PLACE_ACTION_ALIASES = {
     "查看": "list",
@@ -748,7 +759,17 @@ _TASK_ACTION_ALIASES = {
     "继续": "resume",
 }
 _META_TOOL_NAMES = ("mc_actions", "mc_do", "mc_observe", "mc_task")
-_ALL_TOOL_NAMES = ("mc_status", "mc_character", "mc_place", *_META_TOOL_NAMES, "mc_command_exec")
+_TELL_TOOL_NAME = "mc_tell_user"
+_FOCUS_END_TOOL_NAME = "mc_focus_end"
+_ALL_TOOL_NAMES = (
+    "mc_status",
+    "mc_character",
+    "mc_place",
+    *_META_TOOL_NAMES,
+    "mc_command_exec",
+    _TELL_TOOL_NAME,
+    _FOCUS_END_TOOL_NAME,
+)
 _CHARACTER_TOOL_NAMES = ("mc_character", "mc_place", *_META_TOOL_NAMES)
 
 
@@ -886,6 +907,66 @@ def _autonomy_result_state(text: Any) -> tuple[bool, bool, str]:
     return True, False, ""
 
 
+def _append_temp_block(req: Any, text: str) -> None:
+    """把临时块追加到本轮请求末尾（不写入会话历史，语义同 Cogito 的 mark_as_temp）。"""
+
+    body = str(text or "").strip()
+    if not body:
+        return
+    parts = getattr(req, "extra_user_content_parts", None)
+    if isinstance(parts, list):
+        part_cls = None
+        for module_name in ("astrbot.core.agent.message", "astrbot.api.agents"):
+            try:
+                module = __import__(module_name, fromlist=["TextPart"])
+                part_cls = getattr(module, "TextPart", None)
+                if part_cls is not None:
+                    break
+            except Exception:  # noqa: BLE001
+                continue
+        if part_cls is not None:
+            try:
+                part = part_cls(text=body)
+                if hasattr(part, "mark_as_temp"):
+                    part = part.mark_as_temp()
+                parts.append(part)
+                return
+            except Exception:  # noqa: BLE001
+                pass
+    req.system_prompt = (getattr(req, "system_prompt", "") or "") + "\n\n" + body
+
+
+def _result_plain_text(result: Any) -> str:
+    if result is None:
+        return ""
+    if isinstance(result, str):
+        return result.strip()
+    getter = getattr(result, "get_plain_text", None)
+    if callable(getter):
+        try:
+            return str(getter() or "").strip()
+        except Exception:  # noqa: BLE001
+            pass
+    text = getattr(result, "text", "") or ""
+    if text:
+        return str(text).strip()
+    chain = getattr(result, "chain", None)
+    if isinstance(chain, (list, tuple)):
+        parts = [str(getattr(item, "text", "") or "") for item in chain]
+        return "".join(parts).strip()
+    return ""
+
+
+def _focus_json(ok: bool, error: str = "", message: str = "", **extra: Any) -> str:
+    payload: dict[str, Any] = {"ok": bool(ok)}
+    if error:
+        payload["error"] = error
+    if message:
+        payload["message"] = message
+    payload.update(extra)
+    return json.dumps(payload, ensure_ascii=False)
+
+
 @register(
     PLUGIN_NAME,
     "MorningStarBNN",
@@ -939,6 +1020,8 @@ class MCAgentPlugin(Star):
         self._activity_link_seen_gaps = 0
         self._pending_wake_events: list[dict[str, Any]] = []
         self._wake_flush_running = False
+        self._focus_acted_turn = False
+        self._focus_tell_last: dict[str, float] = {}
         self._wake_flush_task: asyncio.Task | None = None
 
         try:
@@ -1367,10 +1450,34 @@ class MCAgentPlugin(Star):
     async def on_autonomy_result(self, event: AstrMessageEvent) -> None:
         """自主回合的模型输出是决定行，由插件解析执行，不能直接发到 MC 公屏。
 
+        专注模式下由游戏事件触发的回合，模型回复只作为本轮笔记保存，不发到会话。
         必须早于会直接发送分段的插件（如自定义分段回复）执行，否则清结果无效。
         """
 
-        if self._autonomy_turn_id(event):
+        autonomy_turn = self._autonomy_turn_id(event)
+        focus_turn = False
+        try:
+            focus_turn = bool(event.get_extra("mcagent_focus_turn"))
+        except Exception:  # noqa: BLE001
+            focus_turn = False
+        kind = MCAgentPlugin._focus_turn_kind(self, event, autonomy_turn)
+        if focus_turn or kind == "wake":
+            mgr = getattr(self, "focus", None)
+            focus = mgr.active() if mgr is not None else None
+            if focus is not None:
+                result = None
+                getter = getattr(event, "get_result", None)
+                if callable(getter):
+                    try:
+                        result = getter()
+                    except Exception:  # noqa: BLE001
+                        result = None
+                text = _result_plain_text(result)
+                if text:
+                    mgr.record_reply_note(text)
+                event.clear_result()
+                return
+        if autonomy_turn:
             event.clear_result()
 
     @filter.on_decorating_result(priority=-1000000)
@@ -1388,6 +1495,10 @@ class MCAgentPlugin(Star):
 
     @filter.on_agent_done()
     async def on_agent_done(self, event: AstrMessageEvent, *args: Any, **kwargs: Any) -> None:
+        try:
+            await MCAgentPlugin._handle_focus_after_turn(self, event)
+        except Exception:  # noqa: BLE001
+            logger.exception("[mcagent] 专注回合收尾出错")
         if not self._mc_turn_busy:
             return
         try:
@@ -1396,6 +1507,188 @@ class MCAgentPlugin(Star):
             platform_id = ""
         if platform_id == MC_PLATFORM_ID or self._autonomy_turn_id(event):
             self._schedule_mc_turn_release()
+
+    # ------------------------------------------------------------------ focus mode (Cogito 语义)
+    def _focus_turn_kind(self, event: Any, autonomy_turn: str) -> str:
+        """返回本轮与专注模式的关系：wake（游戏事件触发）/ user（用户消息）/ ""（未专注）。"""
+
+        mgr = getattr(self, "focus", None)
+        cfg = getattr(self, "cfg", None)
+        if mgr is None or cfg is None:
+            return ""
+        if not bool(getattr(getattr(cfg, "autonomy", None), "focus_enabled", False)):
+            return ""
+        if mgr.active() is None:
+            return ""
+        if autonomy_turn:
+            return "wake"
+        try:
+            adapter_id = event.get_platform_id()
+        except Exception:  # noqa: BLE001
+            adapter_id = ""
+        if adapter_id == MC_PLATFORM_ID:
+            try:
+                if event.get_extra("mcagent_event_wake") or event.get_extra("mcagent_mc_event"):
+                    return "wake"
+            except Exception:  # noqa: BLE001
+                pass
+        return "user"
+
+    def _quiet_tool_status(self, event: Any) -> None:
+        """专注事件回合里把工具调用状态、统计和思考类侧消息挡在会话外（同 Cogito）。"""
+
+        original = getattr(event, "send", None)
+        if original is None or getattr(event, "_mcagent_focus_quiet", False):
+            return
+        try:
+            event._mcagent_focus_quiet = True
+        except Exception:  # noqa: BLE001
+            pass
+
+        async def send(message: Any) -> None:
+            mgr = getattr(self, "focus", None)
+            if getattr(message, "type", None) in FOCUS_QUIET_TYPES and mgr is not None and mgr.active() is not None:
+                return
+            await original(message)
+
+        try:
+            event.send = send
+        except Exception:  # noqa: BLE001
+            pass
+
+    @staticmethod
+    def _focus_paused_line(reason: Any) -> str:
+        body = _clean(reason, 120)
+        return (
+            f"专注模式暂停了：{body}。现在回到普通模式，你的回复会直接发给用户：告诉用户现在的情况。"
+            "用户可以恢复专注让你继续。"
+        )
+
+    async def _focus_wake_model(self, text: str) -> bool:
+        """经现有唤醒入口通知模型（忙时进待发队列，空闲时直接发事件唤醒）。"""
+
+        body = str(text or "").strip()
+        if not body:
+            return False
+        try:
+            if _turn_active(self):
+                _enqueue_pending_wake(self, {"source": "focus", "text": body, "fallback": body, "task": None})
+                self._autonomy_audit({"kind": "focus.wake", "queued": True, "text": sanitize_text(body, 200)})
+                return True
+            published = await _publish_mc_wake_event(self, body)
+            if not published:
+                _activity_of(self).add(body)
+            self._autonomy_audit(
+                {"kind": "focus.wake", "published": bool(published), "text": sanitize_text(body, 200)}
+            )
+            return bool(published)
+        except Exception as exc:  # noqa: BLE001
+            self._autonomy_audit({"kind": "focus.wake", "ok": False, "error": sanitize_text(str(exc), 120)})
+            return False
+
+    async def _notify_focus_paused(self, reminder: str, reason: Any, *, wake: bool = True) -> None:
+        speak = getattr(self, "_focus_speak", None)
+        if callable(speak):
+            await speak(reminder)
+        else:
+            await MCAgentPlugin._focus_speak(self, reminder)
+        if wake:
+            waker = getattr(self, "_focus_wake_model", None)
+            line = MCAgentPlugin._focus_paused_line(reason)
+            if callable(waker):
+                await waker(line)
+            else:
+                await MCAgentPlugin._focus_wake_model(self, line)
+
+    async def _pause_focus(self, reason: Any, *, trigger: str = "manual", wake: bool = False) -> bool:
+        mgr = getattr(self, "focus", None)
+        if mgr is None:
+            return False
+        result = mgr.pause(reason, trigger=trigger)
+        if not result.ok:
+            return False
+        focus = result.focus or {}
+        goal = str(focus.get("objective") or focus.get("goal") or "")
+        reminder = limit_reminder(goal, _clean(reason, 120))
+        await MCAgentPlugin._notify_focus_paused(self, reminder, reason, wake=wake)
+        return True
+
+    def _focus_game_busy(self) -> bool:
+        """游戏里是否还有在做的目标（活动任务、排队/挂起任务或活动计划目标）。"""
+
+        tasks = getattr(self, "tasks", None)
+        if tasks is not None:
+            try:
+                if tasks.active_task() is not None:
+                    return True
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                for task in tasks.list_tasks():
+                    if not isinstance(task, dict):
+                        continue
+                    status = str(task.get("status") or "")
+                    run_status = str(task.get("run_status") or "")
+                    if status in ("running", "queued") or (status == "paused" and run_status == "suspended"):
+                        return True
+            except Exception:  # noqa: BLE001
+                pass
+        goals = getattr(self, "goals", None)
+        if goals is not None:
+            try:
+                if goals.active_goal() is not None:
+                    return True
+            except Exception:  # noqa: BLE001
+                pass
+        return False
+
+    async def _handle_focus_after_turn(self, event: Any) -> None:
+        """专注回合结束：没下达新目标且游戏里没在做的目标时先提醒一次，连续两轮则暂停。"""
+
+        mgr = getattr(self, "focus", None)
+        cfg = getattr(self, "cfg", None)
+        if mgr is None or cfg is None:
+            return
+        if not bool(getattr(getattr(cfg, "autonomy", None), "focus_enabled", False)):
+            return
+        autonomy_turn = self._autonomy_turn_id(event)
+        kind = MCAgentPlugin._focus_turn_kind(self, event, autonomy_turn)
+        is_focus_turn = kind == "wake"
+        if not is_focus_turn:
+            try:
+                is_focus_turn = bool(event.get_extra("mcagent_focus_turn"))
+            except Exception:  # noqa: BLE001
+                is_focus_turn = False
+        if not is_focus_turn:
+            return
+        focus = mgr.active()
+        if focus is None:
+            return
+        acted = bool(getattr(self, "_focus_acted_turn", False))
+        self._focus_acted_turn = False
+        if acted:
+            mgr.clear_nudged()
+            return
+        if MCAgentPlugin._focus_game_busy(self):
+            return
+        if not int(focus.get("nudged") or 0):
+            mgr.mark_nudged()
+            reminder = (
+                "你上一轮没有下达新目标，游戏里现在也没有在做的目标，所以不会再有游戏事件来唤醒你。"
+                "要继续就下达下一个具体目标（TASK / GO 或角色工具）；总目标做完了或者做不下去了，就退出专注模式。"
+            )
+            waker = getattr(self, "_focus_wake_model", None)
+            if callable(waker):
+                await waker(reminder)
+            else:
+                await MCAgentPlugin._focus_wake_model(self, reminder)
+            return
+        reason = "连着两轮没有下达新目标，游戏里也没有在做的目标"
+        pauser = getattr(self, "_pause_focus", None)
+        if callable(pauser):
+            await pauser(reason, trigger="idle", wake=False)
+        else:
+            await MCAgentPlugin._pause_focus(self, reason, trigger="idle", wake=False)
 
     def _maybe_spawn_autonomy(self) -> None:
         if self.autonomy is None or self._autonomy_lock.locked():
@@ -1618,6 +1911,8 @@ class MCAgentPlugin(Star):
         async def decide(context: str) -> ModelReply:
             return await self._autonomy_decide(turn_id, server_id, context)
 
+        if active_focus is not None:
+            self._focus_acted_turn = False
         outcome = await runner.run_turn(inputs, decide, call_id=turn_id)
         if active_focus is not None:
             if outcome.ran:
@@ -1649,7 +1944,9 @@ class MCAgentPlugin(Star):
             focus_mgr.add_note("模型不可用，这轮没有拿到决定", turn=round_no)
             failure = focus_mgr.record_failure("模型不可用")
             if failure.paused:
-                await self._focus_speak(failure.reminder)
+                await MCAgentPlugin._notify_focus_paused(
+                    self, failure.reminder, f"连续失败 {failure.count} 次", wake=True
+                )
             return
         if decision.action == ACTION_DONE:
             if str(decision.note or "").strip():
@@ -1694,9 +1991,13 @@ class MCAgentPlugin(Star):
         if failure_detail:
             failure = focus_mgr.record_failure(failure_detail)
             if failure.paused:
-                await self._focus_speak(failure.reminder)
+                await MCAgentPlugin._notify_focus_paused(
+                    self, failure.reminder, f"连续失败 {failure.count} 次", wake=True
+                )
         elif success:
             focus_mgr.record_success()
+            if decision.action in (ACTION_TASK, ACTION_GO_PLACE):
+                self._focus_acted_turn = True
 
     async def _focus_speak(self, text: str, *, kind: str = "focus.reminder") -> None:
         body = str(text or "").strip()
@@ -2798,6 +3099,7 @@ class MCAgentPlugin(Star):
             sender_name = str(event.get_sender_name() or "")
             actor_name = actor.name if actor.role == "admin" and actor.name else (actor.name or sender_name)
             autonomy_turn = MCAgentPlugin._autonomy_turn_id(event)
+            focus_kind = MCAgentPlugin._focus_turn_kind(self, event, autonomy_turn)
             is_mc_chat = adapter_id == MC_PLATFORM_ID and not autonomy_turn
             mc_server = str(event.get_extra("mcagent_mc_server", "") or "")
             if autonomy_turn and not mc_server:
@@ -2866,10 +3168,60 @@ class MCAgentPlugin(Star):
             if wake_note:
                 note = f"{note}\n{wake_note}"
             req.system_prompt = (req.system_prompt or "") + "\n\n" + note
+            focus_mgr = getattr(self, "focus", None)
+            if focus_kind and focus_mgr is not None:
+                focus = focus_mgr.active()
+                if focus_kind == "wake" and focus is not None:
+                    marked = bool(getattr(event, "_mcagent_focus_marked", False))
+                    try:
+                        marked = marked or bool(event.get_extra("mcagent_focus_turn"))
+                    except Exception:  # noqa: BLE001
+                        pass
+                    if not marked:
+                        try:
+                            event.set_extra("mcagent_focus_turn", True)
+                        except Exception:  # noqa: BLE001
+                            pass
+                        try:
+                            event._mcagent_focus_marked = True
+                        except Exception:  # noqa: BLE001
+                            pass
+                        MCAgentPlugin._quiet_tool_status(self, event)
+                        if not autonomy_turn:
+                            self._focus_acted_turn = False
+                            limit_hit = focus_mgr.pause_if_limit_reached()
+                            if limit_hit is not None:
+                                self._autonomy_audit(
+                                    {
+                                        "kind": "focus.limit_paused",
+                                        "reason": sanitize_text(str(limit_hit.get("reason") or ""), 120),
+                                    }
+                                )
+                                try:
+                                    await MCAgentPlugin._focus_speak(
+                                        self, str(limit_hit.get("reminder") or "")
+                                    )
+                                except Exception:  # noqa: BLE001
+                                    pass
+                                focus = None
+                            else:
+                                focus_mgr.record_turn()
+                                focus = focus_mgr.current() or focus
+                if focus is not None:
+                    limit = int(
+                        getattr(getattr(self.cfg, "autonomy", None), "focus_failure_limit", 0) or 0
+                    )
+                    block = build_focus_block(
+                        focus, wake_turn=focus_kind == "wake", failure_limit=limit
+                    )
+                    _append_temp_block(req, block)
             func_tool = getattr(req, "func_tool", None)
             if func_tool is not None:
+                focus_turn = focus_kind == "wake"
                 if autonomy_turn or not self.cfg.features.tools:
                     for name in _ALL_TOOL_NAMES:
+                        if autonomy_turn and focus_turn and name in (_TELL_TOOL_NAME, _FOCUS_END_TOOL_NAME):
+                            continue
                         func_tool.remove_tool(name)
                 else:
                     if self.skills is None:
@@ -2877,6 +3229,10 @@ class MCAgentPlugin(Star):
                             func_tool.remove_tool(name)
                     if actor.role != "admin":
                         func_tool.remove_tool("mc_command_exec")
+                    if not focus_turn:
+                        func_tool.remove_tool(_TELL_TOOL_NAME)
+                    if not focus_kind:
+                        func_tool.remove_tool(_FOCUS_END_TOOL_NAME)
             if self.conversation is not None:
                 if adapter_id == MC_PLATFORM_ID:
                     policy = self.conversation.recall_for(KIND_MC_PUBLIC)
@@ -3117,12 +3473,16 @@ class MCAgentPlugin(Star):
             if err:
                 return err
             origin_kind, origin_ref = self._task_origin(event)
-            return _clean(
+            out = _clean(
                 await self.skills.submit_task(
                     task_name, params, task_id=task_id or None, requester=requester,
                     origin_kind=origin_kind, origin_ref=origin_ref,
                 )
             )
+            ok, _neutral, _detail = _autonomy_result_state(out)
+            if ok:
+                self._focus_acted_turn = True
+            return out
         if act == "task_status":
             kerr = _check_tool_arg_keys(data, ("task_id",))
             if kerr:
@@ -3171,9 +3531,13 @@ class MCAgentPlugin(Star):
             if err:
                 return err
             x, y, z = coords
-            return _clean(
+            out = _clean(
                 await self.skills.go(x, y, z, requester=requester, range_radius=radius, sneak=sneak)
             )
+            ok, _neutral, _detail = _autonomy_result_state(out)
+            if ok:
+                self._focus_acted_turn = True
+            return out
         if act == "turn":
             kerr = _check_tool_arg_keys(data, ("x", "y", "z"))
             if kerr:
@@ -3215,6 +3579,8 @@ class MCAgentPlugin(Star):
                 umo = getattr(event, "unified_msg_origin", "") or ""
                 if umo:
                     await self._notify_origin(umo, str(result.get("qq_text") or ""))
+            if result.get("ok"):
+                self._focus_acted_turn = True
             if self.audit is not None:
                 self.audit.write(
                     {
@@ -3348,6 +3714,108 @@ class MCAgentPlugin(Star):
         if not result.ok:
             return _clean(f"没叫停成功：{result.message}")
         return "已叫停长期目标。"
+
+    async def _focus_tell_send(self, event: AstrMessageEvent, text: str) -> bool:
+        umo = ""
+        try:
+            umo = str(getattr(event, "unified_msg_origin", "") or "")
+        except Exception:  # noqa: BLE001
+            umo = ""
+        if not umo:
+            return False
+        ctx = getattr(self, "context", None)
+        sender = getattr(ctx, "send_message", None)
+        if callable(sender):
+            try:
+                result = await sender(umo, MessageChain().message(text))
+                return True if result is None else bool(result)
+            except Exception:  # noqa: BLE001
+                return False
+        fallback = getattr(self, "_send_task_notification_qq", None)
+        if callable(fallback):
+            try:
+                return bool(await fallback(umo, text))
+            except Exception:  # noqa: BLE001
+                return False
+        return False
+
+    @filter.llm_tool(name="mc_tell_user")
+    async def mc_tell_user(self, event: AstrMessageEvent, text: str = "") -> str:
+        """给当前会话的用户发一条消息。只在专注模式里由游戏事件触发的轮次使用：这一轮的文字回复不会发给用户，
+        有重要进展、遇到危险或需要用户决定时用它说一句；不要每一步都发，不要刷屏。
+        要退出专注模式时不用它，直接结束专注，把话写在回复里。
+
+        Args:
+            text(string): 要发给用户的话
+        """
+        cfg = getattr(self, "cfg", None)
+        mgr = getattr(self, "focus", None)
+        if cfg is None or mgr is None or not bool(
+            getattr(getattr(cfg, "autonomy", None), "focus_enabled", False)
+        ):
+            return _focus_json(False, "focus_disabled", "专注模式未启用。")
+        autonomy_turn = self._autonomy_turn_id(event) if hasattr(self, "_autonomy_turn_id") else ""
+        kind = MCAgentPlugin._focus_turn_kind(self, event, autonomy_turn)
+        if kind != "wake":
+            return _focus_json(False, "not_focus_turn", "mc_tell_user 只在专注模式里由游戏事件触发的轮次使用。")
+        body = str(text or "").strip()
+        if not body:
+            return _focus_json(False, "bad_argument", "消息不能是空的。")
+        try:
+            if event.get_extra("mcagent_tell_user_sent"):
+                return _focus_json(False, "too_frequent", "这一轮已经给用户发过消息了，不要刷屏。")
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            umo = str(getattr(event, "unified_msg_origin", "") or "")
+        except Exception:  # noqa: BLE001
+            umo = ""
+        key = umo or "default"
+        now = time.monotonic()
+        last = getattr(self, "_focus_tell_last", None)
+        if not isinstance(last, dict):
+            last = {}
+            try:
+                self._focus_tell_last = last
+            except Exception:  # noqa: BLE001
+                pass
+        if last.get(key) is not None and now - float(last.get(key, 0)) < FOCUS_TELL_COOLDOWN_SECONDS:
+            return _focus_json(False, "too_frequent", "刚刚已经给用户发过消息了，不要刷屏。")
+        sent = await MCAgentPlugin._focus_tell_send(self, event, body[:2000])
+        if not sent:
+            self._autonomy_audit({"kind": "focus.tell_user", "ok": False})
+            return _focus_json(False, "send_failed", "消息没发出去。")
+        last[key] = now
+        try:
+            event.set_extra("mcagent_tell_user_sent", True)
+        except Exception:  # noqa: BLE001
+            pass
+        self._autonomy_audit({"kind": "focus.tell_user", "ok": True, "text": sanitize_text(body, 120)})
+        return _focus_json(True)
+
+    @filter.llm_tool(name="mc_focus_end")
+    async def mc_focus_end(self, event: AstrMessageEvent, reason: str = "") -> str:
+        """退出专注模式。总目标完成了、做不下去了需要用户决定、或者用户要你停下时调用。
+        退出后这一轮的文字回复就会直接发给用户，把情况写在回复里；已经下达的目标照常进行。
+
+        Args:
+            reason(string): 为什么停下，一句话
+        """
+        cfg = getattr(self, "cfg", None)
+        mgr = getattr(self, "focus", None)
+        if cfg is None or mgr is None or not bool(
+            getattr(getattr(cfg, "autonomy", None), "focus_enabled", False)
+        ):
+            return _focus_json(False, "focus_disabled", "专注模式未启用。")
+        result = mgr.stop(reason or "模型结束专注")
+        if not result.ok:
+            return _focus_json(True, was_focused=False)
+        self._autonomy_audit({"kind": "focus.ended", "reason": sanitize_text(str(reason or ""), 120)})
+        return _focus_json(
+            True,
+            was_focused=True,
+            hint="专注模式结束了。这一轮的回复会直接发给用户：在回复里告诉用户结果和原因。",
+        )
 
     @filter.llm_tool(name="mc_actions")
     async def mc_actions(self, event: AstrMessageEvent, category: str = "all") -> str:
