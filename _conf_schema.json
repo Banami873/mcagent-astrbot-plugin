@@ -482,6 +482,30 @@
         "type": "bool",
         "default": false,
         "hint": "开启时自主发言和自主任务完成的模板通知会同时发到服主 QQ 私聊；关闭时只按 speak_mc 处理。"
+      },
+      "focus_enabled": {
+        "description": "启用专注模式（自主长期目标）",
+        "type": "bool",
+        "default": false,
+        "hint": "总开关。关闭时不能设置长期目标，自主回合保持原行为；开启后可围绕一个长期目标一轮一轮推进并记录笔记。"
+      },
+      "focus_max_turns": {
+        "description": "长期目标最多轮数",
+        "type": "int",
+        "default": 20,
+        "hint": "一个长期目标最多跑多少轮自主回合（范围 1–100），达到后自动暂停并提醒。"
+      },
+      "focus_max_minutes": {
+        "description": "长期目标最长分钟数",
+        "type": "int",
+        "default": 120,
+        "hint": "一个长期目标最长持续多少分钟（范围 1–1440），达到后自动暂停并提醒。"
+      },
+      "focus_failure_limit": {
+        "description": "连续失败暂停阈值",
+        "type": "int",
+        "default": 3,
+        "hint": "连续失败达到多少次时自动暂停专注并提醒（范围 1–10）。"
       }
     }
   },

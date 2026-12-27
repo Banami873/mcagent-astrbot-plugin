@@ -30,11 +30,14 @@ ACTION_TASK = "task"
 ACTION_GO_PLACE = "go_place"
 ACTION_SAY = "say"
 ACTION_SILENT = "silent"
+ACTION_DONE = "done"
 ACTION_ABANDON = "abandon"
 
 _BEIJING = timezone(timedelta(hours=8))
 _COORD_KEYS = frozenset({"x", "y", "z", "coords", "coord", "position", "target_position"})
 _COMMAND_RE = re.compile(r"^(TASK|GO|SAY)\b\s*(.*)$", re.IGNORECASE)
+_FOCUS_COMMAND_RE = re.compile(r"^(TASK|GO|SAY|TELL|SILENT|DONE)\b\s*(.*)$", re.IGNORECASE)
+_NOTE_RE = re.compile(r"^NOTE\b\s*[:：]?\s*(.*)$", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -52,6 +55,7 @@ class AutonomyDecision:
     place: str = ""
     text: str = ""
     reason: str = ""
+    note: str = ""
 
     @property
     def ok(self) -> bool:
@@ -78,6 +82,7 @@ class TurnInputs:
     snapshot: str = ""
     self_names: tuple[str, ...] = ()
     trigger: str = TRIGGER_IDLE
+    focus: dict[str, Any] | None = None
 
 
 @dataclass
@@ -183,6 +188,43 @@ def _format_recent_task(task: Any) -> str:
     return "\n".join(lines) if lines else json.dumps(task, ensure_ascii=False)
 
 
+def _format_focus_section(focus: dict[str, Any]) -> str:
+    goal = str(focus.get("goal") or "").strip()
+    lines = ["【专注目标】", f"目标：{goal}"]
+    notes = focus.get("notes") if isinstance(focus.get("notes"), list) else []
+    if notes:
+        lines.append("最近笔记：")
+        for note in notes[-5:]:
+            if not isinstance(note, dict):
+                continue
+            text = str(note.get("text") or "").strip()
+            if not text:
+                continue
+            prefix = ""
+            try:
+                at = float(note.get("at") or 0)
+            except (TypeError, ValueError):
+                at = 0.0
+            if at > 0:
+                prefix = datetime.fromtimestamp(at, tz=_BEIJING).strftime("%Y-%m-%d %H:%M")
+            try:
+                turn = int(note.get("turn") or 0)
+            except (TypeError, ValueError):
+                turn = 0
+            if turn > 0:
+                prefix = (prefix + " " if prefix else "") + f"第{turn}轮"
+            lines.append(f"- {prefix + '：' if prefix else ''}{text}")
+    else:
+        lines.append("最近笔记：暂无")
+    try:
+        failures = int(focus.get("failure_count") or 0)
+    except (TypeError, ValueError):
+        failures = 0
+    if failures > 0:
+        lines.append(f"提醒：已经连续失败 {failures} 次，先换个做法或缩小目标")
+    return "\n".join(lines)
+
+
 def build_turn_context(
     *,
     snapshot: str = "",
@@ -192,6 +234,7 @@ def build_turn_context(
     recent_task: dict[str, Any] | None = None,
     trigger: str = TRIGGER_IDLE,
     now: float | None = None,
+    focus: dict[str, Any] | None = None,
 ) -> str:
     stamp = time.time() if now is None else float(now)
     time_text = datetime.fromtimestamp(stamp, tz=_BEIJING).strftime("%Y-%m-%d %H:%M:%S")
@@ -221,7 +264,24 @@ def build_turn_context(
         "【在线玩家】\n" + players_text,
         "【最近任务结果】\n" + _format_recent_task(recent_task),
         "【允许自主执行的任务】\n" + tasks_block,
-        (
+    ]
+    if focus is not None:
+        sections.append(_format_focus_section(focus))
+        sections.append(
+            "你正在围绕长期目标推进。每轮先写一行笔记，再写一行决定（不要输出解释、思考或其他内容）：\n"
+            "第一行：NOTE <这一轮的进展或教训>（只当笔记，不会发给玩家；可以省略，插件会按决定补一条）\n"
+            "第二行从下面选择一件事：\n"
+            "1. 提交一个任务：TASK <任务名> <参数JSON>（任务名必须在允许自主执行的任务列表内且已注册；"
+            "参数只填 region/place/count 这类语义参数，不能填坐标；没有参数写 {}）\n"
+            "2. 去一个已登记地点：GO <地点名>（地点必须在已登记地点列表内，基础移动不受任务白名单限制）\n"
+            "3. 主动对玩家说一句话：SAY <一句话>（或 TELL <一句话>）\n"
+            "4. 什么都不做：只输出 SILENT\n"
+            "5. 长期目标已经完成：DONE <一句话总结>\n"
+            "普通文字和 NOTE 只会记成笔记，不会发到公屏或 QQ；只有 SAY/TELL 才会主动告诉玩家。"
+            "一次只能做一件事。"
+        )
+    else:
+        sections.append(
             "你只能选择下面四件事之一，并且只输出对应的一行（不要输出解释、思考或其他内容）：\n"
             "1. 提交一个任务：TASK <任务名> <参数JSON>（任务名必须在允许自主执行的任务列表内且已注册；"
             "参数只填 region/place/count 这类语义参数，不能填坐标；没有参数写 {}）\n"
@@ -229,8 +289,7 @@ def build_turn_context(
             "3. 说一句话：SAY <一句话>\n"
             f"4. 什么都不做：只输出 {SILENT_TOKEN}\n"
             "一次只能做一件事。"
-        ),
-    ]
+        )
     return "\n\n".join(sections)
 
 
@@ -248,8 +307,106 @@ def _strip_wrapping(text: str) -> str:
     return text.strip().strip("`").strip().strip("'\"").strip()
 
 
-def _abandon(reason: str) -> AutonomyDecision:
-    return AutonomyDecision(action=ACTION_ABANDON, reason=reason)
+def _abandon(reason: str, note: str = "") -> AutonomyDecision:
+    return AutonomyDecision(action=ACTION_ABANDON, reason=reason, note=note)
+
+
+def default_note_for(decision: AutonomyDecision) -> str:
+    """模型没写 NOTE 时按决定生成一条简短笔记。"""
+
+    action = decision.action
+    if action == ACTION_TASK:
+        return f"提交任务 {decision.task}"
+    if action == ACTION_GO_PLACE:
+        return f"前往 {decision.place}"
+    if action == ACTION_SAY:
+        return f"对玩家说：{decision.text}"
+    if action == ACTION_DONE:
+        return f"目标完成：{decision.text}"
+    if action == ACTION_SILENT:
+        return "这轮没有动作"
+    if decision.reason:
+        return f"这轮没做成：{decision.reason}"
+    return "这轮没有动作"
+
+
+def _parse_focus_decision(
+    lines: list[str],
+    *,
+    allowed_tasks: Iterable[str],
+    registered_tasks: Iterable[str],
+    places: Iterable[str],
+) -> AutonomyDecision:
+    notes: list[str] = []
+    plain: list[str] = []
+    decision_line = ""
+    for line in lines:
+        if _strip_wrapping(line).upper() == SILENT_TOKEN:
+            decision_line = line
+            break
+        match_note = _NOTE_RE.match(line)
+        if match_note:
+            note_text = match_note.group(1).strip()
+            if note_text:
+                notes.append(note_text)
+            continue
+        match = _FOCUS_COMMAND_RE.match(line)
+        if match:
+            decision_line = line
+            break
+        plain.append(line)
+    note_text = " ".join(part for part in (notes + plain) if part).strip()
+    if not decision_line:
+        return _abandon("模型没有输出决定", note_text)
+    if _strip_wrapping(decision_line).upper() == SILENT_TOKEN:
+        return AutonomyDecision(action=ACTION_SILENT, note=note_text)
+    match = _FOCUS_COMMAND_RE.match(decision_line)
+    if not match:
+        return _abandon("无法解析模型决定", note_text)
+    command = match.group(1).upper()
+    rest = match.group(2).strip()
+    if command == "SILENT":
+        if rest:
+            return _abandon("无法解析模型决定", note_text)
+        return AutonomyDecision(action=ACTION_SILENT, note=note_text)
+    if command in ("SAY", "TELL"):
+        text = rest.strip()
+        if not text:
+            return _abandon(f"{command} 缺少内容", note_text)
+        return AutonomyDecision(action=ACTION_SAY, text=text, note=note_text)
+    if command == "DONE":
+        summary = rest.strip()
+        if not summary:
+            return _abandon("DONE 缺少总结", note_text)
+        return AutonomyDecision(action=ACTION_DONE, text=summary, note=note_text)
+    if command == "GO":
+        place = rest.strip()
+        if not place:
+            return _abandon("GO 缺少地点名", note_text)
+        known_places = {str(name).strip() for name in places if str(name).strip()}
+        if place not in known_places:
+            return _abandon(f"地点 {place} 未登记", note_text)
+        return AutonomyDecision(action=ACTION_GO_PLACE, place=place, note=note_text)
+    if not rest:
+        return _abandon("TASK 缺少任务名", note_text)
+    parts = rest.split(None, 1)
+    task_name = parts[0].strip()
+    params_raw = parts[1].strip() if len(parts) > 1 else "{}"
+    try:
+        params = json.loads(params_raw or "{}")
+    except json.JSONDecodeError:
+        return _abandon("任务参数不是合法 JSON", note_text)
+    if not isinstance(params, dict):
+        return _abandon("任务参数必须是 JSON 对象", note_text)
+    if any(str(key).strip().lower() in _COORD_KEYS for key in params):
+        return _abandon("任务参数不能包含坐标", note_text)
+    allowed = {str(name).strip() for name in allowed_tasks if str(name).strip()}
+    if task_name not in allowed:
+        return _abandon(f"任务 {task_name} 不在自主白名单", note_text)
+    registered = {str(name).strip() for name in registered_tasks if str(name).strip()}
+    if task_name not in registered:
+        return _abandon(f"任务 {task_name} 不是已注册任务", note_text)
+    return AutonomyDecision(action=ACTION_TASK, task=task_name, params=params, note=note_text)
 
 
 def parse_decision(
@@ -258,8 +415,16 @@ def parse_decision(
     allowed_tasks: Iterable[str] = (),
     registered_tasks: Iterable[str] = (),
     places: Iterable[str] = (),
+    focus: bool = False,
 ) -> AutonomyDecision:
     lines = _meaningful_lines(raw)
+    if focus:
+        return _parse_focus_decision(
+            lines,
+            allowed_tasks=allowed_tasks,
+            registered_tasks=registered_tasks,
+            places=places,
+        )
     if not lines:
         return _abandon("模型没有输出决定")
     line = lines[0]
@@ -445,6 +610,7 @@ class AutonomyRunner:
             recent_task=inputs.recent_task if inputs.recent_task is not None else self.state.last_task_result,
             trigger=trigger,
             now=now,
+            focus=inputs.focus,
         )
 
         cid = str(call_id or f"autonomy-{uuid.uuid4().hex[:12]}").strip()
@@ -489,6 +655,7 @@ class AutonomyRunner:
             allowed_tasks=allowed,
             registered_tasks=registered,
             places=[str(p.get("name")) for p in places if isinstance(p, dict) and p.get("name")],
+            focus=inputs.focus is not None,
         )
         settled = settle_turn_budget(
             self.budget,
