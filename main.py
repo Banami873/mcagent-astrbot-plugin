@@ -3776,8 +3776,8 @@ class MCAgentPlugin(Star):
         cancel 叫停当前正在做的事（不填 task_id 时优先叫停用户交代的事），关联目标一并停下。
         append 给当前目标追加一条要求（text 必填，不打断正在执行的步骤；replan 默认 true，
         当前步骤还没开始时会按新要求重新展开并提交计划；已暂停的目标不会自动恢复）。
-        plan 修改当前目标的计划步骤（plan 传步骤 JSON 数组，每步 {"task":"已注册任务名","params":{...}}，
-        只允许任务目录里的任务和语义参数；不合法会被拒绝并说明原因；当前步骤执行中需先叫停）。
+        plan 修改当前目标的计划步骤，或在没有进行中的目标时直接新建一个多步计划（plan 传步骤 JSON 数组，每步 {"task":"已注册任务名","params":{...}}，
+        只允许任务目录里的任务和语义参数；不合法会被拒绝并说明原因；当前步骤执行中需先叫停；新建时 text 可填一句计划说明，启动后逐步自动推进、缺料自动补做）。
         template 启动管理员预定义组合模板（template 填模板名，params 传模板参数对象，如 {"region":"yard"}）；
         模板名、参数或任务未注册会被拒绝且不创建目标；启动后自动提交第一步并逐步推进。
         resume 恢复因自动补做耗尽而暂停的目标，继续原步骤（不填 task_id 时恢复当前暂停目标）。
@@ -3828,7 +3828,17 @@ class MCAgentPlugin(Star):
                         return "拒绝：plan 不是合法 JSON 数组"
                 if not isinstance(steps, list):
                     return "拒绝：plan 必须是步骤 JSON 数组"
-                return _clean(await self.skills.task_plan(steps, tid or None))
+                requester = str(actor.user_id or event.get_sender_id() or "")
+                origin_kind, origin_ref = self._task_origin(event)
+                return _clean(
+                    await self.skills.task_plan(
+                        steps, tid or None,
+                        description=text,
+                        requester=requester,
+                        origin_kind=origin_kind,
+                        origin_ref=origin_ref,
+                    )
+                )
             if act == "template":
                 name, err = _tool_str_arg({"template": template}, "template", required=True)
                 if err:
