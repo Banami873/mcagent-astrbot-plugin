@@ -327,9 +327,6 @@ LANDMARK_LABELS = {
     "furnace": "熔炉",
     "bed": "床",
     "chest": "箱子",
-    "barrel": "木桶",
-    "shulker_box": "潜影盒",
-    "crops": "农田",
 }
 
 
