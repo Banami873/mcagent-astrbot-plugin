@@ -177,8 +177,8 @@ class FakeSkills:
         self.calls.append(("task_append", text, task_id))
         return f"已追加要求：{text}"
 
-    async def task_plan(self, plan, task_id=None, **kwargs):
-        self.calls.append(("task_plan", plan, task_id, kwargs.get("description", "")))
+    async def task_plan(self, plan, task_id=None):
+        self.calls.append(("task_plan", plan, task_id))
         return f"计划已更新：{len(plan)} 步"
 
     async def actions_catalog(self, category="all"):
@@ -795,9 +795,7 @@ def test_mc_task_status_and_cancel_dispatch():
     assert "缺少必需参数 text" in asyncio.run(plugin.mc_task(event, action="append"))
     steps = [{"task": "woodcut.gather", "params": {"count": 2}}]
     assert asyncio.run(plugin.mc_task(event, action="plan", plan=steps)) == "计划已更新：1 步"
-    assert skills.calls[-1] == ("task_plan", steps, None, "")
-    assert asyncio.run(plugin.mc_task(event, action="plan", plan=steps, text="把门口收拾一下")) == "计划已更新：1 步"
-    assert skills.calls[-1] == ("task_plan", steps, None, "把门口收拾一下")
+    assert skills.calls[-1] == ("task_plan", steps, None)
     assert asyncio.run(plugin.mc_task(event, action="plan", plan='[{"task":"woodcut.gather"}]')) == "计划已更新：1 步"
     assert "不是合法 JSON" in asyncio.run(plugin.mc_task(event, action="plan", plan="{"))
     assert "必须是步骤 JSON 数组" in asyncio.run(plugin.mc_task(event, action="plan", plan="{}"))

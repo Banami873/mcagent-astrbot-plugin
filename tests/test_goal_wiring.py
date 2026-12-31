@@ -198,34 +198,7 @@ def test_autonomous_goal_uses_separate_slot_and_stop_for_action(tmp_path):
 
 def test_task_plan_validates_against_catalog_and_records_audit(tmp_path):
     env = make_env(tmp_path)
-    assert "没有进行中的目标" in run(env.skills.task_plan([{"task": "woodcut.gather"}], task_id="t9"))
-    bad = run(env.skills.task_plan([{"task": "make.coffee", "params": {}}]))
-    assert "拒绝：计划不合法" in bad and "未注册" in bad
-    bad = run(env.skills.task_plan([{"task": "woodcut.gather", "params": {"x": 1}}]))
-    assert "拒绝：计划不合法" in bad
-    bad = run(env.skills.task_plan([{"task": "woodcut.gather", "params": {"region": "nowhere"}}]))
-    assert "拒绝：第 1 步" in bad and "未登记区域" in bad
-    assert env.goals.active_goal("user") is None, "被拒绝的计划不创建目标"
-
-    out = run(env.skills.task_plan(
-        [
-            {"task": "woodcut.gather", "params": {"region": "yard"}},
-            {"task": "craft.item", "params": {"item": "stick"}},
-        ],
-        description="先把木头备好再做木棍",
-        requester="Alex",
-    ))
-    assert "已按计划开始，共 2 步：砍树 → 合成" in out
-    goal = env.goals.active_goal("user")
-    assert goal["description"] == "先把木头备好再做木棍"
-    assert [s["task"] for s in goal["steps"]] == ["woodcut.gather", "craft.item"]
-    assert goal["auto_advance"] is True
-    assert goal["steps"][0]["status"] == "running" and goal["steps"][0]["task_id"]
-    assert any(call[0] == "task_run" and call[2] == "woodcut.gather" for call in env.client.calls)
-    env.skills.stop()
-    env.state.close()
-
-    env = make_env(tmp_path)
+    assert "没有进行中的目标" in run(env.skills.task_plan([{"task": "woodcut.gather"}]))
     env.goals.create_goal(description="备料", source="user")
     out = run(env.skills.task_plan([
         {"task": "woodcut.gather", "params": {"region": "yard"}},
@@ -235,7 +208,10 @@ def test_task_plan_validates_against_catalog_and_records_audit(tmp_path):
     goal = env.goals.active_goal("user")
     assert [s["task"] for s in goal["steps"]] == ["woodcut.gather", "craft.item"]
     assert any(r["kind"] == "goal.plan.updated" for r in env.audit.records)
+
     bad = run(env.skills.task_plan([{"task": "make.coffee", "params": {}}]))
+    assert "拒绝：计划不合法" in bad and "未注册" in bad
+    bad = run(env.skills.task_plan([{"task": "woodcut.gather", "params": {"x": 1}}]))
     assert "拒绝：计划不合法" in bad
     assert len(env.goals.active_goal("user")["steps"]) == 2, "非法计划不覆盖原计划"
     env.state.close()
