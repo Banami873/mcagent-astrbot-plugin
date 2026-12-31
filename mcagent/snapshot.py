@@ -22,11 +22,26 @@ SNAPSHOT_INVENTORY_TIMEOUT = 0.8
 SNAPSHOT_OBSERVE_RADIUS = 4
 SNAPSHOT_OBSERVE_TIMEOUT = 1.0
 SNAPSHOT_PLACES_TIMEOUT = 0.8
+SNAPSHOT_LEDGER_TIMEOUT = 0.8
 SNAPSHOT_TASK_TIMEOUT = 0.8
 SNAPSHOT_MAX_ITEM_KINDS = 8
 SNAPSHOT_MAX_BLOCKS = 6
 SNAPSHOT_MAX_ENTITIES = 6
 SNAPSHOT_MAX_PLACES = 8
+SNAPSHOT_MAX_LEDGER = 6
+SNAPSHOT_MAX_LEDGER_ITEMS = 5
+
+_STORAGE_CATEGORY_LABELS = {
+    "general": "通用",
+    "food": "食物",
+    "wood": "木材",
+    "stone": "石土",
+    "ores": "矿物",
+    "valuables": "贵重品",
+    "equipment": "装备工具",
+    "mob_drops": "生物掉落",
+    "misc": "杂物",
+}
 STALE_PAUSED_SECONDS = 1800.0
 
 _STATE_LABELS = {
@@ -153,6 +168,54 @@ async def _fetch_places(skills: Any, places: Any, loaded: bool) -> list[dict[str
     if not isinstance(items, list):
         return None
     return [item for item in items if isinstance(item, dict)]
+
+
+async def _fetch_ledger(skills: Any) -> list[dict[str, Any]] | None:
+    client = getattr(skills, "client", None) if skills is not None else None
+    storage_ledger = getattr(client, "storage_ledger", None)
+    if not callable(storage_ledger):
+        return None
+    try:
+        data = await asyncio.wait_for(storage_ledger(), timeout=SNAPSHOT_LEDGER_TIMEOUT)
+    except Exception:  # noqa: BLE001
+        return None
+    items = data.get("items") if isinstance(data, dict) else None
+    if not isinstance(items, list):
+        return None
+    return [item for item in items if isinstance(item, dict)]
+
+
+def _render_storage_ledger(items: list[dict[str, Any]] | None) -> str:
+    lines = ["【仓储台账】"]
+    if items is None:
+        lines.append("- 仓储台账：未知（读不到执行层台账）")
+        return "\n".join(lines)
+    if not items:
+        lines.append("- 仓储台账：暂无（打开或存取过的容器会自动记下）")
+        return "\n".join(lines)
+    for item in items[:SNAPSHOT_MAX_LEDGER]:
+        label = str(item.get("label") or "").strip() or "容器"
+        category = str(item.get("category") or "general")
+        category_label = _STORAGE_CATEGORY_LABELS.get(category, category)
+        contents = item.get("lastContents") if isinstance(item.get("lastContents"), dict) else None
+        if contents:
+            parts = []
+            for name, count in list(contents.items())[:SNAPSHOT_MAX_LEDGER_ITEMS]:
+                parts.append(f"{name}×{count}")
+            content_text = "、".join(parts)
+            if len(contents) > len(parts):
+                content_text += f" 等 {len(contents)} 种"
+        else:
+            content_text = "内容未记录"
+        seen = str(item.get("lastSeenAt") or "").strip()
+        seen_text = f"，最近查看 {seen[:16].replace('T', ' ')} UTC" if seen else ""
+        lines.append(
+            f"- {label}（{category_label}）：({item.get('x')}, {item.get('y')}, {item.get('z')})"
+            f" 有 {content_text}{seen_text}"
+        )
+    if len(items) > SNAPSHOT_MAX_LEDGER:
+        lines.append(f"  …共 {len(items)} 个")
+    return "\n".join(lines)
 
 
 async def _fetch_task_status(skills: Any) -> dict[str, Any] | None:
@@ -716,16 +779,18 @@ async def collect_snapshot(
     async def _none() -> None:
         return None
 
-    inventory, observed, places_value, task_data = await asyncio.gather(
+    inventory, observed, places_value, ledger_value, task_data = await asyncio.gather(
         _fetch_inventory(skills) if connected else _none(),
         _fetch_observe(skills) if connected else _none(),
         _fetch_places(skills, places, places_loaded),
+        _fetch_ledger(skills),
         _fetch_task_status(skills),
     )
     sections = [
         _render_self(status),
         _render_inventory(inventory, connected),
         _render_surroundings(observed, connected, places_value, config),
+        _render_storage_ledger(ledger_value),
         _render_doing(mgr, task_data, stamp, goals),
         _render_activity(activity),
         _render_failure(mgr, task_data),

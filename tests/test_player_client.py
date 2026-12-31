@@ -229,6 +229,7 @@ def test_body_client_uses_only_whitelist_routes_and_payloads():
         )["ok"] is True
         assert asyncio.run(client.task_status())["ok"] is True
         assert asyncio.run(client.task_cancel("r1", "玩家叫停"))["ok"] is True
+        assert asyncio.run(client.storage_ledger())["ok"] is True
         assert asyncio.run(client.l2_actions())["ok"] is True
         assert asyncio.run(
             client.l2_run(
@@ -255,6 +256,7 @@ def test_body_client_uses_only_whitelist_routes_and_payloads():
             }),
             ("GET", "/tasks/status", None),
             ("POST", "/tasks/cancel", {"run_id": "r1", "reason": "玩家叫停"}),
+            ("GET", "/storage/ledger", None),
             ("GET", "/l2/actions", None),
             ("POST", "/l2/run", {
                 "action": "dig_block",
@@ -267,7 +269,7 @@ def test_body_client_uses_only_whitelist_routes_and_payloads():
         # + 主动下线 quit / 叫醒上线 login + T3 任务目录/提交/查询/取消 + ADR 0002 L2 动作目录/执行）；
         # 不冒称 /nav、/command、/host、截图等尚未实现的能力可用
         public = {name for name in dir(McagentBodyClient) if not name.startswith("_")}
-        assert public == {"health", "status", "chat", "move", "stop", "turn", "swim", "shield", "walk_through_door", "inventory", "sort_inventory", "equip", "toss", "eat", "interact", "follow", "flee", "quit", "login", "task_catalog", "task_run", "task_status", "task_cancel", "l2_actions", "l2_run"}
+        assert public == {"health", "status", "chat", "move", "stop", "turn", "swim", "shield", "walk_through_door", "inventory", "sort_inventory", "equip", "toss", "eat", "interact", "follow", "flee", "quit", "login", "task_catalog", "task_run", "task_status", "task_cancel", "storage_ledger", "l2_actions", "l2_run"}
     finally:
         srv.close()
 

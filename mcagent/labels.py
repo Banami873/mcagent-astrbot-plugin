@@ -20,6 +20,7 @@ TASK_LABELS = {
     "item.give": "送东西",
     "storage.deposit": "存放物品",
     "storage.withdraw": "取物品",
+    "storage.organize": "整理仓储",
     "breed.animals": "繁殖动物",
     "shear.sheep": "剪羊毛",
 }

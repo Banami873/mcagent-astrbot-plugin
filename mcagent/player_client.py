@@ -422,6 +422,12 @@ class McagentBodyClient(_LoopbackClient):
     async def task_status(self) -> dict[str, Any]:
         return await self._request("GET", "/tasks/status")
 
+    async def storage_ledger(self, category: str | None = None) -> dict[str, Any]:
+        path = "/storage/ledger"
+        if category:
+            path = f"{path}?category={category}"
+        return await self._request("GET", path)
+
     async def task_cancel(self, run_id: str, reason: str = "cancelled") -> dict[str, Any]:
         payload = {"run_id": str(run_id), "reason": str(reason)}
         return await self._request("POST", "/tasks/cancel", payload)
