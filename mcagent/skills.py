@@ -1398,7 +1398,7 @@ class CharacterSkills:
         regions_line = self._regions_text()
         if regions_line:
             lines.append(regions_line)
-        lines.append("参数带（可选）可省略；enum 只能取列出的值。用 mc_do(action=任务名, params={...}) 提交，结果与缺料报价用 mc_task(action=status) 查看。")
+        lines.append("参数带（可选）可省略；enum 只能取列出的值。用 mc_do(action=任务名, params={...}) 提交，结果与缺料报价用 mc_task(action=status) 查看；多件事按顺序做可用 mc_task(action=plan, plan=[{task, params}, ...], text=一句说明) 串成一个计划，做完一步自动接下一步。")
         return "\n".join(lines)
 
     def _regions_text(self) -> str:
@@ -2280,13 +2280,23 @@ class CharacterSkills:
                 out += f"；{launch}"
         return out
 
-    async def task_plan(self, plan: Any, task_id: str | None = None) -> str:
-        """按任务目录校验并替换当前目标的计划步骤；不合法直接拒绝并说明原因。"""
+    async def task_plan(
+        self,
+        plan: Any,
+        task_id: str | None = None,
+        *,
+        description: str = "",
+        requester: str = "",
+        origin_kind: str = "",
+        origin_ref: str = "",
+        source: str = "user",
+    ) -> str:
+        """按任务目录校验计划步骤：已有进行中目标时替换其计划，没有时用计划新建目标并自动推进。"""
 
         if self.goals is None:
-            return "现在没有可修改的目标记录。"
+            return "现在没有可用的目标记录。"
         goal = self._goal_target(task_id)
-        if goal is None:
+        if goal is None and task_id:
             return "现在没有进行中的目标，不能改计划。"
         client = self._task_client()
         if client is None:
@@ -2301,6 +2311,40 @@ class CharacterSkills:
         steps, err = validate_plan(plan, tasks)
         if err:
             return f"拒绝：计划不合法：{err}"
+        if goal is None:
+            for index, step in enumerate(steps, 1):
+                probe = dict(step.get("params") or {})
+                _, scope_error = self._resolve_task_scope(probe, task=step.get("task"))
+                if scope_error:
+                    reason_text = str(scope_error).strip()
+                    if reason_text.startswith("拒绝："):
+                        reason_text = reason_text[3:].strip()
+                    return f"拒绝：第 {index} 步「{step.get('title')}」{reason_text}{_INTERNAL_NOTE}"
+            desc = str(description or "").strip() or "、".join(step["title"] for step in steps)
+            try:
+                result = self.goals.create_goal(
+                    description=desc,
+                    source=source,
+                    priority=0,
+                    requester=requester or "unknown",
+                    origin_kind=origin_kind,
+                    origin_ref=origin_ref,
+                    steps=steps,
+                    auto_advance=True,
+                )
+            except Exception:  # noqa: BLE001
+                return "没开始计划：目标记录暂时不可用。"
+            if not result.ok or not isinstance(result.goal, dict):
+                return f"没开始计划：{result.message}"
+            titles = " → ".join(step["title"] for step in steps)
+            if result.goal.get("status") == "queued":
+                return (
+                    f"现在正忙，计划「{desc}」已排入目标队列（第 {result.position} 位），"
+                    "等前面的目标完成后自动开始。"
+                )
+            launch = await self._advance_goal(result.goal["goal_id"])
+            tail = f"；{launch}" if launch else f"；第 1 步等待执行：{steps[0]['title']}"
+            return f"已按计划开始，共 {len(steps)} 步：{titles}{tail}"
         try:
             result = self.goals.set_plan(goal["goal_id"], steps)
         except Exception:  # noqa: BLE001
