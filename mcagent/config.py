@@ -16,6 +16,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Mapping
 
+from .outbound import OutboundConfig
+
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 TOKEN_ENV_DEFAULT = "MCAGENT_TOKEN"
 MC_PLATFORM_ID = "mcagent_mc"
@@ -194,6 +196,7 @@ class Config:
     mc_chat: MCChatConfig = field(default_factory=MCChatConfig)
     autonomy: AutonomyConfig = field(default_factory=AutonomyConfig)
     player_client: PlayerClientConfig = field(default_factory=PlayerClientConfig)
+    outbound: OutboundConfig = field(default_factory=OutboundConfig)
     command_table_path: str = ""
     data_dir: str = ""
 
@@ -299,6 +302,7 @@ def load_config(raw: Mapping[str, Any] | None, env: Mapping[str, str] | None = N
     mc_chat_raw = dict(raw.get("mc_chat") or {})
     autonomy_raw = dict(raw.get("autonomy") or {})
     player_raw = dict(raw.get("player_client") or {})
+    outbound_raw = dict(raw.get("outbound") or {})
 
     token_env = str(link_raw.get("token_env") or TOKEN_ENV_DEFAULT).strip() or TOKEN_ENV_DEFAULT
     token = str(link_raw.get("token") or "").strip() or str(env.get(token_env, "") or "").strip()
@@ -431,6 +435,21 @@ def load_config(raw: Mapping[str, Any] | None, env: Mapping[str, str] | None = N
             places=_parse_places(player_raw.get("places")),
             regions=_parse_regions(player_raw.get("regions")),
             regions_whitelist=_as_bool(player_raw.get("regions_whitelist"), True),
+        ),
+        outbound=OutboundConfig(
+            enabled=_as_bool(outbound_raw.get("enabled"), True),
+            max_segments_per_turn=_as_int(
+                outbound_raw.get("max_segments_per_turn"), 1, "outbound.max_segments_per_turn"
+            ),
+            max_chars_per_message=_as_int(
+                outbound_raw.get("max_chars_per_message"), 256, "outbound.max_chars_per_message"
+            ),
+            min_interval_seconds=_as_float(
+                outbound_raw.get("min_interval_seconds"), 0.5, "outbound.min_interval_seconds"
+            ),
+            coalesce_window_seconds=_as_float(
+                outbound_raw.get("coalesce_window_seconds"), 0.5, "outbound.coalesce_window_seconds"
+            ),
         ),
         command_table_path=str(raw.get("command_table_path") or "").strip(),
         data_dir=str(raw.get("data_dir") or "").strip(),
@@ -601,6 +620,14 @@ def validate_config(cfg: Config) -> None:
 
     if not (16 <= cfg.limits.chat_max_length <= 2000):
         raise ConfigError("limits.chat_max_length 必须在 16–2000 之间")
+    if not (1 <= cfg.outbound.max_segments_per_turn <= 5):
+        raise ConfigError("outbound.max_segments_per_turn 必须在 1–5 之间")
+    if not (16 <= cfg.outbound.max_chars_per_message <= 2000):
+        raise ConfigError("outbound.max_chars_per_message 必须在 16–2000 之间")
+    if not (0.0 <= cfg.outbound.min_interval_seconds <= 60.0):
+        raise ConfigError("outbound.min_interval_seconds 必须在 0–60 之间")
+    if not (0.0 <= cfg.outbound.coalesce_window_seconds <= 30.0):
+        raise ConfigError("outbound.coalesce_window_seconds 必须在 0–30 之间")
     if cfg.limits.qq_to_mc_rate <= 0 or cfg.limits.mc_to_qq_rate <= 0:
         raise ConfigError("聊天限速必须大于 0")
     if cfg.limits.event_queue_max < 10:
