@@ -25,7 +25,8 @@ from .combo import expand_template, templates_text
 from .goals import validate_plan
 from .labels import status_label, task_label, tool_label
 from .link.server import LinkRemoteError, LinkTimeout
-from .notifications import blocked_summary, translate_reason
+from .notifications import blocked_summary
+from .sanitize import drop_data_fields, failure_text, strip_engineering_fields, translate_reason
 from .places import format_places_for_llm, merge_places, place_line
 from .player_client import (
     PlayerClientError,
@@ -107,7 +108,6 @@ STATE_LABELS = {
 }
 
 
-_INTERNAL_NOTE = "（内部提示：对玩家请用自然的话说，不要原样念参数名、任务名或错误码。）"
 _SETTLED_STATUSES = ("completed", "failed", "stopped", "rejected", "missing_skill")
 
 
@@ -159,6 +159,16 @@ class CharacterSkills:
             self.audit.write(record)
         except Exception:  # noqa: BLE001
             pass
+
+    def _failure(self, category: str, *, prefix: str = "没做成") -> str:
+        """按配置生成对外失败句（类别 + 对外话），不暴露异常原文。"""
+
+        return failure_text(category, self.config, prefix=prefix)
+
+    def _reason_text(self, reason: Any, *, strict: bool = True) -> str:
+        """把失败原因代码翻成对外文案；strict 时未命中不回退原值。"""
+
+        return translate_reason(reason, self.config, strict=strict)
 
     def _sync_goal_for_task(
         self, task_id: str, *, result_data: Any = None, result_reason: str = ""
@@ -372,8 +382,8 @@ class CharacterSkills:
 
         marked = self.tasks.mark_unknown(task_id, reason)
         if not marked.ok:
-            return f"没做成：结果没能记下来（{marked.message}）。"
-        return f"结果不确定（{reason}）。没有重发，我先核对一下有没有到达 {target}。"
+            return "没做成：这一步的结果没能记下来，先核对一下现在的实际情况。"
+        return f"结果不确定（{self._reason_text(reason)}）。没有重发，我先核对一下有没有到达 {target}。"
 
     async def _verify_unknown(
         self, task_id: str, target: tuple[float, float, float], range_radius: int
@@ -385,7 +395,7 @@ class CharacterSkills:
         reached = distance(pos, target) <= float(range_radius) + 1.0
         resolved = self.tasks.resolve_unknown(task_id, verified="already_done" if reached else "not_done")
         if not resolved.ok:
-            return f"结果不确定，核对结果也没记下来（{resolved.message}）。"
+            return "结果不确定，核对结果也没记下来，先核对一下现在的实际情况。"
         if reached:
             return "我核对过了：已经到目标附近了。"
         return "我核对过了：还没到目标，先停在这里等确认（不会自动重发）。"
@@ -396,8 +406,8 @@ class CharacterSkills:
             data = await self.client.status()
         except PlayerClientTimeout:
             return "角色状态查询超时，当前状态未知"
-        except PlayerClientError as exc:
-            return f"角色状态不可用：{exc}"
+        except PlayerClientError:
+            return self._failure("unavailable", prefix="角色状态不可用")
         return format_status(data)
 
     # ------------------------------------------------------------------ offline / wake (主动下线 + 叫醒)
@@ -463,7 +473,7 @@ class CharacterSkills:
                 updated = latest.get("updated_at")
                 if not isinstance(updated, (int, float)) or time.time() - float(updated) <= 1800:
                     label = task_label(latest.get("task_name") or latest.get("goal"))
-                    detail = blocked_summary(None, latest.get("reason") or "blocked")
+                    detail = blocked_summary(None, latest.get("reason") or "blocked", self.config)
                     return f"- 上一件事：{label}（停下了：{detail}）。"
             return "- 你现在没在做事。"
         label = task_label(task.get("task_name") or task.get("goal"))
@@ -484,17 +494,18 @@ class CharacterSkills:
             result = str(run.get("result_status") or "")
             reason = str(run.get("result_reason") or run.get("cancelled") or task.get("reason") or "")
             if result == "blocked":
-                detail = blocked_summary(run.get("result_data"), reason or "blocked")
+                detail = blocked_summary(run.get("result_data"), reason or "blocked", self.config)
                 return f"- 你正在做的事：{label}（停下了：{detail}）。"
             if result == "succeeded":
                 return f"- 你正在做的事：{label}（刚做完）。"
-            return f"- 你正在做的事：{label}（{status_label(result)}：{translate_reason(reason)}）。"
+            return f"- 你正在做的事：{label}（{status_label(result)}：{self._reason_text(reason)}）。"
         if run_state == "suspended" or str(task.get("run_status") or "") == "suspended":
             return f"- 你正在做的事：{label}（被更高优先级的动作打断，稍后会自动接着做）。"
         if status == "paused":
             detail = blocked_summary(
                 run.get("result_data") if isinstance(run, dict) else None,
                 task.get("reason") or "blocked",
+                self.config,
             )
             return f"- 你正在做的事：{label}（停下了：{detail}）。"
         progress = _progress_text(run.get("progress")) if isinstance(run, dict) else ""
@@ -524,7 +535,7 @@ class CharacterSkills:
                 "task_status": active.get("status"),
             })
             return (
-                f"拒绝下线：还有未完成任务 {active.get('task_id')}（状态 {active.get('status')}），"
+                f"拒绝下线：还有一件事没做完（{status_label(active.get('status'))}），"
                 "先处理完或叫停后再下线"
             )
         if isinstance(status.get("motion"), dict):
@@ -541,7 +552,7 @@ class CharacterSkills:
             return "下线请求超时，角色是否已退出未知，请用角色状态核对后再决定，不要重复发送"
         except PlayerClientError as exc:
             self._audit({"kind": "character.offline.failed", "requester": requester, "reason": str(exc)})
-            return f"下线失败：{exc}"
+            return self._failure("rejected", prefix="下线失败")
         after = await self._read_status()
         after_state = connection_state(after) if after is not None else "unknown"
         if after is not None and after_state == "manual_exit":
@@ -586,7 +597,7 @@ class CharacterSkills:
         except PlayerClientError as exc:
             self._audit({"kind": "character.wake", "requester": requester, "ok": False, "reason": str(exc)})
             return {"ok": False, "already_online": False, "state": state,
-                    "message": f"叫醒上线失败：{exc}"}
+                    "message": self._failure("rejected", prefix="叫醒上线失败")}
         began = self._monotonic()
         last_state = "connecting"
         while True:
@@ -615,8 +626,8 @@ class CharacterSkills:
             result = await self.client.chat(cleaned)
         except PlayerClientTimeout:
             return "发言请求超时，是否已发出未知"
-        except PlayerClientError as exc:
-            return f"发言失败：{exc}"
+        except PlayerClientError:
+            return self._failure("rejected", prefix="发言失败")
         accepted = bool(result.get("accepted", True)) if isinstance(result, dict) else False
         self._audit({"kind": "character.say", "length": len(cleaned), "accepted": accepted})
         return "已在游戏内发言" if accepted else "服务端未接受发言"
@@ -645,7 +656,7 @@ class CharacterSkills:
             if existing["goal"] != goal:
                 return "拒绝：同号不同目标"
             if existing["status"] != "pending":
-                return f"任务 {tid} 已存在（状态 {existing['status']}），不重复执行"
+                return f"这件事已经在做了（{status_label(existing['status'])}），不重复执行"
         else:
             status = await self._read_status()
             if status is None or connection_state(status) != "connected":
@@ -685,47 +696,47 @@ class CharacterSkills:
         except PlayerClientTimeout:
             self._audit({"kind": "character.move.unknown", "task_id": tid, "reason": "timeout"})
             return await self._timeout_result(tid, (tx, ty, tz), radius)
-        except PlayerClientUnavailable as exc:
+        except PlayerClientUnavailable:
             self._audit({"kind": "character.move.unknown", "task_id": tid, "reason": "unavailable"})
-            return self._resolve_unknown(tid, (tx, ty, tz), radius, f"执行后端不可达：{exc}")
+            return self._resolve_unknown(tid, (tx, ty, tz), radius, "unavailable")
         except PlayerClientError as exc:
-            self.tasks.fail(tid, str(exc))
+            self.tasks.fail(tid, "backend_rejected")
             self._audit({"kind": "character.move.failed", "task_id": tid, "reason": str(exc)})
-            return f"移动失败：{exc}"
+            return self._failure("rejected", prefix="移动失败")
 
         outcome = str(result.get("result") or "") if isinstance(result, dict) else ""
         elapsed = result.get("elapsed_ms") if isinstance(result, dict) else None
         if outcome == "arrived":
             self.tasks.complete(tid, completed=1, remaining=0)
             self._audit({"kind": "character.move.completed", "task_id": tid, "elapsed_ms": elapsed})
-            return f"已到达目标附近（任务 {tid}{f'，耗时 {elapsed} ms' if elapsed is not None else ''}）"
+            return f"已到达目标附近{f'，耗时 {elapsed} ms' if elapsed is not None else ''}"
         if outcome == "stopped":
             task = self.tasks.get(tid)
             if task is not None and task["status"] in ACTIVE_STATUSES:
                 self.tasks.stop(tid)
             self._audit({"kind": "character.move.stopped", "task_id": tid})
-            return f"移动已被叫停（任务 {tid}）"
+            return "移动已被叫停"
         if outcome in {"timeout", "disconnected"}:
             self._audit({"kind": "character.move.unknown", "task_id": tid, "reason": outcome})
-            return self._resolve_unknown(tid, (tx, ty, tz), radius, f"后端返回 {outcome}")
+            return self._resolve_unknown(tid, (tx, ty, tz), radius, outcome)
         if outcome == "no_path":
             self.tasks.fail(tid, "no_path：没有可行路径（可能被完全封闭或无法到达）")
             self._audit({"kind": "character.move.failed", "task_id": tid, "reason": "no_path"})
-            return f"无法到达目标：没有可行路径（目标可能被完全封闭或不可到达），任务 {tid} 已停止"
+            return "无法到达目标：没有可行路径（目标可能被完全封闭或不可到达），已停止"
         if outcome == "stuck":
             replans = result.get("replans") if isinstance(result, dict) else None
             self.tasks.pause(tid, f"卡住：已改路重试 {replans if replans is not None else '?'} 次仍无位移")
             self._audit({"kind": "character.move.stuck", "task_id": tid, "replans": replans})
             return (
                 f"角色卡住了：原地无位移，已尝试改路重试 {replans if replans is not None else '?'} 次仍不通，"
-                f"任务 {tid} 已暂停并停止移动（需重新委托）"
+                "已暂停并停止移动（需重新委托）"
             )
         if outcome == "died":
             self.tasks.fail(tid, "角色死亡，任务已停止")
             self._audit({"kind": "character.move.died", "task_id": tid})
-            return f"角色死亡，任务 {tid} 已停止。已记录死亡位置；复活后需重新核对位置与背包才能接受新任务。"
-        self.tasks.fail(tid, f"未知结果 {outcome or 'empty'}")
-        return f"移动失败：后端返回未知结果 {outcome or '（空）'}"
+            return "角色死亡，这件事已停止。已记录死亡位置；复活后需重新核对位置与背包才能接受新任务。"
+        self.tasks.fail(tid, "unknown")
+        return self._failure("unknown", prefix="移动失败")
 
     async def _timeout_result(self, task_id: str, target: tuple[float, float, float], radius: int) -> str:
         text = self._resolve_unknown(task_id, target, radius, "后端响应超时")
@@ -739,8 +750,8 @@ class CharacterSkills:
             data = await self.client.inventory()
         except PlayerClientTimeout:
             return "背包查询超时，当前背包未知"
-        except PlayerClientError as exc:
-            return f"背包读取失败：{exc}"
+        except PlayerClientError:
+            return self._failure("unavailable", prefix="背包读取失败")
         return format_inventory(data)
 
     async def sort_inventory(self) -> str:
@@ -749,8 +760,8 @@ class CharacterSkills:
             result = await self.client.sort_inventory()
         except PlayerClientTimeout:
             return "背包整理超时，请先查看背包核对结果"
-        except PlayerClientError as exc:
-            return f"背包整理失败：{exc}"
+        except PlayerClientError:
+            return self._failure("rejected", prefix="背包整理失败")
         info = result.get("sorted") if isinstance(result, dict) else None
         inv = result.get("inventory") if isinstance(result, dict) else None
         merges = int(info.get("merges") or 0) if isinstance(info, dict) else 0
@@ -775,8 +786,8 @@ class CharacterSkills:
             return f"拒绝：未知装备位置 {dest}（可选：{'/'.join(EQUIP_DESTINATIONS)}）"
         try:
             result = await self.client.equip(name, dest)
-        except PlayerClientError as exc:
-            return f"装备失败：{exc}"
+        except PlayerClientError:
+            return self._failure("rejected", prefix="装备失败")
         self._audit({"kind": "character.equip", "item": name, "destination": dest})
         place = "主手" if dest == "hand" else dest
         return f"已把 {name} 装备到{place}"
@@ -793,8 +804,8 @@ class CharacterSkills:
             return "拒绝：丢弃数量必须是正整数"
         try:
             result = await self.client.toss(name, n)
-        except PlayerClientError as exc:
-            return f"丢弃失败：{exc}"
+        except PlayerClientError:
+            return self._failure("rejected", prefix="丢弃失败")
         remaining = None
         inv = result.get("inventory") if isinstance(result, dict) else None
         if isinstance(inv, dict) and isinstance(inv.get("items"), list):
@@ -809,8 +820,8 @@ class CharacterSkills:
         name = str(item).strip() if item else None
         try:
             result = await self.client.eat(name)
-        except PlayerClientError as exc:
-            return f"进食失败：{exc}"
+        except PlayerClientError:
+            return self._failure("rejected", prefix="进食失败")
         ate = result.get("ate") if isinstance(result, dict) else None
         eaten = ate.get("name") if isinstance(ate, dict) else (name or "食物")
         before = result.get("food_before") if isinstance(result, dict) else None
@@ -832,8 +843,8 @@ class CharacterSkills:
             return f"拒绝：位置 ({key}) 不在授权交互白名单内，未操作任何方块"
         try:
             result = await self.client.interact(bx, by, bz)
-        except PlayerClientError as exc:
-            return f"交互失败：{exc}"
+        except PlayerClientError:
+            return self._failure("rejected", prefix="交互失败")
         block = result.get("interacted") if isinstance(result, dict) else None
         block_name = block.get("name") if isinstance(block, dict) else "方块"
         self._audit({"kind": "character.interact", "target": key, "block": block_name})
@@ -848,8 +859,8 @@ class CharacterSkills:
         hold = max(1000, min(30000, hold))
         try:
             result = await self.client.shield(hold, offhand=bool(offhand))
-        except PlayerClientError as exc:
-            return f"举盾失败：{exc}"
+        except PlayerClientError:
+            return self._failure("rejected", prefix="举盾失败")
         observed = result.get("observed_ms") if isinstance(result, dict) else None
         self._audit({"kind": "character.shield", "hold_ms": hold, "observed_ms": observed})
         if observed is not None and int(observed) < 1000:
@@ -883,7 +894,7 @@ class CharacterSkills:
             if existing["goal"] != goal:
                 return "拒绝：同号不同目标"
             if existing["status"] != "pending":
-                return f"任务 {tid} 已存在（状态 {existing['status']}），不重复执行"
+                return f"这件事已经在做了（{status_label(existing['status'])}），不重复执行"
         else:
             status = await self._read_status()
             if status is None or connection_state(status) != "connected":
@@ -911,8 +922,9 @@ class CharacterSkills:
         try:
             await self.client.follow(name, range_radius=max(1, int(round(distance_limit))), timeout_ms=timeout_ms, request_id=tid)
         except PlayerClientError as exc:
-            self.tasks.fail(tid, f"跟随启动失败：{exc}")
-            return f"跟随失败：{exc}"
+            self.tasks.fail(tid, "backend_rejected")
+            self._audit({"kind": "character.follow.failed", "task_id": tid, "reason": str(exc)})
+            return self._failure("rejected", prefix="跟随失败")
 
         began = self._monotonic()
         streak = 0
@@ -923,13 +935,13 @@ class CharacterSkills:
             if status is None or connection_state(status) != "connected":
                 await self._safe_stop(tid)
                 self.tasks.fail(tid, "跟随中角色断线")
-                return f"跟随失败：角色断线（任务 {tid}）"
+                return "跟随失败：角色断线"
             motion = status.get("motion")
             if not isinstance(motion, dict) or motion.get("type") != "follow":
                 last_follow = status.get("last_follow") or {}
                 reason = last_follow.get("reason") if isinstance(last_follow, dict) else None
-                self.tasks.fail(tid, f"跟随中断：{reason or '目标离开或已停止'}")
-                return f"跟随中断（{reason or '目标离开或已停止'}），任务 {tid} 已停止"
+                self.tasks.fail(tid, str(reason or "stopped"))
+                return f"跟随中断：{self._reason_text(reason or 'stopped')}，已停止"
             dist = motion.get("distance")
             if dist is None:
                 streak = 0
@@ -941,13 +953,13 @@ class CharacterSkills:
                     await self._safe_stop(tid)
                     self.tasks.complete(tid, completed=1, remaining=0)
                     self._audit({"kind": "character.follow.completed", "task_id": tid, "distance": last_distance})
-                    return f"已跟上 {name}（距离 {last_distance:g} 格，任务 {tid} 完成）"
+                    return f"已跟上 {name}（距离 {last_distance:g} 格）"
             else:
                 streak = 0
         await self._safe_stop(tid)
         self.tasks.fail(tid, f"跟随超时（{total:g} 秒）")
         tail = f"，最后距离 {last_distance:g} 格" if last_distance is not None else ""
-        return f"跟随超时（{total:g} 秒{tail}），任务 {tid} 已停止"
+        return f"跟随超时（{total:g} 秒{tail}），已停止"
 
     async def _safe_stop(self, request_id: str | None = None) -> None:
         try:
@@ -960,8 +972,8 @@ class CharacterSkills:
 
         try:
             result = await self.client.flee(timeout_ms=int(timeout_ms) if timeout_ms else 5000)
-        except PlayerClientError as exc:
-            return f"避险失败：{exc}"
+        except PlayerClientError:
+            return self._failure("rejected", prefix="避险失败")
         if not isinstance(result, dict) or not result.get("fled"):
             return "附近没有检测到需要躲避的危险方块，未移动"
         threat = result.get("threat") or {}
@@ -983,8 +995,8 @@ class CharacterSkills:
             result = await self.client.turn(tx, ty, tz)
         except PlayerClientTimeout:
             return "转向超时，朝向未知，请用角色状态核对"
-        except PlayerClientError as exc:
-            return f"转向失败：{exc}"
+        except PlayerClientError:
+            return self._failure("rejected", prefix="转向失败")
         yaw = result.get("yaw_deg") if isinstance(result, dict) else None
         self._audit({"kind": "character.turn", "target": [tx, ty, tz], "yaw_deg": yaw})
         if yaw is not None:
@@ -1022,7 +1034,7 @@ class CharacterSkills:
             return "游泳超时，结果未知，请用角色状态核对位置后再决定是否重试"
         except PlayerClientError as exc:
             self._audit({"kind": "character.swim.failed", "task_id": tid, "reason": str(exc)})
-            return f"游泳失败：{exc}"
+            return self._failure("rejected", prefix="游泳失败")
         outcome = str(result.get("result") or "") if isinstance(result, dict) else ""
         if outcome == "arrived":
             self._audit({"kind": "character.swim.arrived", "task_id": tid})
@@ -1153,7 +1165,8 @@ class CharacterSkills:
             else:
                 return f"未能{'新增' if act == 'add' else '修改'}地点：{clean_chat(getattr(exc, 'message', '') or str(exc), 200)}"
         except Exception as exc:  # noqa: BLE001
-            return f"未能登记地点：{str(exc)[:120]}"
+            self._audit({"kind": "character.place.set", "action": act, "name": place_name, "error": str(exc)[:120]})
+            return self._failure("unknown", prefix="未能登记地点")
         place = result.get("place") if isinstance(result, dict) else None
         outcome = str(result.get("action") or "") if isinstance(result, dict) else ""
         self._audit({"kind": "character.place.set", "action": outcome or act,
@@ -1196,7 +1209,8 @@ class CharacterSkills:
                 )
             return f"未能删除地点：{clean_chat(getattr(exc, 'message', '') or str(exc), 200)}"
         except Exception as exc:  # noqa: BLE001
-            return f"未能删除地点：{str(exc)[:120]}"
+            self._audit({"kind": "character.place.remove", "name": place_name, "error": str(exc)[:120]})
+            return self._failure("unknown", prefix="未能删除地点")
         self._audit({"kind": "character.place.remove", "name": place_name, "actor": actor, "source": source})
         return f"已删除地点「{place_name}」"
 
@@ -1231,7 +1245,7 @@ class CharacterSkills:
                         "message": "拒绝：同号不同目标"}
             if existing["status"] != "pending":
                 return {"ok": True, "arrived": False, "duplicate": True, "notify_qq": False,
-                        "message": f"任务 {tid} 已存在（状态 {existing['status']}），不重复执行、不重复汇报"}
+                        "message": f"这件事已经在做了（{status_label(existing['status'])}），不重复执行、不重复汇报"}
         else:
             status = await self._read_status()
             if status is None or connection_state(status) != "connected":
@@ -1287,7 +1301,7 @@ class CharacterSkills:
                 if a_out != "arrived":
                     self.tasks.fail(tid, f"door_approach_{a_out or 'unknown'}")
                     return {"ok": False, "arrived": False, "duplicate": False, "notify_qq": False,
-                            "message": f"前往{name}时没能走到授权门 ({dx},{dy},{dz}) 前（{a_out or '未知'}），未汇报到达"}
+                            "message": f"前往{name}时没能走到授权门 ({dx},{dy},{dz}) 前，未汇报到达"}
                 through = await self.client.walk_through_door(
                     dx, dy, dz, ex, float(dy), ez, timeout_ms=4000, request_id=f"{tid}-d{idx}"
                 )
@@ -1295,7 +1309,7 @@ class CharacterSkills:
                     why = str(through.get("result") or "unknown") if isinstance(through, dict) else "unknown"
                     self.tasks.fail(tid, f"door_{why}")
                     return {"ok": False, "arrived": False, "duplicate": False, "notify_qq": False,
-                            "message": f"前往{name}时没能通过授权门 ({dx},{dy},{dz})：{why}，未汇报到达"}
+                            "message": f"前往{name}时没能通过授权门 ({dx},{dy},{dz})，未汇报到达"}
                 anchor = (ex, float(dy), ez)
             result = await self.client.move(
                 tx, ty, tz, range_radius=radius, timeout_ms=wait_ms, request_id=tid,
@@ -1305,15 +1319,15 @@ class CharacterSkills:
             return {"ok": False, "arrived": False, "duplicate": False, "notify_qq": False,
                     "message": f"前往{name}途中超时，结果未知，请先用角色状态核对位置，未汇报到达"}
         except PlayerClientError as exc:
-            self.tasks.fail(tid, str(exc))
+            self.tasks.fail(tid, "backend_rejected")
             self._audit({"kind": "character.commission.failed", "task_id": tid, "reason": str(exc)})
             return {"ok": False, "arrived": False, "duplicate": False, "notify_qq": False,
-                    "message": f"前往{name}失败：{exc}"}
+                    "message": self._failure("rejected", prefix=f"前往{name}失败")}
         outcome = str(result.get("result") or "") if isinstance(result, dict) else ""
         if outcome != "arrived":
             self.tasks.fail(tid, f"move_{outcome or 'unknown'}")
             return {"ok": False, "arrived": False, "duplicate": False, "notify_qq": False,
-                    "message": f"没能到达{name}（{outcome or '未知'}），未汇报到达"}
+                    "message": f"没能到达{name}，未汇报到达"}
         began = self._monotonic()
         stayed = 0.0
         left = False
@@ -1362,8 +1376,8 @@ class CharacterSkills:
             return "当前执行后端不支持任务目录（需要 mcagent-body）"
         try:
             data = await client.task_catalog()
-        except PlayerClientError as exc:
-            return f"任务目录不可用：{exc}"
+        except PlayerClientError:
+            return self._failure("unavailable", prefix="任务目录不可用")
         tasks = data.get("tasks") if isinstance(data, dict) else None
         if not isinstance(tasks, list) or not tasks:
             lines = ["暂无已注册任务（尚未实现、未启用或未通过冒烟）"]
@@ -1675,14 +1689,14 @@ class CharacterSkills:
             return "没做成：任务来源不对。"
         name = str(task or "").strip()
         if not name or len(name) > 64 or not TASK_NAME_RE.match(name):
-            return f"没做成：这个任务名我不认识。{_INTERNAL_NOTE}"
+            return "没做成：这个任务名我不认识。"
         payload = {} if params is None else params
         if not isinstance(payload, dict):
-            return f"没做成：参数格式不对。{_INTERNAL_NOTE}"
+            return "没做成：参数格式不对。"
         try:
             canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
         except (TypeError, ValueError):
-            return f"没做成：参数没法处理。{_INTERNAL_NOTE}"
+            return "没做成：参数没法处理。"
         if len(canonical) > 2000:
             return "没做成：参数太多了。"
         anchor = payload.get("anchor")
@@ -1694,7 +1708,7 @@ class CharacterSkills:
         exec_payload = dict(payload)
         scope, scope_error = self._resolve_task_scope(exec_payload, place_list=place_list, task=name)
         if scope_error:
-            return f"{_plain_error(scope_error)}{_INTERNAL_NOTE}"
+            return _plain_error(scope_error)
         tid = str(task_id or f"char-task-{uuid.uuid4().hex[:8]}").strip()
         if not tid or len(tid) > 128:
             return "没做成：任务编号不对。"
@@ -1778,16 +1792,16 @@ class CharacterSkills:
         except PlayerClientTimeout:
             self.tasks.set_run_status(tid, "unknown")
             self._audit({"kind": "character.task.unknown", "task_id": tid, "reason": "timeout"})
-            return await self._task_unknown(tid, "侧车受理超时")
+            return await self._task_unknown(tid, "timeout")
         except PlayerClientUnavailable as exc:
             self.tasks.set_run_status(tid, "unknown")
-            self._audit({"kind": "character.task.unknown", "task_id": tid, "reason": "unavailable"})
-            return await self._task_unknown(tid, f"执行后端不可达：{exc}")
+            self._audit({"kind": "character.task.unknown", "task_id": tid, "reason": "unavailable", "detail": str(exc)[:160]})
+            return await self._task_unknown(tid, "unavailable")
         except PlayerClientError as exc:
-            self.tasks.apply_run_result(tid, status="failed", reason=str(exc))
+            self.tasks.apply_run_result(tid, status="failed", reason="backend_rejected")
             self._sync_goal_for_task(tid)
-            self._audit({"kind": "character.task.failed", "task_id": tid, "reason": str(exc)})
-            return f"没做成：提交被拒绝了。{_INTERNAL_NOTE}（{exc}）"
+            self._audit({"kind": "character.task.failed", "task_id": tid, "reason": "backend_rejected", "detail": str(exc)[:160]})
+            return self._failure("rejected")
         if isinstance(result, dict) and result.get("ok") is True:
             run_status = str(result.get("status") or "running")
             self.tasks.set_run_status(tid, run_status)
@@ -1817,10 +1831,10 @@ class CharacterSkills:
                 "task_id": tid, "task_name": name, "goal": goal, "status": "running",
             }
             return self._running_text(task, last_run)
-        self.tasks.apply_run_result(tid, status="failed", reason="侧车未受理")
+        self.tasks.apply_run_result(tid, status="failed", reason="not_accepted")
         self._sync_goal_for_task(tid)
         self._audit({"kind": "character.task.failed", "task_id": tid, "reason": "not_accepted"})
-        return "没做成：后端没有受理这件事。"
+        return self._failure("rejected")
 
     async def _wait_task_outcome(
         self, client: Any, task_id: str, run_id: str, *, wait_seconds: float | None = None
@@ -1886,10 +1900,10 @@ class CharacterSkills:
                 return f"{label}被打断了，稍后会自动接着做。"
             detail = format_task_result_data(result_data, result_reason or "blocked")
             if not detail:
-                detail = blocked_summary(result_data, result_reason or "blocked")
+                detail = blocked_summary(result_data, result_reason or "blocked", self.config)
             return f"{label}停下了：{detail}"
         if status == "failed":
-            return f"{label}没做成：{translate_reason(reason or result_reason)}"
+            return f"{label}没做成：{self._reason_text(reason or result_reason)}"
         if status == "stopped":
             return f"{label}被叫停了。"
         return ""
@@ -1924,7 +1938,7 @@ class CharacterSkills:
         task = self.tasks.get(task_id)
         if task is not None and task["status"] == "running":
             self.tasks.mark_unknown(task_id, reason)
-        return f"受理结果未知（{reason}）；没有重发，我先核对一下后端状态。"
+        return f"受理结果未知（{self._reason_text(reason)}）；没有重发，我先核对一下现在的实际情况。"
 
     async def task_status(self, task_id: str | None = None) -> str:
         if task_id:
@@ -1945,7 +1959,7 @@ class CharacterSkills:
         if run_id:
             client = self._task_client()
             if client is None:
-                notes.append("执行后端不支持任务状态查询")
+                notes.append("现在查不到这件事的最新进度")
             else:
                 try:
                     data = await client.task_status()
@@ -1954,7 +1968,7 @@ class CharacterSkills:
                     if isinstance(runs, list):
                         run = next((r for r in runs if isinstance(r, dict) and r.get("run_id") == run_id), None)
                     if run is None:
-                        notes.append("后端未找到该运行（可能已重启），不自动重发；请核对实际状态")
+                        notes.append("没查到这件事的最新进度（可能中断了），不会自动重做；先核对实际状态")
                     else:
                         run_reason = str(run.get("result_reason") or run.get("cancelled") or "")
                         sync_note = await self._sync_run_state(task, run)
@@ -2006,11 +2020,11 @@ class CharacterSkills:
                         if summaries:
                             tail = f"（共 {len(summaries)} 条）" if len(summaries) > 3 else ""
                             notes.append("待处理缺料：" + "；".join(summaries[:3]) + tail)
-                except PlayerClientError as exc:
-                    notes.append(f"后端状态查询失败：{exc}")
+                except PlayerClientError:
+                    notes.append(self._failure("unavailable", prefix="暂时查不到最新进度"))
         parts = [f"正在做的事：{task_label(task.get('task_name') or task.get('goal'))}（{status_label(task['status'])}）"]
         if task.get("reason"):
-            parts.append(f"原因：{translate_reason(task.get('reason'))}")
+            parts.append(f"原因：{self._reason_text(task.get('reason'))}")
         if task.get("last_verified_step"):
             parts.append(f"步骤：{task['last_verified_step']}")
         text = "；".join(parts)
@@ -2088,7 +2102,7 @@ class CharacterSkills:
                     }
                 )
             if str(run.get("result_status") or "").lower() == "blocked":
-                detail = blocked_summary(run.get("result_data"), run_reason)
+                detail = blocked_summary(run.get("result_data"), run_reason, self.config)
                 current = self.tasks.get(tid) or task
                 if detail and detail != str(current.get("notify_detail") or ""):
                     self.tasks.set_notify_detail(tid, detail)
@@ -2183,8 +2197,8 @@ class CharacterSkills:
             return "当前执行后端不支持任务目录，没法校验组合模板。"
         try:
             data = await client.task_catalog()
-        except PlayerClientError as exc:
-            return f"任务目录不可用，没法校验组合模板：{exc}"
+        except PlayerClientError:
+            return self._failure("unavailable", prefix="任务目录不可用，没法校验组合模板")
         tasks = data.get("tasks") if isinstance(data, dict) else None
         if not isinstance(tasks, list):
             tasks = []
@@ -2203,7 +2217,7 @@ class CharacterSkills:
             reason_text = str(scope_error).strip()
             if reason_text.startswith("拒绝："):
                 reason_text = reason_text[3:].strip()
-            return f"拒绝：{reason_text}{_INTERNAL_NOTE}"
+            return f"拒绝：{reason_text}"
         try:
             result = self.goals.create_goal(
                 description=description,
@@ -2303,8 +2317,8 @@ class CharacterSkills:
             return "当前执行后端不支持任务目录，没法校验计划。"
         try:
             data = await client.task_catalog()
-        except PlayerClientError as exc:
-            return f"任务目录不可用，没法校验计划：{exc}"
+        except PlayerClientError:
+            return self._failure("unavailable", prefix="任务目录不可用，没法校验计划")
         tasks = data.get("tasks") if isinstance(data, dict) else None
         if not isinstance(tasks, list):
             tasks = []
@@ -2319,7 +2333,7 @@ class CharacterSkills:
                     reason_text = str(scope_error).strip()
                     if reason_text.startswith("拒绝："):
                         reason_text = reason_text[3:].strip()
-                    return f"拒绝：第 {index} 步「{step.get('title')}」{reason_text}{_INTERNAL_NOTE}"
+                    return f"拒绝：第 {index} 步「{step.get('title')}」{reason_text}"
             desc = str(description or "").strip() or "、".join(step["title"] for step in steps)
             try:
                 result = self.goals.create_goal(
@@ -2389,8 +2403,8 @@ class CharacterSkills:
             return "当前执行后端不支持基本动作目录（需要 mcagent-body）"
         try:
             data = await client.l2_actions()
-        except PlayerClientError as exc:
-            return f"基本动作目录不可用：{exc}"
+        except PlayerClientError:
+            return self._failure("unavailable", prefix="基本动作目录不可用")
         actions = data.get("actions") if isinstance(data, dict) else None
         if not isinstance(actions, list) or not actions:
             return "暂无可用基本动作"
@@ -2564,14 +2578,14 @@ class CharacterSkills:
 
         name = str(action or "").strip()
         if not name or len(name) > 64 or not TASK_NAME_RE.match(name):
-            return f"没做成：这个动作/任务名我不认识。{_INTERNAL_NOTE}"
+            return "没做成：这个动作/任务名我不认识。"
         payload = {} if params is None else params
         if not isinstance(payload, dict):
-            return f"没做成：参数格式不对。{_INTERNAL_NOTE}"
+            return "没做成：参数格式不对。"
         try:
             canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
         except (TypeError, ValueError):
-            return f"没做成：参数没法处理。{_INTERNAL_NOTE}"
+            return "没做成：参数没法处理。"
         if len(canonical) > 2000:
             return "没做成：参数太多了。"
         if "." in name:
@@ -2584,8 +2598,8 @@ class CharacterSkills:
             return "没做成：现在没有能动的身体后端。"
         try:
             data = await client.l2_actions()
-        except PlayerClientError as exc:
-            return f"没做成：基本动作目录读不到。{_INTERNAL_NOTE}（{exc}）"
+        except PlayerClientError:
+            return self._failure("unavailable")
         actions = data.get("actions") if isinstance(data, dict) else None
         names = [
             str(item.get("name"))
@@ -2606,7 +2620,7 @@ class CharacterSkills:
             available = "、".join(names) or "无"
             role_available = "、".join(ROLE_ACTION_NAMES)
             return (
-                f"没做成：这个动作我不认识。{_INTERNAL_NOTE}"
+                f"没做成：这个动作我不认识。"
                 f"（未知基本动作 {name}；可用动作：{available}；可用角色动作：{role_available}；任务名带点，如 woodcut.gather）"
             )
         if name == "observe":
@@ -2618,7 +2632,7 @@ class CharacterSkills:
             return "我现在死了、还没复活，做不了。"
         prepared, scope, timeout_ms, prep_err = await self._prepare_l2_call(name, payload, status)
         if prep_err:
-            return f"{_plain_error(prep_err)}{_INTERNAL_NOTE}"
+            return _plain_error(prep_err)
         wait_ms = int(timeout_ms if timeout_ms is not None else _L2_DEFAULT_TIMEOUT_MS)
         wait_ms = max(1000, min(600000, wait_ms))
         verify: tuple[tuple[float, float, float], int] | None = None
@@ -2663,13 +2677,13 @@ class CharacterSkills:
                 name, prepared, scope=scope, timeout_ms=wait_ms, timeout=wait_ms / 1000.0 + 5.0
             )
         except PlayerClientTimeout:
-            return await self._l2_unknown_result(tid, name, "后端响应超时", verify)
+            return await self._l2_unknown_result(tid, name, "timeout", verify)
         except PlayerClientUnavailable as exc:
-            return await self._l2_unknown_result(tid, name, f"执行后端不可达：{exc}", verify)
+            return await self._l2_unknown_result(tid, name, "unavailable", verify, detail=str(exc))
         except PlayerClientError as exc:
-            self.tasks.fail(tid, str(exc))
-            self._audit({"kind": "character.l2.failed", "task_id": tid, "action": name, "reason": str(exc)[:120]})
-            return f"没做成：这一步被后端拒绝了。{_INTERNAL_NOTE}（{exc}）"
+            self.tasks.fail(tid, "backend_rejected")
+            self._audit({"kind": "character.l2.failed", "task_id": tid, "action": name, "reason": "backend_rejected", "detail": str(exc)[:120]})
+            return self._failure("rejected")
         return await self._handle_l2_receipt(tid, name, receipt, verify)
 
     async def _submit_registered_task(
@@ -2693,7 +2707,7 @@ class CharacterSkills:
         if name not in (task_names or []):
             available = "、".join(task_names or []) or "无"
             return (
-                f"没做成：这个任务现在做不了。{_INTERNAL_NOTE}"
+                f"没做成：这个任务现在做不了。"
                 f"（未注册或未启用的任务 {name}；可用任务：{available}）"
             )
         return await self.submit_task(
@@ -2729,8 +2743,8 @@ class CharacterSkills:
     async def _task_names(self, client: Any) -> tuple[list[str] | None, str]:
         try:
             data = await client.task_catalog()
-        except PlayerClientError as exc:
-            return None, f"任务目录不可用：{exc}"
+        except PlayerClientError:
+            return None, self._failure("unavailable", prefix="任务目录不可用")
         tasks = data.get("tasks") if isinstance(data, dict) else None
         if not isinstance(tasks, list):
             return [], ""
@@ -2742,14 +2756,21 @@ class CharacterSkills:
         action: str,
         reason: str,
         verify: tuple[tuple[float, float, float], int] | None = None,
+        *,
+        detail: str = "",
     ) -> str:
         marked = self.tasks.mark_unknown(task_id, reason[:160])
-        self._audit({"kind": "character.l2.unknown", "task_id": task_id, "action": action, "reason": reason[:120]})
+        record: dict[str, Any] = {
+            "kind": "character.l2.unknown", "task_id": task_id, "action": action, "reason": reason[:120],
+        }
+        if detail:
+            record["detail"] = detail[:160]
+        self._audit(record)
         if not marked.ok:
             return "这一步已经被叫停或结束了。"
         if verify is not None:
             return await self._verify_unknown(task_id, verify[0], verify[1])
-        return f"结果不确定（{reason}）。没有重发，先看看现在的实际情况再决定。"
+        return f"结果不确定（{self._reason_text(reason)}）。没有重发，先看看现在的实际情况再决定。"
 
     async def _handle_l2_receipt(
         self,
@@ -2780,31 +2801,35 @@ class CharacterSkills:
             if not stopped:
                 self.tasks.fail(task_id, reason)
             self._audit({"kind": "character.l2.interrupted", "task_id": task_id, "action": action, "reason": reason})
-            return f"被打断了：{translate_reason(reason)}" + (f"（{summary}）" if summary else "")
+            return f"被打断了：{self._reason_text(reason)}"
         if reason in ("timeout", "interrupted") and action in _L2_MUTATING_ACTIONS:
             return await self._l2_unknown_result(task_id, action, reason)
         if action == "go_to" and reason == "timeout":
             return await self._l2_unknown_result(task_id, action, reason, verify)
         self.tasks.fail(task_id, reason)
-        self._audit({"kind": "character.l2.failed", "task_id": task_id, "action": action, "reason": reason[:120]})
-        bits = []
+        record = {
+            "kind": "character.l2.failed", "task_id": task_id, "action": action, "reason": reason[:120],
+        }
         if isinstance(data, dict):
-            if data.get("required"):
-                bits.append(f"需要{tool_label(data['required'])}")
-            if data.get("detail"):
-                bits.append(str(data["detail"])[:200])
-            if isinstance(data.get("extra"), dict):
-                bits.append(self._compact_l2_data(data["extra"], limit=200))
+            detail = str(data.get("detail") or "").strip()
+            if detail:
+                record["detail"] = detail[:200]
+            if data.get("extra") is not None:
+                record["extra"] = self._compact_l2_data(data.get("extra"), limit=200)
+        self._audit(record)
+        bits = []
+        if isinstance(data, dict) and data.get("required"):
+            bits.append(f"需要{tool_label(data['required'])}")
         extra = "；".join(bit for bit in bits if bit)
-        tail = f"（内部提示：{extra}）" if extra else ""
-        return f"没做成：{translate_reason(reason)}{tail}"
+        tail = f"（{extra}）" if extra else ""
+        return f"没做成：{self._reason_text(reason)}{tail}"
 
-    @staticmethod
-    def _compact_l2_data(data: Any, limit: int = 1200) -> str:
+    def _compact_l2_data(self, data: Any, limit: int = 1200) -> str:
         if data is None:
             return ""
+        cleaned = strip_engineering_fields(data, drop_data_fields(self.config))
         try:
-            text = json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+            text = json.dumps(cleaned, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
         except (TypeError, ValueError):
             return ""
         if text in ("{}", "[]", "null"):
@@ -2839,13 +2864,13 @@ class CharacterSkills:
             receipt = await client.l2_run("observe", payload, timeout_ms=15000, timeout=20.0)
         except PlayerClientTimeout:
             return "观察超时，未拿到当前状态，请稍后再试"
-        except PlayerClientUnavailable as exc:
-            return f"观察失败：执行后端不可达（{exc}）"
-        except PlayerClientError as exc:
-            return f"观察失败：{exc}"
+        except PlayerClientUnavailable:
+            return self._failure("unavailable", prefix="观察失败")
+        except PlayerClientError:
+            return self._failure("rejected", prefix="观察失败")
         if not isinstance(receipt, dict) or receipt.get("ok") is not True:
             reason = receipt.get("reason") if isinstance(receipt, dict) else None
-            return f"观察失败：{reason or 'unknown_error'}"
+            return f"观察失败：{self._reason_text(reason or 'unknown_error')}"
         data = receipt.get("data") if isinstance(receipt.get("data"), dict) else {}
         status = data.get("status") if isinstance(data.get("status"), dict) else {}
         inventory = data.get("inventory") if isinstance(data.get("inventory"), dict) else {}

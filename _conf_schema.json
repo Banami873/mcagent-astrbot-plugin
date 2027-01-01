@@ -696,6 +696,37 @@
       }
     }
   },
+  "sanitize": {
+    "description": "工具返回清洗（模型可见对外文案与工程字段过滤）",
+    "type": "object",
+    "hint": "模型只看到玩家能听懂的失败类别与对外话，以及操作必需的令牌（如 window_id）；异常原文只进日志/审计。词表在这里配置，代码里不留常量。",
+    "items": {
+      "reason_labels": {
+        "description": "失败原因对外文案词表（JSON 对象）",
+        "type": "text",
+        "default": "",
+        "hint": "JSON 对象，键为失败原因代码（如 no_path），值为玩家能听懂的一句话；留空使用内置词表，可只写要覆盖的项。例如 {\"no_path\":\"前面过不去\"}。"
+      },
+      "failure_categories": {
+        "description": "异常失败类别与对外话（JSON 对象）",
+        "type": "text",
+        "default": "",
+        "hint": "JSON 对象，键为类别（timeout / unavailable / rejected / unknown），值为 {\"label\":\"类别名\",\"text\":\"对外话\"}；留空使用内置词表，可只写要覆盖的项。"
+      },
+      "generic_reason_text": {
+        "description": "未命中翻译时的通用对外句",
+        "type": "string",
+        "default": "执行失败",
+        "hint": "失败原因不在词表里时给模型看的通用句，不回退原始英文或内部值。"
+      },
+      "drop_data_fields": {
+        "description": "L2 回执里不展示的工程字段（JSON 数组）",
+        "type": "text",
+        "default": "",
+        "hint": "JSON 数组，例如 [\"request_id\",\"run_id\"]；留空使用内置列表。window_id 等操作必需令牌不允许被过滤。"
+      }
+    }
+  },
   "command_table_path": {
     "description": "命令分级表路径",
     "type": "string",

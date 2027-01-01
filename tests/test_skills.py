@@ -800,7 +800,7 @@ def test_go_offline_refuses_while_active_task_or_moving(env):
     assert submitted.ok
     env.client._status = connected_status()
     out = run(env.skills.go_offline(requester="u1"))
-    assert "拒绝下线" in out and "t-active" in out and "pending" in out
+    assert "拒绝下线" in out and "等待中" in out and "t-active" not in out
     assert not any(c[0] == "quit" for c in env.client.calls)
     assert env.audit.records[-1]["kind"] == "character.offline.denied"
     assert env.audit.records[-1]["reason"] == "active_task"
@@ -969,8 +969,8 @@ def test_submit_task_rejects_bad_input_offline_dead_and_second_task(env):
 def test_submit_task_backend_reject_and_ambiguous_result(env):
     env.client.task_run_exc = PlayerClientError("raw_coordinates_rejected")
     out = run(env.skills.submit_task("woodcut.gather", {"cells": [[1, 2, 3]]}, task_id="t1"))
-    assert "提交被拒绝了" in out
-    assert env.mgr.get("t1")["status"] == "failed"
+    assert "没做成" in out and "被拒绝" in out and "raw_coordinates_rejected" not in out
+    assert env.mgr.get("t1")["status"] == "failed" and env.mgr.get("t1")["reason"] == "backend_rejected"
 
     env.client.task_run_exc = PlayerClientTimeout("slow")
     out = run(env.skills.submit_task("woodcut.gather", {}, task_id="t2"))
@@ -983,7 +983,8 @@ def test_submit_task_backend_reject_and_ambiguous_result(env):
 
     env.client.task_run_exc = PlayerClientUnavailable("down")
     out = run(env.skills.submit_task("woodcut.gather", {}, task_id="t3"))
-    assert "执行后端不可达" in out and env.mgr.get("t3")["status"] == "unknown_result"
+    assert "联系不上身体" in out and "down" not in out
+    assert env.mgr.get("t3")["status"] == "unknown_result"
 
 
 def test_task_status_syncs_backend_result_and_handles_restart(env):
@@ -1012,7 +1013,7 @@ def test_task_status_syncs_backend_result_and_handles_restart(env):
     run(env.skills.submit_task("mine.collect", {}, task_id="t3"))
     env.client.task_status_result = {"runs": [], "active": None, "suspended": []}
     out = run(env.skills.task_status("t3"))
-    assert "后端未找到该运行" in out and "不自动重发" in out
+    assert "没查到这件事的最新进度" in out and "不会自动重做" in out
     assert env.mgr.get("t3")["status"] == "running"
 
     assert "没找到这件事的记录" in run(env.skills.task_status("ghost"))
@@ -1196,9 +1197,11 @@ def test_run_do_maps_failed_receipt_and_unknown_outcomes(env):
     }
     before = {t["task_id"] for t in env.mgr.list_tasks()}
     out = run(env.skills.run_do("dig_block", {"x": 0, "y": 64, "z": 0}))
-    assert "没做成" in out and "目标方块受保护" in out and "受保护方块" in out
+    assert "没做成" in out and "目标方块受保护" in out
+    assert "受保护方块不能破坏" not in out and "内部提示" not in out
     row = _only_new_task(env, before)
     assert row["status"] == "failed" and row["reason"] == "protected_block"
+    assert any(r.get("detail") == "受保护方块不能破坏: bedrock" for r in env.audit.records)
 
     before = {t["task_id"] for t in env.mgr.list_tasks()}
     env.client.l2_run_exc = PlayerClientTimeout("slow")
@@ -1219,7 +1222,7 @@ def test_run_do_maps_failed_receipt_and_unknown_outcomes(env):
     before = {t["task_id"] for t in env.mgr.list_tasks()}
     env.client.l2_run_exc = PlayerClientError("unknown_action")
     out = run(env.skills.run_do("dig_block", {"x": 0, "y": 64, "z": 0}))
-    assert "这一步被后端拒绝了" in out and "unknown_action" in out
+    assert "没做成" in out and "被拒绝" in out and "unknown_action" not in out
     assert _only_new_task(env, before)["status"] == "failed"
     env.client.l2_run_exc = None
 
@@ -1429,7 +1432,7 @@ def test_observe_formats_status_inventory_and_entities_without_root_task(env):
         "ok": False, "action": "observe", "status": "failed", "summary": "observe 失败: not_connected",
         "reason": "not_connected", "at": 1, "data": {},
     }
-    assert "观察失败：not_connected" in run(env.skills.observe())
+    assert "观察失败：角色未连接" in run(env.skills.observe())
     env.client.l2_run_exc = PlayerClientTimeout("slow")
     assert "观察超时" in run(env.skills.observe())
 
@@ -1825,7 +1828,7 @@ def test_task_status_without_new_fields_output_is_unchanged(env):
         "runs": [], "active": None, "suspended": [], "needs": [{"summary": "缺料摘要"}],
     }
     out = run(env.skills.task_status("ts-missing"))
-    assert "后端未找到该运行" in out and "不自动重发" in out
+    assert "没查到这件事的最新进度" in out and "不会自动重做" in out
     assert "缺料摘要" in out
     # 只读展示：不触发任何 ack/取消等写动作
     assert {c[0] for c in env.client.calls} <= {"task_run", "task_status", "status"}

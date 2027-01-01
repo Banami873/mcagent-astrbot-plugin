@@ -11,7 +11,8 @@ import time
 from typing import Any
 
 from .labels import TASK_LABELS, status_label
-from .notifications import blocked_summary, translate_reason
+from .notifications import blocked_summary
+from .sanitize import translate_reason
 from .places import place_line
 from .player_client import connection_state, self_position
 from .skills import _progress_text, region_parts
@@ -482,7 +483,7 @@ def _step_title(step: dict[str, Any]) -> str:
     return str(step.get("title") or TASK_LABELS.get(task, "这件事"))
 
 
-def _goal_summary(goals: Any) -> tuple[str, str, str]:
+def _goal_summary(goals: Any, config: Any = None) -> tuple[str, str, str]:
     """把当前目标、计划与步骤渲染成快照的三行值；读不到时如实写暂无。"""
 
     if goals is None:
@@ -540,7 +541,7 @@ def _goal_summary(goals: Any) -> tuple[str, str, str]:
     )
     if blocked:
         reason = str(current.get("reason") or goal.get("reason") or "").strip()
-        step_text += "；卡在：" + (translate_reason(reason) if reason else "条件不满足")
+        step_text += "；卡在：" + (translate_reason(reason, config) if reason else "条件不满足")
     else:
         step_text += "；卡在：暂无"
     attempts = _as_int(current.get("attempts"))
@@ -565,9 +566,9 @@ def _goal_summary(goals: Any) -> tuple[str, str, str]:
     return goal_text, plan_text, step_text
 
 
-def _render_doing(mgr: Any, task_data: Any, now: float, goals: Any = None) -> str:
+def _render_doing(mgr: Any, task_data: Any, now: float, goals: Any = None, config: Any = None) -> str:
     lines = ["【正在做的事】"]
-    goal_text, plan_text, step_text = _goal_summary(goals)
+    goal_text, plan_text, step_text = _goal_summary(goals, config)
     rows = _task_rows(mgr)
     if rows is None:
         lines.extend([
@@ -598,6 +599,7 @@ def _render_doing(mgr: Any, task_data: Any, now: float, goals: Any = None) -> st
                 detail = blocked_summary(
                     run.get("result_data") if isinstance(run, dict) else None,
                     latest.get("reason") or "blocked",
+                    config,
                 )
                 current = f"暂无（上一件事：{_task_label(latest)}停下了：{detail}）"
                 progress = (
@@ -632,13 +634,13 @@ def _render_doing(mgr: Any, task_data: Any, now: float, goals: Any = None) -> st
         result = str(run.get("result_status") or "")
         reason = str(run.get("result_reason") or run.get("cancelled") or task.get("reason") or "")
         if result == "blocked":
-            detail = blocked_summary(run.get("result_data"), reason or "blocked")
+            detail = blocked_summary(run.get("result_data"), reason or "blocked", config)
             current = f"{label}（停下了：{detail}）"
             stop_reason = detail
         elif result == "succeeded":
             current = f"{label}（刚做完）"
         else:
-            detail = translate_reason(reason)
+            detail = translate_reason(reason, config, strict=True)
             current = f"{label}（{_safe_status_label(result)}：{detail}）"
             stop_reason = detail
         progress = _progress_text(run.get("progress")) or "暂无"
@@ -653,6 +655,7 @@ def _render_doing(mgr: Any, task_data: Any, now: float, goals: Any = None) -> st
         detail = blocked_summary(
             run.get("result_data") if isinstance(run, dict) else None,
             task.get("reason") or "blocked",
+            config,
         )
         current = f"{label}（停下了）"
         stop_reason = detail
@@ -705,7 +708,7 @@ def _tried_methods(run: Any) -> str:
     return "；".join(parts) if parts else "暂无"
 
 
-def _render_failure(mgr: Any, task_data: Any) -> str:
+def _render_failure(mgr: Any, task_data: Any, config: Any = None) -> str:
     lines = ["【最近失败】"]
     rows = _task_rows(mgr)
     if rows is None:
@@ -747,10 +750,11 @@ def _render_failure(mgr: Any, task_data: Any) -> str:
         detail = blocked_summary(
             run.get("result_data") if isinstance(run, dict) else None,
             reason_raw or "blocked",
+            config,
         )
         cause = f"{label}停下了：{detail}"
     else:
-        cause = f"{label}没做成：{translate_reason(reason_raw)}"
+        cause = f"{label}没做成：{translate_reason(reason_raw, config, strict=True)}"
     lines.append(f"- 原因：{cause}")
     lines.append(f"- 已试过的办法：{_tried_methods(run)}")
     return "\n".join(lines)
@@ -794,8 +798,8 @@ async def collect_snapshot(
         _render_inventory(inventory, connected),
         _render_surroundings(observed, connected, places_value, config),
         _render_storage_ledger(ledger_value),
-        _render_doing(mgr, task_data, stamp, goals),
+        _render_doing(mgr, task_data, stamp, goals, config),
         _render_activity(activity),
-        _render_failure(mgr, task_data),
+        _render_failure(mgr, task_data, config),
     ]
     return "\n".join([SNAPSHOT_HEADER, *sections])
