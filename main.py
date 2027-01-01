@@ -87,6 +87,7 @@ from .mcagent.conversation import (
     apply_recall_policy,
 )
 from .mcagent import mc_platform
+from .mcagent.outbound import OutboundCoalescer, merge_segments
 from .mcagent.identity import Actor, IdentityService
 from .mcagent.hooks import (
     CompanionParticipationHook,
@@ -624,6 +625,7 @@ class MCAgentPlugin(Star):
         self._focus_acted_turn = False
         self._focus_tell_last: dict[str, float] = {}
         self._wake_flush_task: asyncio.Task | None = None
+        self._outbound_qq: OutboundCoalescer | None = None
 
         try:
             self._build()
@@ -838,6 +840,8 @@ class MCAgentPlugin(Star):
             getattr(getattr(self, "context", None), "platform_manager", None)
         )
         mc_platform.set_mc_chat_sender(self._deliver_mc_chat)
+        mc_platform.set_outbound_config(cfg.outbound)
+        self._outbound_qq = OutboundCoalescer(cfg.outbound)
         if cfg.mc_chat.bot_names and MC_PLATFORM_ID not in cfg.adapters.llm:
             self._warn_mc_chat_once(
                 "not_in_llm",
@@ -1028,6 +1032,11 @@ class MCAgentPlugin(Star):
         self._mc_turn_busy = True
         self._mc_turn_started = time.monotonic()
         self._mc_turn_idle.clear()
+        platform = mc_platform.current_mc_platform()
+        if platform is not None:
+            begin = getattr(platform, "begin_turn", None)
+            if callable(begin):
+                begin()
 
     def _end_mc_turn(self) -> None:
         self._mc_turn_release_task = None
@@ -1150,7 +1159,46 @@ class MCAgentPlugin(Star):
         except Exception:  # noqa: BLE001
             platform_id = ""
         if platform_id == MC_PLATFORM_ID or self._autonomy_turn_id(event):
+            platform = mc_platform.current_mc_platform()
+            if platform is not None:
+                try:
+                    flush = getattr(platform, "flush_turn", None)
+                    if callable(flush):
+                        await flush()
+                    result = None
+                    getter = getattr(event, "get_result", None)
+                    if callable(getter):
+                        result = getter()
+                    if result is None or not getattr(result, "chain", None):
+                        end_turn = getattr(platform, "end_turn", None)
+                        if callable(end_turn):
+                            end_turn()
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(f"[mcagent] MC 公屏回合收尾发送失败：{exc}")
             self._end_mc_turn()
+
+    @filter.after_message_sent()
+    async def on_message_sent(self, event: AstrMessageEvent) -> None:
+        """整轮消息发送完成后把本回合缓存的分段合并发出，并结束回合计数。"""
+
+        try:
+            platform_id = event.get_platform_id()
+        except Exception:  # noqa: BLE001
+            platform_id = ""
+        if platform_id != MC_PLATFORM_ID and not self._autonomy_turn_id(event):
+            return
+        platform = mc_platform.current_mc_platform()
+        if platform is None:
+            return
+        flush = getattr(platform, "flush_turn", None)
+        if callable(flush):
+            try:
+                await flush()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"[mcagent] MC 公屏发送后合并失败：{exc}")
+        end_turn = getattr(platform, "end_turn", None)
+        if callable(end_turn):
+            end_turn()
 
     @filter.on_agent_done()
     async def on_agent_done(self, event: AstrMessageEvent, *args: Any, **kwargs: Any) -> None:
@@ -1879,16 +1927,37 @@ class MCAgentPlugin(Star):
         except Exception:  # noqa: BLE001
             return False
 
+    def _outbound_reply_segments(self, replies: list[str]) -> list[str]:
+        """同一回合的多条确定性回复按出站策略合并/截断；禁用或只有一条时原样返回。"""
+
+        policy = getattr(getattr(self, "cfg", None), "outbound", None)
+        if policy is None or not policy.enabled or len(replies) <= 1:
+            return list(replies)
+        return merge_segments(
+            replies,
+            max_segments=policy.max_segments_per_turn,
+            max_chars=policy.max_chars_per_message,
+        )
+
+    async def _send_qq_text(self, umo: str, text: str) -> None:
+        outbound = getattr(self, "_outbound_qq", None)
+        if outbound is None:
+            await self.context.send_message(umo, MessageChain().message(text))
+            return
+        await outbound.send_text(
+            text, lambda body: self.context.send_message(umo, MessageChain().message(body))
+        )
+
     async def _notify_origin(self, umo: str, text: str) -> None:
         try:
-            await self.context.send_message(umo, MessageChain().message(text))
+            await self._send_qq_text(umo, text)
         except Exception as exc:  # noqa: BLE001
             if self.audit is not None:
                 self.audit.write({"kind": "notify.origin.failed", "error": sanitize_text(str(exc), 200)})
 
     async def _send_task_notification_qq(self, umo: str, text: str) -> bool:
         try:
-            await self.context.send_message(umo, MessageChain().message(text))
+            await self._send_qq_text(umo, text)
             return True
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"[mcagent] 任务通知 QQ 发送失败 umo={umo[:48]} error={sanitize_text(str(exc), 120)}")
@@ -2737,7 +2806,7 @@ class MCAgentPlugin(Star):
             # are consumed; everything else must keep flowing to the normal pipeline.
             if consumed:
                 event.stop_event()
-        for reply in replies:
+        for reply in self._outbound_reply_segments(replies):
             yield event.plain_result(reply)
 
     # ------------------------------------------------------------------ admin command on LLM adapters

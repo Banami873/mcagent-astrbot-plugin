@@ -28,11 +28,21 @@ from astrbot.api.platform import (
 )
 
 from .config import MC_PLATFORM_ID
+from .outbound import OutboundCoalescer, OutboundConfig
 
 ChatSender = Callable[[str], Awaitable[Any]]
 
 _sender: ChatSender | None = None
 _platform: "MCChatPlatform | None" = None
+_outbound_config: OutboundConfig | None = None
+
+
+def set_outbound_config(config: OutboundConfig | None) -> None:
+    global _outbound_config
+    _outbound_config = config
+    platform = _platform
+    if platform is not None:
+        platform.set_outbound_config(config)
 
 
 def set_mc_chat_sender(sender: ChatSender | None) -> None:
@@ -77,9 +87,10 @@ def attach_existing_platform(platform_manager: Any) -> bool:
 
 
 def reset_mc_platform_state() -> None:
-    global _sender, _platform
+    global _sender, _platform, _outbound_config
     _sender = None
     _platform = None
+    _outbound_config = None
 
 
 def publish_mc_chat(
@@ -142,6 +153,12 @@ class MCChatPlatform(Platform):
         global _platform
         self._closed = asyncio.Event()
         self._sender: ChatSender | None = None
+        self._outbound_config = _outbound_config
+        self._coalescer: OutboundCoalescer | None = (
+            OutboundCoalescer(_outbound_config) if _outbound_config is not None else None
+        )
+        self._flush_tasks: dict[str, asyncio.Task] = {}
+        self._turn_active = False
         self._metadata = PlatformMetadata(
             name=MC_PLATFORM_ID,
             description="MC Agent 公屏会话",
@@ -157,6 +174,47 @@ class MCChatPlatform(Platform):
     def set_sender(self, sender: ChatSender | None) -> None:
         self._sender = sender
 
+    def set_outbound_config(self, config: OutboundConfig | None) -> None:
+        self._outbound_config = config
+        self._coalescer = OutboundCoalescer(config) if config is not None else None
+        self._cancel_flush_tasks()
+
+    def begin_turn(self) -> None:
+        self._turn_active = True
+        if self._coalescer is not None:
+            self._coalescer.reset_turn()
+
+    def end_turn(self) -> None:
+        self._turn_active = False
+        if self._coalescer is not None:
+            self._coalescer.reset_turn()
+
+    def _cancel_flush_tasks(self) -> None:
+        for key in list(self._flush_tasks):
+            task = self._flush_tasks.pop(key, None)
+            if task is not None and not task.done():
+                try:
+                    current = asyncio.current_task()
+                except RuntimeError:
+                    current = None
+                if task is not current:
+                    task.cancel()
+
+    async def flush_turn(self) -> None:
+        coalescer = self._coalescer
+        if coalescer is None:
+            return
+        for key in list(coalescer.pending_keys()):
+            task = self._flush_tasks.pop(key, None)
+            if task is not None and not task.done():
+                try:
+                    current = asyncio.current_task()
+                except RuntimeError:
+                    current = None
+                if task is not current:
+                    task.cancel()
+            await self._flush_session(key)
+
     async def run(self) -> None:
         await self._closed.wait()
 
@@ -164,6 +222,8 @@ class MCChatPlatform(Platform):
         global _platform
         self._closed.set()
         self._sender = None
+        self._cancel_flush_tasks()
+        self._turn_active = False
         if _platform is self:
             _platform = None
 
@@ -216,6 +276,57 @@ class MCChatPlatform(Platform):
         ).strip()
         if not text:
             return
+        config = self._outbound_config
+        coalescer = self._coalescer
+        if config is None or not config.enabled or coalescer is None:
+            await self._send_text(text)
+            return
+        coalescer.add(session_id, text)
+        window = float(config.coalesce_window_seconds)
+        self._cancel_flush(session_id)
+        if window <= 0:
+            await self._flush_session(session_id)
+            if not self._turn_active:
+                coalescer.reset_turn(session_id)
+            return
+        self._flush_tasks[session_id] = asyncio.create_task(self._delayed_flush(session_id, window))
+
+    def _cancel_flush(self, session_id: str) -> None:
+        task = self._flush_tasks.pop(session_id, None)
+        if task is not None and not task.done():
+            try:
+                current = asyncio.current_task()
+            except RuntimeError:
+                current = None
+            if task is not current:
+                task.cancel()
+
+    async def _delayed_flush(self, session_id: str, window: float) -> None:
+        try:
+            await asyncio.sleep(window)
+        except asyncio.CancelledError:
+            return
+        if self._turn_active:
+            return
+        await self._flush_session(session_id)
+        if self._coalescer is not None and not self._turn_active:
+            self._coalescer.reset_turn(session_id)
+
+    async def _flush_session(self, session_id: str) -> None:
+        coalescer = self._coalescer
+        if coalescer is None or not coalescer.has_pending(session_id):
+            return
+        sender = self._sender or _sender
+        if sender is None:
+            coalescer.drain(session_id)
+            logger.warning("[mcagent] MC 公屏平台没有可用的发言出口，回复未发送")
+            return
+        try:
+            await coalescer.flush(session_id, sender)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[mcagent] MC 公屏回复发送失败：{exc}")
+
+    async def _send_text(self, text: str) -> None:
         sender = self._sender or _sender
         if sender is None:
             logger.warning("[mcagent] MC 公屏平台没有可用的发言出口，回复未发送")

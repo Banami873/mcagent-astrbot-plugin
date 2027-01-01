@@ -273,6 +273,43 @@
       }
     }
   },
+  "outbound": {
+    "description": "出站消息合并与限速",
+    "type": "object",
+    "hint": "同一回合的多段回复在发送前合并，避免一句话被拆成十几条刷屏；超过段数或字数上限时截断。",
+    "items": {
+      "enabled": {
+        "description": "启用出站合并",
+        "type": "bool",
+        "default": true,
+        "hint": "关闭后保持原样直通，不做合并、截断和限速。"
+      },
+      "max_segments_per_turn": {
+        "description": "每回合最多发送段数",
+        "type": "int",
+        "default": 1,
+        "hint": "一个回合最多发出的消息条数（范围 1–5）；默认 1，即合并成一段。"
+      },
+      "max_chars_per_message": {
+        "description": "单条最大字数",
+        "type": "int",
+        "default": 256,
+        "hint": "超过则截断或拆段（受每回合段数上限约束），范围 16–2000。"
+      },
+      "min_interval_seconds": {
+        "description": "最小发送间隔（秒）",
+        "type": "float",
+        "default": 0.5,
+        "hint": "相邻两次出站发送之间的最小间隔，范围 0–60。"
+      },
+      "coalesce_window_seconds": {
+        "description": "合并窗口（秒）",
+        "type": "float",
+        "default": 0.5,
+        "hint": "同一会话的多段文本在该窗口内到达会合并；回合收尾时也会立即合并发送。范围 0–30。"
+      }
+    }
+  },
   "features": {
     "description": "功能开关",
     "type": "object",
