@@ -182,6 +182,7 @@ from .mcagent.notifications import (
 )
 from .mcagent.rules import CommandPolicy
 from .mcagent.skills import CharacterSkills, ROLE_ACTION_NAMES as _ROLE_ACTION_NAMES
+from .mcagent.sanitize import failure_text as _failure_text
 from .mcagent.goals import GoalManager
 from .mcagent.focus import FocusManager, build_focus_block, limit_reminder
 from .mcagent.tasks import TaskManager
@@ -2496,6 +2497,11 @@ class MCAgentPlugin(Star):
             return None, "拒绝：只有管理员可以执行该操作"
         return actor, ""
 
+    def _tool_failure(self, category: str = "unknown", *, prefix: str = "没做成") -> str:
+        """工具异常时的对外失败句：只给类别与对外话，不把异常原文给模型。"""
+
+        return _failure_text(category, getattr(self, "cfg", None), prefix=prefix)
+
     # ------------------------------------------------------------------ command execution
     async def _run_command(
         self, canonical: str, actor: Actor, proof: dict | None = None, idempotency_key: str = ""
@@ -2518,10 +2524,10 @@ class MCAgentPlugin(Star):
             return "失败：Minecraft 服务器未连接"
         except LinkTimeout:
             return "结果未知：请求超时，写操作不会自动重试，请先在游戏内确认结果"
-        except LinkRemoteError as exc:
-            return f"失败：{_clean(exc.message, 200)}"
-        except Exception as exc:  # noqa: BLE001
-            return f"失败：{sanitize_text(str(exc), 120)}"
+        except LinkRemoteError:
+            return self._tool_failure("rejected", prefix="失败")
+        except Exception:  # noqa: BLE001
+            return self._tool_failure("unknown", prefix="失败")
         self.audit.write(
             {
                 "kind": "command.result",
@@ -3016,10 +3022,10 @@ class MCAgentPlugin(Star):
             result = await self.link.request("status.get", {}, timeout=float(self.cfg.link.request_timeout_seconds))
         except LinkTimeout:
             return "查询超时，服务器状态未知"
-        except LinkRemoteError as exc:
-            return f"查询失败：{_clean(exc.message, 200)}"
-        except Exception as exc:  # noqa: BLE001
-            return f"查询失败：{sanitize_text(str(exc), 120)}"
+        except LinkRemoteError:
+            return self._tool_failure("rejected", prefix="查询失败")
+        except Exception:  # noqa: BLE001
+            return self._tool_failure("unavailable", prefix="查询失败")
         return _clean(format_status_for_llm(result))
 
     async def _query_players_list(self, _event: AstrMessageEvent, _actor: Actor) -> str:
@@ -3029,10 +3035,10 @@ class MCAgentPlugin(Star):
             result = await self.link.request("players.list", {}, timeout=float(self.cfg.link.request_timeout_seconds))
         except LinkTimeout:
             return "查询超时，玩家列表未知"
-        except LinkRemoteError as exc:
-            return f"查询失败：{_clean(exc.message, 200)}"
-        except Exception as exc:  # noqa: BLE001
-            return f"查询失败：{sanitize_text(str(exc), 120)}"
+        except LinkRemoteError:
+            return self._tool_failure("rejected", prefix="查询失败")
+        except Exception:  # noqa: BLE001
+            return self._tool_failure("unavailable", prefix="查询失败")
         players = result.get("players") if isinstance(result, dict) else None
         if isinstance(players, list) and players:
             timeout = min(float(self.cfg.link.request_timeout_seconds), 2.0)
@@ -3071,10 +3077,10 @@ class MCAgentPlugin(Star):
             )
         except LinkTimeout:
             return "查询超时，玩家信息未知"
-        except LinkRemoteError as exc:
-            return f"查询失败：{_clean(exc.message, 200)}"
-        except Exception as exc:  # noqa: BLE001
-            return f"查询失败：{sanitize_text(str(exc), 120)}"
+        except LinkRemoteError:
+            return self._tool_failure("rejected", prefix="查询失败")
+        except Exception:  # noqa: BLE001
+            return self._tool_failure("unavailable", prefix="查询失败")
         return _clean(format_player_for_llm(result))
 
     async def _query_character_status(self, _event: AstrMessageEvent, _actor: Actor) -> str:
@@ -3129,8 +3135,8 @@ class MCAgentPlugin(Star):
         requester = str(actor.user_id or event.get_sender_id() or "")
         try:
             return await self._run_character_action(event, actor, requester, act, data)
-        except Exception as exc:  # noqa: BLE001
-            return _clean(f"角色动作执行失败：{sanitize_text(str(exc), 120)}")
+        except Exception:  # noqa: BLE001
+            return _clean(self._tool_failure("unknown", prefix="角色动作执行失败"))
 
     async def _run_character_action(
         self,
@@ -3673,8 +3679,8 @@ class MCAgentPlugin(Star):
             return "拒绝：未知 category（可用：all / actions / tasks）"
         try:
             return _clean(await self.skills.actions_catalog(cat))
-        except Exception as exc:  # noqa: BLE001
-            return _clean(f"读取动作目录失败：{sanitize_text(str(exc), 120)}")
+        except Exception:  # noqa: BLE001
+            return _clean(self._tool_failure("unavailable", prefix="读取动作目录失败"))
 
     @filter.llm_tool(name="mc_do")
     async def mc_do(self, event: AstrMessageEvent, action: str = "", params: Any = None) -> str:
@@ -3717,8 +3723,8 @@ class MCAgentPlugin(Star):
         if name in _ROLE_ACTION_NAMES:
             try:
                 return await self._run_character_action(event, actor, requester, name, data)
-            except Exception as exc:  # noqa: BLE001
-                return _clean(f"角色动作执行失败：{sanitize_text(str(exc), 120)}")
+            except Exception:  # noqa: BLE001
+                return _clean(self._tool_failure("unknown", prefix="角色动作执行失败"))
         origin_kind, origin_ref = self._task_origin(event)
         try:
             return _clean(
@@ -3726,8 +3732,8 @@ class MCAgentPlugin(Star):
                     name, data, requester=requester, origin_kind=origin_kind, origin_ref=origin_ref
                 )
             )
-        except Exception as exc:  # noqa: BLE001
-            return _clean(f"动作执行失败：{sanitize_text(str(exc), 120)}")
+        except Exception:  # noqa: BLE001
+            return _clean(self._tool_failure("unknown", prefix="动作执行失败"))
 
     @filter.llm_tool(name="mc_observe")
     async def mc_observe(self, event: AstrMessageEvent, radius: float = 6.0, block: str = "") -> str:
@@ -3755,8 +3761,8 @@ class MCAgentPlugin(Star):
             return "拒绝：block 必须是方块名（如 oak_log）"
         try:
             return _clean(await self.skills.observe(value, block=block_name or None))
-        except Exception as exc:  # noqa: BLE001
-            return _clean(f"观察失败：{sanitize_text(str(exc), 120)}")
+        except Exception:  # noqa: BLE001
+            return _clean(self._tool_failure("unknown", prefix="观察失败"))
 
     @filter.llm_tool(name="mc_task")
     async def mc_task(
@@ -3864,8 +3870,8 @@ class MCAgentPlugin(Star):
                 except Exception:  # noqa: BLE001
                     out += "（取消信号可能仍在发送，请用 mc_task(action=status) 核对）"
             return out
-        except Exception as exc:  # noqa: BLE001
-            return _clean(f"任务操作失败：{sanitize_text(str(exc), 120)}")
+        except Exception:  # noqa: BLE001
+            return _clean(self._tool_failure("unknown", prefix="任务操作失败"))
 
     @filter.llm_tool(name="mc_place")
     async def mc_place(
