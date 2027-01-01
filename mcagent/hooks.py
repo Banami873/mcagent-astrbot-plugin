@@ -23,6 +23,7 @@ already-filtered events into memory writes / participation results.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Mapping
 from typing import Any, Callable
 
@@ -36,6 +37,8 @@ from .conversation import (
 
 LIVINGMEMORY_PLUGIN_ID = "astrbot_plugin_livingmemory"
 COMPANION_PLUGIN_ID = "astrbot_plugin_private_companion"
+
+_log = logging.getLogger(__name__)
 
 _MAX_MEMORY_CHARS = 512
 _DEFAULT_IMPORTANCE = 0.35
@@ -133,6 +136,36 @@ def format_experience_text(experience: Experience) -> str:
     return f"[MC公屏·{server}] {actor}：{text}"[:_MAX_MEMORY_CHARS]
 
 
+def memory_guard_reason(config: Config, experience: Experience, content: str) -> str | None:
+    """Return why a memory write must be skipped, or ``None`` to allow it."""
+
+    guard = getattr(config, "memory_guard", None)
+    if guard is None:
+        return None
+    server_id = str(experience.server_id or "").strip()
+    isolated = {
+        str(item).strip().casefold()
+        for item in getattr(guard, "isolated_server_ids", []) or []
+        if str(item).strip()
+    }
+    if server_id and server_id.casefold() in isolated:
+        return f"isolated_server:{server_id}"
+    actor = str(experience.actor or "").strip()
+    accounts = {
+        str(item).strip().casefold()
+        for item in getattr(guard, "test_accounts", []) or []
+        if str(item).strip()
+    }
+    if actor and actor.casefold() in accounts:
+        return f"test_account:{actor}"
+    haystack = content.casefold()
+    for word in getattr(guard, "blocked_words", []) or []:
+        needle = str(word).strip()
+        if needle and needle.casefold() in haystack:
+            return f"blocked_word:{needle}"
+    return None
+
+
 class LivingMemoryMemoryHook:
     """Write one public MC experience into LivingMemory's own memory engine."""
 
@@ -166,6 +199,16 @@ class LivingMemoryMemoryHook:
     async def __call__(self, experience: Experience) -> bool:
         content = format_experience_text(experience)
         if not content:
+            return False
+        reason = memory_guard_reason(self.config, experience, content)
+        if reason is not None:
+            _log.info(
+                "skip memory write (%s): event_key=%s server_id=%s actor=%s",
+                reason,
+                str(experience.event_key or ""),
+                str(experience.server_id or ""),
+                str(experience.actor or ""),
+            )
             return False
         context = self._resolve_context()
         plugin = find_activated_plugin(context, LIVINGMEMORY_PLUGIN_ID)
