@@ -662,6 +662,40 @@
       }
     }
   },
+  "memory_guard": {
+    "description": "人格记忆写入闸门",
+    "type": "object",
+    "hint": "MC 公屏写入人格记忆前的准入过滤：命中隔离测试服、测试账号或屏蔽词的条目跳过写入，不影响正常对话。留空列表即放行。",
+    "items": {
+      "isolated_server_ids": {
+        "description": "隔离测试服的 server_id 列表",
+        "type": "list",
+        "default": [],
+        "hint": "来自这些服务器的公屏消息不写入人格记忆，例如 [\"test\"]。"
+      },
+      "test_accounts": {
+        "description": "测试账号名列表",
+        "type": "list",
+        "default": [],
+        "hint": "这些玩家在公屏说的话不写入人格记忆。"
+      },
+      "blocked_words": {
+        "description": "工程词屏蔽词表",
+        "type": "list",
+        "default": [
+          "接口",
+          "后端",
+          "队列",
+          "落库",
+          "任务号",
+          "区域策略",
+          "模式名",
+          "错误码"
+        ],
+        "hint": "待写内容包含其中任意一个词（不区分大小写）时不写入人格记忆。"
+      }
+    }
+  },
   "command_table_path": {
     "description": "命令分级表路径",
     "type": "string",

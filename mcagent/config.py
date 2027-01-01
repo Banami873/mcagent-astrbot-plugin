@@ -162,6 +162,15 @@ class MCChatConfig:
 
 
 @dataclass
+class MemoryGuardConfig:
+    """写入人格记忆前的准入配置（测试服、测试账号、工程词）。"""
+
+    isolated_server_ids: list[str] = field(default_factory=list)
+    test_accounts: list[str] = field(default_factory=list)
+    blocked_words: list[str] = field(default_factory=list)
+
+
+@dataclass
 class AutonomyConfig:
     enabled: bool = False
     require_players: bool = True
@@ -192,6 +201,7 @@ class Config:
     audit: AuditConfig = field(default_factory=AuditConfig)
     budget: BudgetConfig = field(default_factory=BudgetConfig)
     mc_chat: MCChatConfig = field(default_factory=MCChatConfig)
+    memory_guard: MemoryGuardConfig = field(default_factory=MemoryGuardConfig)
     autonomy: AutonomyConfig = field(default_factory=AutonomyConfig)
     player_client: PlayerClientConfig = field(default_factory=PlayerClientConfig)
     command_table_path: str = ""
@@ -297,6 +307,7 @@ def load_config(raw: Mapping[str, Any] | None, env: Mapping[str, str] | None = N
     audit_raw = dict(raw.get("audit") or {})
     budget_raw = dict(raw.get("budget") or {})
     mc_chat_raw = dict(raw.get("mc_chat") or {})
+    memory_guard_raw = dict(raw.get("memory_guard") or {})
     autonomy_raw = dict(raw.get("autonomy") or {})
     player_raw = dict(raw.get("player_client") or {})
 
@@ -397,6 +408,17 @@ def load_config(raw: Mapping[str, Any] | None, env: Mapping[str, str] | None = N
             bot_names=_as_str_list(mc_chat_raw.get("bot_names"), "mc_chat.bot_names"),
             allowed_players=_as_str_list(mc_chat_raw.get("allowed_players"), "mc_chat.allowed_players"),
             conversation_window_seconds=_as_mc_chat_window(mc_chat_raw.get("conversation_window_seconds")),
+        ),
+        memory_guard=MemoryGuardConfig(
+            isolated_server_ids=_as_str_list(
+                memory_guard_raw.get("isolated_server_ids"), "memory_guard.isolated_server_ids"
+            ),
+            test_accounts=_as_str_list(
+                memory_guard_raw.get("test_accounts"), "memory_guard.test_accounts"
+            ),
+            blocked_words=_as_str_list(
+                memory_guard_raw.get("blocked_words"), "memory_guard.blocked_words"
+            ),
         ),
         autonomy=AutonomyConfig(
             enabled=_as_bool(autonomy_raw.get("enabled"), False),
@@ -621,6 +643,13 @@ def validate_config(cfg: Config) -> None:
         raise ConfigError("autonomy.focus_max_minutes 必须在 1–1440 之间")
     if not (1 <= cfg.autonomy.focus_failure_limit <= 10):
         raise ConfigError("autonomy.focus_failure_limit 必须在 1–10 之间")
+
+    for field_name in ("isolated_server_ids", "test_accounts", "blocked_words"):
+        values = getattr(cfg.memory_guard, field_name)
+        if not isinstance(values, list) or any(
+            not isinstance(item, str) or not item.strip() for item in values
+        ):
+            raise ConfigError(f"memory_guard.{field_name} 必须是字符串列表（每项非空）")
 
     if cfg.adapters.unknown_adapter != "drop":
         raise ConfigError("adapters.unknown_adapter 只支持 drop（fail-closed）")
