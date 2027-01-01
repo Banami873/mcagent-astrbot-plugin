@@ -7,16 +7,18 @@ import time
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Iterable
 
+from .defaults import DEFAULTS
+
 
 @dataclass(frozen=True)
 class OutboundConfig:
-    """出站消息策略。默认值需与 ``_conf_schema.json`` 的 outbound 分组一致。"""
+    """出站消息策略。默认值来自 ``config_defaults.json``，与 schema 的 outbound 分组保持一致。"""
 
-    enabled: bool = True
-    max_segments_per_turn: int = 1
-    max_chars_per_message: int = 256
-    min_interval_seconds: float = 0.5
-    coalesce_window_seconds: float = 0.5
+    enabled: bool = DEFAULTS["outbound"]["enabled"]
+    max_segments_per_turn: int = DEFAULTS["outbound"]["max_segments_per_turn"]
+    max_chars_per_message: int = DEFAULTS["outbound"]["max_chars_per_message"]
+    min_interval_seconds: float = DEFAULTS["outbound"]["min_interval_seconds"]
+    coalesce_window_seconds: float = DEFAULTS["outbound"]["coalesce_window_seconds"]
 
 
 def merge_segments(

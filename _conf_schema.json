@@ -742,13 +742,13 @@
         "description": "失败原因对外文案词表（JSON 对象）",
         "type": "text",
         "default": "",
-        "hint": "JSON 对象，键为失败原因代码（如 no_path），值为玩家能听懂的一句话；留空使用内置词表，可只写要覆盖的项。例如 {\"no_path\":\"前面过不去\"}。"
+        "hint": "JSON 对象，键为失败原因代码（如 no_path），值为玩家能听懂的一句话；留空使用默认词表（mcagent/config_defaults.json），可只写要覆盖的项。例如 {\"no_path\":\"前面过不去\"}。"
       },
       "failure_categories": {
         "description": "异常失败类别与对外话（JSON 对象）",
         "type": "text",
         "default": "",
-        "hint": "JSON 对象，键为类别（timeout / unavailable / rejected / unknown），值为 {\"label\":\"类别名\",\"text\":\"对外话\"}；留空使用内置词表，可只写要覆盖的项。"
+        "hint": "JSON 对象，键为类别（timeout / unavailable / rejected / unknown），值为 {\"label\":\"类别名\",\"text\":\"对外话\"}；留空使用默认词表（mcagent/config_defaults.json），可只写要覆盖的项。"
       },
       "generic_reason_text": {
         "description": "未命中翻译时的通用对外句",
@@ -760,7 +760,7 @@
         "description": "L2 回执里不展示的工程字段（JSON 数组）",
         "type": "text",
         "default": "",
-        "hint": "JSON 数组，例如 [\"request_id\",\"run_id\"]；留空使用内置列表。window_id 等操作必需令牌不允许被过滤。"
+        "hint": "JSON 数组，例如 [\"request_id\",\"run_id\"]；留空使用默认列表（mcagent/config_defaults.json）。window_id 等操作必需令牌不允许被过滤。"
       }
     }
   },

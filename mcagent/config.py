@@ -16,6 +16,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Mapping
 
+from .defaults import DEFAULTS
 from .outbound import OutboundConfig
 
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
@@ -25,119 +26,6 @@ MC_PLATFORM_ID = "mcagent_mc"
 
 class ConfigError(ValueError):
     """Raised when the configuration is missing or unsafe."""
-
-
-# 模型可见失败文案默认词表（可由 sanitize.reason_labels 覆盖；代码里不散落硬编码文案）。
-DEFAULT_REASON_LABELS = {
-    "missing_materials": "缺少材料",
-    "option_not_applicable": "当前方案不适用",
-    "invalid_option": "方案无效",
-    "region_not_authorized": "区域未授权",
-    "place_not_authorized": "地点未授权",
-    "region_too_small": "区域太小",
-    "region_too_large": "区域太大",
-    "out_of_scope": "目标超出授权范围",
-    "terrain_uneven": "地面不平",
-    "unsafe_geometry": "结构不安全",
-    "blueprint_invalid": "图纸无效",
-    "blueprint_too_large": "图纸过大",
-    "blueprint_conflict": "图纸冲突",
-    "site_not_clear": "场地未清空",
-    "world_changed": "已建部分发生变化",
-    "invalid_support": "缺少放置依托",
-    "placement_failed": "放置未完成",
-    "plan_not_found": "找不到勘测计划",
-    "plan_invalid": "勘测计划无效",
-    "plan_mismatch": "勘测条件已变化",
-    "world_not_observed": "世界状态未观察到",
-    "not_at_target": "没有到达目标位置",
-    "station_required": "需要工作台",
-    "station_not_found": "找不到工作台",
-    "no_suitable_position": "找不到合适位置",
-    "inventory_full": "背包已满",
-    "item_not_found": "缺少物品",
-    "wrong_item": "物品不对",
-    "no_tool": "缺少工具",
-    "no_path": "没有可行路径",
-    "move_timeout": "移动超时",
-    "move_failed": "移动失败",
-    "timeout": "执行超时",
-    "stuck": "卡住了",
-    "stopped": "被中断",
-    "died": "角色死亡",
-    "dead": "角色死亡",
-    "disconnected": "角色断线",
-    "preempted": "被抢占",
-    "blocked": "条件不满足",
-    "failed": "执行失败",
-    "unknown": "未知原因",
-    "unknown_error": "未知错误",
-    "verification_failed": "结果核对未通过",
-    "collect_unconfirmed": "拾取未确认",
-    "no_targets": "没有可操作目标",
-    "target_not_found": "找不到目标",
-    "out_of_range": "目标超出范围",
-    "protected_block": "目标方块受保护",
-    "invalid_state": "当前状态不允许",
-    "no_logs": "缺少原木",
-    "not_enough_logs": "原木不足",
-    "no_supplement": "缺少补充材料",
-    "no_support_for_fill": "缺少支撑",
-    "no_work_pose": "找不到工作位置",
-    "water_above_plane": "水面上方无法施工",
-    "water_inflow": "有水流入",
-    "sponge_not_collected": "湿海绵未收集",
-    "unload_insufficient": "卸载点容量不足",
-    "no_authorized_unload": "没有可用卸载点",
-    "player_not_found": "找不到玩家",
-    "interrupted": "被中断",
-    "invalid_params": "参数无效",
-    "busy": "角色正忙",
-    "block_not_allowed": "这种方块不允许操作",
-    "capability_unavailable": "该能力当前不可用",
-    "food_full": "现在不饿",
-    "no_held_item": "主手没有拿物品",
-    "no_open_window": "没有打开的容器窗口",
-    "not_connected": "角色未连接",
-    "not_food": "这不是食物",
-    "not_found": "找不到目标",
-    "not_interactable": "这个方块不能交互",
-    "target_occupied": "目标位置被占用",
-    "unsupported_target": "不支持这种目标",
-    "unavailable": "联系不上身体",
-    "backend_rejected": "这一步没被接受",
-    "not_accepted": "这件事没被接受",
-}
-
-DEFAULT_GENERIC_REASON_TEXT = "执行失败"
-
-# 异常类失败的对外分类与文案：模型只看到类别与一句对外话，异常原文只进日志/审计。
-DEFAULT_FAILURE_CATEGORIES = {
-    "timeout": {"label": "超时", "text": "等太久了，还没结果，先核对一下再决定。"},
-    "unavailable": {"label": "联系不上身体", "text": "现在连不上角色，稍后再试。"},
-    "rejected": {"label": "被拒绝", "text": "这一步没被接受。"},
-    "unknown": {"label": "出了点问题", "text": "这次没做成，稍后再试。"},
-}
-
-# L2 回执 data 里不展示给模型的工程字段（window_id 等操作令牌必须保留，校验会拦截误配）。
-DEFAULT_DROP_DATA_FIELDS = [
-    "request_id",
-    "run_id",
-    "task_id",
-    "trace_id",
-    "job_id",
-    "session_id",
-    "event_id",
-    "requestId",
-    "runId",
-    "taskId",
-    "traceId",
-    "jobId",
-    "seq",
-    "nonce",
-    "checksum",
-    "hash",
-]
 
 
 @dataclass
@@ -303,12 +191,16 @@ class AutonomyConfig:
 class SanitizeConfig:
     """模型可见工具返回的对外文案与字段过滤配置（词表放配置，代码里不留常量）。"""
 
-    reason_labels: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_REASON_LABELS))
-    failure_categories: dict[str, dict[str, str]] = field(
-        default_factory=lambda: {k: dict(v) for k, v in DEFAULT_FAILURE_CATEGORIES.items()}
+    reason_labels: dict[str, str] = field(
+        default_factory=lambda: dict(DEFAULTS["sanitize"]["reason_labels"])
     )
-    generic_reason_text: str = DEFAULT_GENERIC_REASON_TEXT
-    drop_data_fields: list[str] = field(default_factory=lambda: list(DEFAULT_DROP_DATA_FIELDS))
+    failure_categories: dict[str, dict[str, str]] = field(
+        default_factory=lambda: {k: dict(v) for k, v in DEFAULTS["sanitize"]["failure_categories"].items()}
+    )
+    generic_reason_text: str = DEFAULTS["sanitize"]["generic_reason_text"]
+    drop_data_fields: list[str] = field(
+        default_factory=lambda: list(DEFAULTS["sanitize"]["drop_data_fields"])
+    )
 
 
 @dataclass
@@ -440,7 +332,7 @@ def _as_str_map(value: Any, name: str, defaults: Mapping[str, str]) -> dict[str,
 
 
 def _as_failure_categories(value: Any, name: str) -> dict[str, dict[str, str]]:
-    merged = {str(k).lower(): dict(v) for k, v in DEFAULT_FAILURE_CATEGORIES.items()}
+    merged = {str(k).lower(): dict(v) for k, v in DEFAULTS["sanitize"]["failure_categories"].items()}
     if value is None or value == "":
         return merged
     if isinstance(value, str):
@@ -631,33 +523,41 @@ def load_config(raw: Mapping[str, Any] | None, env: Mapping[str, str] | None = N
         ),
         sanitize=SanitizeConfig(
             reason_labels=_as_str_map(
-                sanitize_raw.get("reason_labels"), "sanitize.reason_labels", DEFAULT_REASON_LABELS
+                sanitize_raw.get("reason_labels"), "sanitize.reason_labels", DEFAULTS["sanitize"]["reason_labels"]
             ),
             failure_categories=_as_failure_categories(
                 sanitize_raw.get("failure_categories"), "sanitize.failure_categories"
             ),
             generic_reason_text=(
-                str(sanitize_raw.get("generic_reason_text") or "").strip() or DEFAULT_GENERIC_REASON_TEXT
+                str(sanitize_raw.get("generic_reason_text") or "").strip() or DEFAULTS["sanitize"]["generic_reason_text"]
             ),
             drop_data_fields=_as_str_list(
                 sanitize_raw.get("drop_data_fields") if sanitize_raw.get("drop_data_fields") not in (None, "")
-                else DEFAULT_DROP_DATA_FIELDS,
+                else DEFAULTS["sanitize"]["drop_data_fields"],
                 "sanitize.drop_data_fields",
             ),
         ),
         outbound=OutboundConfig(
-            enabled=_as_bool(outbound_raw.get("enabled"), True),
+            enabled=_as_bool(outbound_raw.get("enabled"), DEFAULTS["outbound"]["enabled"]),
             max_segments_per_turn=_as_int(
-                outbound_raw.get("max_segments_per_turn"), 1, "outbound.max_segments_per_turn"
+                outbound_raw.get("max_segments_per_turn"),
+                DEFAULTS["outbound"]["max_segments_per_turn"],
+                "outbound.max_segments_per_turn",
             ),
             max_chars_per_message=_as_int(
-                outbound_raw.get("max_chars_per_message"), 256, "outbound.max_chars_per_message"
+                outbound_raw.get("max_chars_per_message"),
+                DEFAULTS["outbound"]["max_chars_per_message"],
+                "outbound.max_chars_per_message",
             ),
             min_interval_seconds=_as_float(
-                outbound_raw.get("min_interval_seconds"), 0.5, "outbound.min_interval_seconds"
+                outbound_raw.get("min_interval_seconds"),
+                DEFAULTS["outbound"]["min_interval_seconds"],
+                "outbound.min_interval_seconds",
             ),
             coalesce_window_seconds=_as_float(
-                outbound_raw.get("coalesce_window_seconds"), 0.5, "outbound.coalesce_window_seconds"
+                outbound_raw.get("coalesce_window_seconds"),
+                DEFAULTS["outbound"]["coalesce_window_seconds"],
+                "outbound.coalesce_window_seconds",
             ),
         ),
         command_table_path=str(raw.get("command_table_path") or "").strip(),

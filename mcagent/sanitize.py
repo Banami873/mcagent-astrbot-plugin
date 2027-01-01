@@ -8,12 +8,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from .config import (
-    DEFAULT_DROP_DATA_FIELDS,
-    DEFAULT_FAILURE_CATEGORIES,
-    DEFAULT_GENERIC_REASON_TEXT,
-    DEFAULT_REASON_LABELS,
-)
+from .defaults import DEFAULTS
 
 
 def _sanitize_config(config: Any) -> Any:
@@ -28,8 +23,8 @@ def translate_reason(reason: Any, config: Any = None, *, strict: bool = False) -
     """
 
     scfg = _sanitize_config(config)
-    labels = getattr(scfg, "reason_labels", None) or DEFAULT_REASON_LABELS
-    generic = str(getattr(scfg, "generic_reason_text", "") or DEFAULT_GENERIC_REASON_TEXT)
+    labels = getattr(scfg, "reason_labels", None) or DEFAULTS["sanitize"]["reason_labels"]
+    generic = str(getattr(scfg, "generic_reason_text", "") or DEFAULTS["sanitize"]["generic_reason_text"])
     text = str(reason or "").strip()
     if not text:
         return generic
@@ -51,9 +46,9 @@ def failure_text(category: Any, config: Any = None, *, prefix: str = "没做成"
     """按配置的失败类别生成对外句：``前缀：类别，对外话``。"""
 
     scfg = _sanitize_config(config)
-    categories = getattr(scfg, "failure_categories", None) or DEFAULT_FAILURE_CATEGORIES
+    categories = getattr(scfg, "failure_categories", None) or DEFAULTS["sanitize"]["failure_categories"]
     key = str(category or "").strip().lower()
-    entry = categories.get(key) or categories.get("unknown") or DEFAULT_FAILURE_CATEGORIES["unknown"]
+    entry = categories.get(key) or categories.get("unknown") or DEFAULTS["sanitize"]["failure_categories"]["unknown"]
     label = str(entry.get("label") or "").strip()
     text = str(entry.get("text") or "").strip()
     if label and text:
@@ -65,7 +60,7 @@ def drop_data_fields(config: Any = None) -> set[str]:
     scfg = _sanitize_config(config)
     fields = getattr(scfg, "drop_data_fields", None)
     if fields is None:
-        fields = DEFAULT_DROP_DATA_FIELDS
+        fields = DEFAULTS["sanitize"]["drop_data_fields"]
     return {str(item).strip() for item in fields if str(item).strip()}
 
 
