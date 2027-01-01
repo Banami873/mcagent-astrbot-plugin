@@ -141,16 +141,23 @@ def submit(env, task_id="t1", *, origin_kind="qq", origin_ref="ops-1:FriendMessa
     assert "开始做" in out and "已提交" not in out
 
 
-def finish(env, run_id, result_status, *, reason=None, data=None):
+def finish(env, run_id, result_status, *, reason=None, data=None, summary=None, say=None, verified=None):
+    run = {
+        "run_id": run_id,
+        "task": "woodcut.gather",
+        "state": "finished",
+        "result_status": result_status,
+        "result_reason": reason,
+        "result_data": data,
+    }
+    if summary is not None:
+        run["summary"] = summary
+    if say is not None:
+        run["say"] = say
+    if verified is not None:
+        run["verified"] = verified
     env.client.task_status_result = {
-        "runs": [{
-            "run_id": run_id,
-            "task": "woodcut.gather",
-            "state": "finished",
-            "result_status": result_status,
-            "result_reason": reason,
-            "result_data": data,
-        }],
+        "runs": [run],
         "active": None,
         "suspended": [],
     }
@@ -212,6 +219,54 @@ def test_notification_templates_and_reason_translation():
         "需要镐子",
     ) == "你刚才做的采集停下了：需要镐子。"
     assert format_event_text({"task_id": "e4", "task_name": "x", "status": "stopped"}) is None
+
+
+def test_notification_consumes_kernel_summary_say_and_verified():
+    completed = {"task_id": "k1", "task_name": "woodcut.gather", "status": "completed"}
+    assert format_notification(completed, run={"summary": "砍到了 3 根原木。", "verified": True}) == "砍到了 3 根原木。"
+    unverified = format_notification(
+        completed, run={"summary": "砍到了 3 根原木。", "verified": False}
+    )
+    assert unverified == "砍到了 3 根原木。（还没核实）"
+    failed = {"task_id": "k2", "task_name": "terrain.flatten", "status": "failed", "reason": "no_path"}
+    assert format_notification(failed, run={"say": "整平这次没做成，暂时先停下。", "verified": False}) == "整平这次没做成，暂时先停下。"
+    assert format_notification(failed, run={"say": "", "summary": "整平没有做成。"}) == "整平没做成：没有可行路径"
+    assert format_event_text(
+        completed, run={"summary": "砍到了 3 根原木。", "verified": True}
+    ) == "你刚才做的砍树做完了，内核核对过：砍到了 3 根原木。"
+    assert format_event_text(
+        completed, run={"summary": "砍到了 3 根原木。", "verified": False}
+    ) == "你刚才做的砍树有结果但还没核实，先别说做成了：砍到了 3 根原木。"
+    assert format_event_text(
+        failed, run={"say": "整平这次没做成，暂时先停下。"}
+    ) == "你刚才做的整平没做成：整平这次没做成，暂时先停下。"
+
+
+def test_poll_once_and_task_status_use_kernel_fields(tmp_path):
+    env = make_env(tmp_path)
+    submit(env, task_id="k1")
+    finish(env, "k1", "succeeded", summary="砍到了 3 根原木。", verified=True)
+    out = asyncio.run(env.skills.task_status("k1"))
+    assert "砍到了 3 根原木。" in out and "（还没核实）" not in out
+    assert asyncio.run(env.notifier.poll_once()) == ["k1"]
+    assert env.sent_qq == [("ops-1:FriendMessage:u1", "砍到了 3 根原木。")]
+
+    submit(env, task_id="k2", task="terrain.flatten")
+    finish(env, "k2", "succeeded", summary="把 4 列地面整平了。", verified=False)
+    out2 = asyncio.run(env.skills.task_status("k2"))
+    assert "把 4 列地面整平了。（还没核实）" in out2
+    env.st.close()
+
+
+def test_poll_once_uses_failure_say_and_task_status_falls_back_to_say(tmp_path):
+    env = make_env(tmp_path)
+    submit(env, task_id="f1")
+    finish(env, "f1", "failed", reason="no_path", say="砍树这次没做成，暂时先停下。", verified=False)
+    out = asyncio.run(env.skills.task_status("f1"))
+    assert "砍树这次没做成，暂时先停下。" in out
+    assert asyncio.run(env.notifier.poll_once()) == ["f1"]
+    assert env.sent_qq == [("ops-1:FriendMessage:u1", "砍树这次没做成，暂时先停下。")]
+    env.st.close()
 
 
 # ------------------------------------------------------------------ QQ / 去重 / 补发

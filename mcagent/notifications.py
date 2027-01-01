@@ -61,13 +61,43 @@ def blocked_summary(result_data: Any, reason: Any = "", config: Any = None) -> s
     return translate_reason(reason or "blocked", config)
 
 
-def format_notification(task: dict[str, Any], detail: str = "", config: Any = None) -> str | None:
+def run_result_fields(run: Any) -> tuple[str, str, Any]:
+    """取侧车任务结果的可读句、对外句与核实标记；缺省返回空。"""
+
+    if not isinstance(run, dict):
+        return "", "", None
+    summary = run.get("summary")
+    say = run.get("say")
+    return (
+        summary.strip() if isinstance(summary, str) else "",
+        say.strip() if isinstance(say, str) else "",
+        run.get("verified"),
+    )
+
+
+def verified_note(verified: Any) -> str:
+    return "（还没核实）" if verified is False else ""
+
+
+def sentence(text: str) -> str:
+    value = str(text or "").strip()
+    if not value:
+        return ""
+    return value if value[-1] in "。！？.!?" else f"{value}。"
+
+
+def format_notification(task: dict[str, Any], detail: str = "", config: Any = None, run: Any = None) -> str | None:
     status = str(task.get("status") or "")
     run_status = str(task.get("run_status") or "")
     label = task_label(task.get("task_name") or task.get("goal"))
+    summary, say, verified = run_result_fields(run)
     if status == "completed":
+        if summary:
+            return f"{summary}{verified_note(verified)}"
         return f"{label}做完了"
     if status == "failed":
+        if say:
+            return say
         return f"{label}没做成：{translate_reason(task.get('reason'), config)}"
     if status == "paused" and run_status == "blocked":
         summary = shorten_text(detail) if str(detail or "").strip() else translate_reason(task.get("reason") or "blocked", config)
@@ -75,15 +105,22 @@ def format_notification(task: dict[str, Any], detail: str = "", config: Any = No
     return None
 
 
-def format_event_text(task: dict[str, Any], detail: str = "", config: Any = None) -> str | None:
+def format_event_text(task: dict[str, Any], detail: str = "", config: Any = None, run: Any = None) -> str | None:
     """事件唤醒时喂给模型的系统事件句（不是玩家发言，也不带任务号）。"""
 
     status = str(task.get("status") or "")
     run_status = str(task.get("run_status") or "")
     label = task_label(task.get("task_name") or task.get("goal"))
+    summary, say, verified = run_result_fields(run)
     if status == "completed":
+        if summary:
+            if verified is False:
+                return f"你刚才做的{label}有结果但还没核实，先别说做成了：{sentence(summary)}"
+            return f"你刚才做的{label}做完了，内核核对过：{sentence(summary)}"
         return f"你刚才做的{label}做完了。"
     if status == "failed":
+        if say:
+            return f"你刚才做的{label}没做成：{sentence(say)}"
         return f"你刚才做的{label}没做成：{translate_reason(task.get('reason'), config)}。"
     if status == "paused" and run_status == "blocked":
         summary = shorten_text(detail) if str(detail or "").strip() else translate_reason(task.get("reason") or "blocked", config)
@@ -156,12 +193,12 @@ class TaskNotifier:
             detail = str(task.get("notify_detail") or "")
             if isinstance(run, dict) and run.get("result_data"):
                 detail = blocked_summary(run.get("result_data"), run.get("result_reason") or run.get("cancelled") or task.get("reason"), self.config)
-            text = format_notification(task, detail, self.config)
+            text = format_notification(task, detail, self.config, run=run)
             if not text:
                 continue
             if not self.tasks.mark_notified(tid):
                 continue
-            event_text = format_event_text(task, detail, self.config) or text
+            event_text = format_event_text(task, detail, self.config, run=run) or text
             delivered = await self._deliver(task, text, event_text)
             if delivered:
                 sent.append(tid)

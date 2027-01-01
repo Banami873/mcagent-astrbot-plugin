@@ -25,7 +25,7 @@ from .combo import expand_template, templates_text
 from .goals import validate_plan
 from .labels import status_label, task_label, tool_label
 from .link.server import LinkRemoteError, LinkTimeout
-from .notifications import blocked_summary
+from .notifications import blocked_summary, run_result_fields, verified_note
 from .sanitize import drop_data_fields, failure_text, strip_engineering_fields, translate_reason
 from .places import format_places_for_llm, merge_places, place_line
 from .player_client import (
@@ -1892,7 +1892,10 @@ class CharacterSkills:
             or (run.get("cancelled") if isinstance(run, dict) else "")
             or reason
         )
+        summary, say, verified = run_result_fields(run)
         if status == "completed":
+            if summary:
+                return f"{summary}{verified_note(verified)}"
             detail = format_task_result_data(result_data, result_reason)
             return f"{label}做完了" + (f"\n{detail}" if detail else "")
         if status == "paused":
@@ -1903,6 +1906,8 @@ class CharacterSkills:
                 detail = blocked_summary(result_data, result_reason or "blocked", self.config)
             return f"{label}停下了：{detail}"
         if status == "failed":
+            if say:
+                return say
             return f"{label}没做成：{self._reason_text(reason or result_reason)}"
         if status == "stopped":
             return f"{label}被叫停了。"
@@ -1975,6 +1980,12 @@ class CharacterSkills:
                         if sync_note:
                             notes.append(sync_note)
                         result_text = format_task_result_data(run.get("result_data"), run_reason)
+                        summary, say, verified = run_result_fields(run)
+                        if str(run.get("result_status") or "") == "succeeded" and summary:
+                            head = f"{summary}{verified_note(verified)}"
+                            result_text = f"{head}\n{result_text}" if result_text and head not in result_text else head
+                        elif say:
+                            result_text = result_text or say
                         task = self.tasks.get(tid) or task
                     # 只读展示：自保反射暂停 / 抢占恢复 / 待处理缺料（不做 ack 或任何写动作）
                     suspended = data.get("suspended")
